@@ -160,13 +160,14 @@ class TaskBlueprint(Frozen):
     schema_version: Literal["polyfax.blueprint.v1"] = "polyfax.blueprint.v1"
     blueprint_id: str
     mode: BuildMode
-    target_languages: tuple[TargetLang, ...] = Field(min_length=1)
+    # Empty only in a blueprint that records a certified contradiction; the audit rejects it otherwise.
+    target_languages: tuple[TargetLang, ...]
     base_snapshot_blake3: str | None = None
     cbir_v2_ir_blake3: str
     assumptions_ledger_blake3: str
     boundary_ledger_blake3: str
     locked_oracle_blake3: str
-    components: tuple[SubComponentSpec, ...] = Field(min_length=1)
+    components: tuple[SubComponentSpec, ...]
     boundary_contracts: tuple[BoundaryContractSpec, ...] = ()
     global_invariants: tuple[GlobalInvariantSpec, ...] = ()
     dependency_constraints: tuple[DependencyConstraintSpec, ...] = ()

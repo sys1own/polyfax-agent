@@ -113,8 +113,8 @@ def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> N
         by_id = {c.id: c for c in design.constraints}
         declarations, clauses = lower_linear_constraints_to_smt2(
             [c.model_dump(mode="json") for c in design.constraints])
-        solved = z3_worker.solve({"op": "muses", "declarations": declarations, "clauses": clauses, "limit": 8},
-                                 60)
+        solved = z3_worker.solve(
+            {"op": "muses", "declarations": "".join(declarations), "clauses": clauses, "limit": 8}, 60)
         if solved.get("status") not in ("sat", "unsat", "ok"):
             outcome.fail(3, "SOLVER_TIMEOUT", f"solver status {solved.get('status')}")
         for mus in solved.get("muses", []):

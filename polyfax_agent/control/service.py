@@ -1,0 +1,142 @@
+"""Headless entry points over the builder. The CLI uses these today; a web service can use them unchanged."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.consistency.blueprint_builder import Locked, oracle_cases, workspace_from_design
+from polyfax_agent.control.builder_orchestrator import BuilderOrchestrator
+from polyfax_agent.control.deepseek_provider import Provider, Transport
+from polyfax_agent.control.run_model import EventHook, RunConfig, RunResult
+from polyfax_agent.emitters import logic
+from polyfax_agent.emitters.router import BACKENDS
+from polyfax_agent.governance.budget import BudgetGovernor, Pricing
+from polyfax_agent.overlay.brownfield import BrownfieldHarness
+from polyfax_agent.overlay.wave_harness import case_passes
+from polyfax_agent.overlay.workspace import Runner, clone_tree
+from polyfax_agent.sandbox.runner import Sandbox
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.toolchain.discovery import REQUIRED, inventory
+from polyfax_agent.verify_core import frozen
+
+
+@dataclass(frozen=True)
+class Project:
+    root: Path
+
+    @property
+    def home(self) -> Path:
+        return Path(self.root).resolve() / ".polyfax"
+
+    def state_db(self) -> StateDB:
+        self.home.mkdir(parents=True, exist_ok=True)
+        return StateDB(self.home / "state.sqlite")
+
+    def planner_db(self) -> StateDB:
+        """Planner conversations live apart from anything the builder opens."""
+        self.home.mkdir(parents=True, exist_ok=True)
+        return StateDB(self.home / "planner.sqlite")
+
+    def run_dir(self, run_id: str) -> Path:
+        return self.home / "runs" / run_id
+
+    def resolve_run(self, target: str) -> Path:
+        path = Path(target)
+        if (path / "run_manifest.json").is_file():
+            return path.resolve()
+        found = self.run_dir(target)
+        if not found.is_dir():
+            raise PreflightError(f"no run named {target!r} under {self.home / 'runs'}")
+        return found
+
+
+def new_run_id() -> str:
+    return "run_" + uuid.uuid4().hex[:12]
+
+
+def needs_model(design: BuildSpec) -> bool:
+    return design.mode != "GREENFIELD" or any(u.emitter_kind == "" for u in design.units)
+
+
+def execute(project: Project, design: BuildSpec, locked: Locked, *, run_id: str, budget_usd: float,
+            pricing: Pricing | None = None, transport: Transport | None = None, repo: Path | None = None,
+            request: str = "", config: RunConfig | None = None, on_event: EventHook | None = None,
+            model: bool = True) -> RunResult:
+    db = project.state_db()
+    config = config or RunConfig()
+    config.budget_usd = budget_usd
+    provider = None
+    if model and needs_model(design):
+        provider = Provider(BudgetGovernor(db, run_id, "builder", budget_usd, pricing), transport)
+    builder = BuilderOrchestrator(project.run_dir(run_id), design, locked, db=db, run_id=run_id,
+                                  provider=provider, config=config, on_event=on_event, repo=repo,
+                                  request=request)
+    return builder.run()
+
+
+def checkpoint(project: Project, run_id: str) -> dict[str, Any]:
+    found = project.state_db().load_checkpoint(run_id)
+    if not found:
+        raise PreflightError(f"no checkpoint for run {run_id!r}")
+    return found
+
+
+def replay(run_dir: Path) -> dict[str, Any]:
+    """Rebuild a sealed tree in a fresh sandbox and run its locked checks again. No model is involved."""
+    run_dir = Path(run_dir)
+    if not (run_dir / "workspace").is_dir():
+        return {"replayed": False, "reason": "this run produced no code", "ok": True}
+    design = BuildSpec.model_validate_json((run_dir / "design.json").read_text(encoding="utf-8"))
+    scratch = Path(tempfile.mkdtemp(prefix="polyfax_verify_"))
+    try:
+        runner = Runner(Sandbox(scratch / "sandbox"))
+        tree = scratch / "tree"
+        clone_tree(run_dir / "workspace", tree)
+        if design.mode == "GREENFIELD":
+            ws = workspace_from_design(design)
+            built = runner.build(ws, tree)
+            if not built.ok:
+                return {"replayed": True, "ok": False, "reason": f"build failed: {built.log[-400:]}"}
+            cases = oracle_cases(design)
+            replies = runner.run_cases(ws, tree, cases)
+            passed = sum(case_passes(r, c["expect"]) for r, c in zip(replies, cases, strict=True))
+            return {"replayed": True, "ok": passed == len(cases), "passed": passed, "total": len(cases)}
+        harness = BrownfieldHarness(run_dir / "baseline", design, runner, scratch / "brownfield")
+        harness.prepare()
+        outcome = harness.run_tests(tree)
+        lost = sorted(harness.legacy.passed - outcome.passed)
+        return {"replayed": True, "ok": outcome.ok and not lost, "passed": len(outcome.passed),
+                "total": len(outcome.passed) + len(outcome.failed), "legacy_lost": lost}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def capabilities() -> dict[str, Any]:
+    found = inventory()
+    return {
+        "languages": {name: {"available": all(shutil.which(b) for b in REQUIRED[name]),
+                             "requires": list(REQUIRED[name])} for name in sorted(BACKENDS)},
+        "brownfield_languages": ["python", "rust"],
+        "deterministic_emitters": list(logic.IMPLEMENTED),
+        "toolchain": found,
+        "frozen_core_root_0x19": frozen.verify_lock(),
+        "exit_codes": {"0": "BUILD_CERTIFIED", "1": "INCONCLUSIVE_UNVERIFIED", "2": "SPEC_INFEASIBILITY_CERTIFIED",
+                       "3": "BUDGET_EXHAUSTED_CHECKPOINTED", "4": "STALLED_OR_ESCALATION_HALT",
+                       "5": "PREFLIGHT_OR_INTERNAL_ERROR", "6": "FATAL_INTEGRITY_OR_SECURITY_HALT",
+                       "7": "FATAL_TOOLCHAIN_HALT"},
+    }
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PreflightError(f"cannot read {path}: {exc}") from exc

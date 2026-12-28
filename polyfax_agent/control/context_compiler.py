@@ -1,0 +1,78 @@
+"""Epoch-pinned Block A || Block B || Block C prompt assembly.
+
+A (protocol and contract) and B (the epoch's frozen lessons) form the cacheable prefix and do not change
+inside an epoch; C is the one narrow task. Nothing volatile (clock, run id, random id) enters A or B.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from polyfax_agent.control.deepseek_provider import estimate_tokens
+from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.storage.sealing import Tag, seal_bytes
+
+BLOCK_A_MAX, BLOCK_B_MAX, BLOCK_C_MAX, TOTAL_MAX, K_MAX = 5200, 2600, 1800, 9600, 6
+
+
+def _compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _clip(text: str, tokens: int) -> str:
+    limit = int(tokens * 3.5)
+    return text if len(text.encode()) <= limit else text.encode()[:limit - 16].decode("utf-8", "ignore") + " ...[cut]"
+
+
+def contract_text(design: BuildSpec, uids: dict[str, str]) -> str:
+    units = []
+    for unit in design.units:
+        entry: dict[str, Any] = {"uid": uids[unit.name], "name": unit.name, "language": unit.language,
+                                 "signature": unit.signature, "spec": unit.spec}
+        for key in ("path", "preconditions", "postconditions", "invariants", "callees"):
+            value = getattr(unit, key)
+            if value:
+                entry[key] = value
+        units.append(entry)
+    return _compact({"title": design.title, "mode": design.mode, "types": design.types, "units": units})
+
+
+class SoftwareEpochContextCompiler:
+    def __init__(self, design: BuildSpec, uids: dict[str, str], *, repo_context: str = ""):
+        contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids)
+        if repo_context:
+            contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
+        self.block_a = POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
+        if estimate_tokens(self.block_a) > BLOCK_A_MAX:
+            raise PreflightError(
+                f"the locked contract needs about {estimate_tokens(self.block_a)} tokens (limit {BLOCK_A_MAX}); "
+                "split the request into smaller builds")
+        self.epoch = 0
+        self.block_b = ""
+        self.new_epoch([])
+
+    def new_epoch(self, lessons: list[str]) -> str:
+        """Roll the epoch: freeze at most K_MAX negative directives into Block B."""
+        self.epoch += 1
+        body = "".join(f"\n- {_clip(line, 300)}" for line in lessons[-K_MAX:])
+        self.block_b = _clip(f"\n=== EPOCH {self.epoch} CONSTRAINTS ===" + (body or "\n- none"), BLOCK_B_MAX)
+        return self.prefix_digest
+
+    @property
+    def prefix(self) -> str:
+        return self.block_a + self.block_b
+
+    @property
+    def prefix_digest(self) -> str:
+        return seal_bytes(Tag.CONTROL_BLOCK_AB_PREFIX_LOCK, self.prefix.encode())
+
+    def task(self, header: str, details: dict[str, str]) -> str:
+        """Block C for one call."""
+        parts = [header] + [f"\n{key}:\n{_clip(value, 600)}" for key, value in details.items() if value]
+        block = _clip("\n".join(parts), BLOCK_C_MAX)
+        if estimate_tokens(self.prefix) + estimate_tokens(block) > TOTAL_MAX:
+            raise PreflightError("prompt exceeds the total token ceiling")
+        return block

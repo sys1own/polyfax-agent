@@ -1,0 +1,154 @@
+"""Two-Document Trust Wall.
+
+Sealed: BUILD_DOSSIER.md (0x16), the locked contracts, the certificate and the verified code, all listed in
+run_manifest.json (0x15). Unsealed and freely editable: ARCHITECTURE_SPEC.md and PROGRESS_LOG.md.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.control.run_model import RunResult
+from polyfax_agent.governance.budget import ledger_rows, verify_chain
+from polyfax_agent.storage.manifest import write_manifest
+from polyfax_agent.storage.sealing import Tag, seal_file
+from polyfax_agent.storage.state_db import StateDB
+
+DOSSIER = "BUILD_DOSSIER.md"
+SPEC = "ARCHITECTURE_SPEC.md"
+LOG = "PROGRESS_LOG.md"
+CONTRACT_FILES = ("design.json", "blueprint.json", "oracle_pack.json", "assumptions.json", "audit_receipt.json",
+                  "certificate.json")
+
+_TIER_TEXT = {
+    "TIER_1_FORMAL_CHECKED": "every certified unit carries a Z3 proof with non-vacuity checks",
+    "TIER_2_EMPIRICAL_HARDENED": "locked oracles, mutation adequacy and host falsification passed; this is "
+                                 "testing evidence, not proof over all inputs",
+    "TIER_3_INTEGRATION_BASIC": "integration gates passed only",
+}
+
+
+def _table(header: list[str], rows: list[list[Any]]) -> list[str]:
+    if not rows:
+        return ["(none)"]
+    out = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    return out + ["| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in row) + " |"
+                  for row in rows]
+
+
+def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: str | None = None) -> str:
+    blueprint = json.loads((run_dir / "blueprint.json").read_text(encoding="utf-8"))
+    certified = int(result.exit_code) == 0
+    badge = result.tcb_tier if certified else "NOT CERTIFIED"
+    lines = [
+        "# Polyfax Build Dossier", "",
+        f"- Run: `{result.run_id}`",
+        f"- Verdict: **{result.verdict}** (exit {int(result.exit_code)})",
+        f"- TCB tier: **{badge}**" + (f": {_TIER_TEXT[result.tcb_tier]}" if certified else ""),
+    ]
+    if result.message:
+        lines.append(f"- Detail: {result.message.splitlines()[0][:400]}")
+    lines += ["", "## Locked digests", ""]
+    certificate = result.certificates[0] if result.certificate_tag == 0x0C else {}
+    digests = [["Blueprint INIT_LOCK (0x07)",
+                seal_file(Tag.POLYFAX_INIT_LOCK_BLUEPRINT, run_dir / "blueprint.json")],
+               ["Locked oracle pack (0x0B)", blueprint["locked_oracle_blake3"]],
+               ["Design IR (0x10)", blueprint["cbir_v2_ir_blake3"]]]
+    digests += [[label, certificate[key]] for label, key in (
+        ("Frozen verification core (0x19)", "frozen_core_root_0x19"),
+        ("Toolchain inventory (0x18)", "toolchain_digest_0x18"),
+        ("Spec audit receipt (0x14)", "audit_receipt_digest_0x14"),
+        ("Final wave root (0x0E)", "final_wave_root_0x0e")) if key in certificate]
+    lines += _table(["Commitment", "BLAKE3"], digests)
+    if result.gates:
+        lines += ["", "## Gates", ""]
+        lines += _table(["Gate", "Result"], [[g, "pass" if ok else "FAIL"] for g, ok in result.gates.items()])
+    if result.units:
+        lines += ["", "## Units", ""]
+        lines += _table(["Unit", "Lane", "Tier", "EffMS"],
+                        [[u["name"], u["lane"], u["tier"],
+                          "n/a" if u["eff_ms"] is None else f"{u['eff_ms']:.3f}"] for u in result.units])
+    if result.mutation:
+        lines += ["", "## Mutation evidence", ""]
+        lines += _table(
+            ["Unit", "Backend", "Mutants", "Contract kills", "Crash-only", "Unviable", "Likely equivalent", "EffMS",
+             "Gating"],
+            [[n, m["backend"], m["total"], m["contract_kills"], m["crash_only_kills"], m["unviable"],
+              m.get("likely_equivalent", 0), f"{m['eff_ms']:.3f}", "advisory" if m.get("advisory") else "yes"]
+             for n, m in sorted(result.mutation.items())])
+    lines += ["", "## Dual falsification", "",
+              f"Confirmed counterexamples recorded during the run: {len(result.witnesses)}. Each was replayed by "
+              "the host before it was accepted."]
+    lines += _table(["Unit", "Source", "Violated"],
+                    [[w["unit_uid"], w["source"], w["violated_id"]] for w in result.witnesses]) \
+        if result.witnesses else []
+    if result.certificate_tag and result.certificate_tag != 0x0C:
+        lines += ["", f"## Certificate (tag 0x{result.certificate_tag:02x})", "", "```json",
+                  json.dumps(result.certificates, indent=2)[:6000], "```"]
+    lines += ["", "## Execution", ""]
+    toolchain = result.toolchain
+    lines += [f"- Sandbox backend: `{toolchain.get('sandbox_backend', 'n/a')}`, network isolation: "
+              f"`{toolchain.get('network_isolation', 'n/a')}`",
+              f"- Kani available: {str(toolchain.get('kani_available', False)).lower()}",
+              f"- Waves committed: {result.waves_committed} of {result.waves_total}; committed-wave integration "
+              f"errors: {result.committed_wave_integration_errors}",
+              f"- Hidden host checks: {result.hidden_passed} of {result.hidden_total}"]
+    if result.untouched_byte_identity is not None:
+        lines.append(f"- Untouched byte identity: {result.untouched_byte_identity:.3f}; changed files: "
+                     + (", ".join(f"`{p}`" for p in result.changed_files) or "none"))
+    verify_chain(db)
+    rows = ledger_rows(db, result.run_id) + (ledger_rows(db, session_id) if session_id else [])
+    lines += ["", "## Reconciled cost ledger (builder calls and the planner calls of this request)", ""]
+    lines += _table(["Seq", "Role", "Model", "Prompt", "Cached", "Completion", "USD"],
+                    [[r["seq"], r["role"], r["model"], r["prompt_tokens"], r["cached_tokens"],
+                      r["completion_tokens"], f"{r['usd']:.6f}"] for r in rows])
+    lines += ["", f"Settled total: {sum(r['usd'] for r in rows):.6f} USD (priced at peak rates).",
+              "", "## Residual uncertainty", "",
+              "- Testing evidence covers the locked cases and generated probes, not every input or interleaving.",
+              "- Timing and side channels, hardware faults, toolchain defects and differences between this "
+              "sandbox and production are outside the certificate.",
+              "- The sandbox is only as strong as the backend named above."]
+    return "\n".join(lines) + "\n"
+
+
+def render_architecture(run_dir: Path, result: RunResult) -> str:
+    design = json.loads((run_dir / "design.json").read_text(encoding="utf-8"))
+    lines = [f"# {design['title']}", "",
+             "This file is a working description. It is not sealed and may be edited freely.", "",
+             design.get("summary", ""), "", "## Units", ""]
+    lines += _table(["Unit", "Language", "Signature", "Calls"],
+                    [[u["name"], u["language"], f"`{u['signature']}`", ", ".join(u["callees"])]
+                     for u in design["units"]])
+    for unit in design["units"]:
+        lines += ["", f"### {unit['name']}", "", unit.get("spec", "")]
+    lines += ["", "## Assumptions", ""]
+    lines += [f"- {a['category']}: {a['statement']} ({a['provenance']})" for a in design["assumptions"]] or ["- none"]
+    if design["open_questions"]:
+        lines += ["", "## Open questions", ""] + [f"- {q}" for q in design["open_questions"]]
+    return "\n".join(lines) + "\n"
+
+
+def progress_lines(result: RunResult) -> list[str]:
+    out = []
+    for event in result.events:
+        detail = ", ".join(f"{k}={v}" for k, v in event.items() if k not in ("type", "wave_root"))
+        out.append(f"- {event['type']}: {detail[:200]}")
+    return out
+
+
+def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | None = None) -> str:
+    """Write both documents and seal the run. Returns the manifest digest."""
+    run_dir = Path(run_dir)
+    (run_dir / DOSSIER).write_text(render_dossier(run_dir, result, db, session_id), encoding="utf-8")
+    (run_dir / SPEC).write_text(render_architecture(run_dir, result), encoding="utf-8")
+    with (run_dir / LOG).open("a", encoding="utf-8") as handle:
+        handle.write(f"\n## {result.verdict} (exit {int(result.exit_code)})\n\n"
+                     + "\n".join(progress_lines(result)) + "\n")
+    sealed = [DOSSIER, *[n for n in CONTRACT_FILES if (run_dir / n).is_file()]]
+    for tree in ("workspace", "baseline"):
+        sealed += [p.relative_to(run_dir).as_posix() for p in sorted((run_dir / tree).rglob("*")) if p.is_file()]
+    return write_manifest(run_dir, result.run_id, result.verdict, sealed,
+                          {"exit_code": int(result.exit_code),
+                           "dossier_digest_0x16": seal_file(Tag.POLYFAX_SEALED_BUILD_DOSSIER, run_dir / DOSSIER)})

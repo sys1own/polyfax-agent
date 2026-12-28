@@ -82,8 +82,8 @@ def assumption_ledger(design: BuildSpec, uids: tuple[str, ...], approved: bool) 
             category=a.category, statement=a.statement[:512], default_value_jcs=a.value_jcs,
             provenance=a.provenance, affected_uids=uids, approved_by_human=approved)
         for a in design.assumptions)
-    return AssumptionLedger(ledger_id=f"ledger_{seal_jcs(Tag.POLYFAX_ASSUMPTION_LEDGER, [e.statement for e in entries])[:12]}",
-                            entries=entries)
+    digest = seal_jcs(Tag.POLYFAX_ASSUMPTION_LEDGER, [e.statement for e in entries])
+    return AssumptionLedger(ledger_id=f"ledger_{digest[:12]}", entries=entries)
 
 
 def lock_design(design: BuildSpec, approval_digest: str, *, mode_tier: str = "TIER_2_EMPIRICAL_HARDENED",

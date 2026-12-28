@@ -252,7 +252,7 @@ class BrownfieldHarness:
                     body = body.strip()[1:-1]
                 for finding in ast_guard.purity_violations(language, _reindent(body, ""), (),
                                                            ("os", "pathlib")):
-                    if finding != "body does not parse":
+                    if "does not parse" not in finding:
                         problems.append(f"{unit.name}: {finding}")
                 source = splice(language, source, unit.name, code)
             if added:

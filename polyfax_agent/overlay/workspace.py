@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.emitters import logic, rust_lang
+from polyfax_agent.emitters import ffi, logic, rust_lang
 from polyfax_agent.emitters.model import Unit, Workspace
-from polyfax_agent.emitters.router import BACKENDS, render_unit, workspace_files
+from polyfax_agent.emitters.router import BACKENDS, render_unit, uses_ffi, workspace_files
 from polyfax_agent.sandbox.runner import SENTINEL_EXIT, Sandbox, SandboxResult, classify_toolchain_fault
 from polyfax_agent.schemas.errors import ToolchainFault
 from polyfax_agent.storage.sealing import Tag, seal_file, seal_jcs
@@ -113,12 +113,16 @@ class Runner:
     def build(self, ws: Workspace, root: Path, languages: tuple[str, ...] | None = None) -> BuildResult:
         (root / "bin").mkdir(exist_ok=True)
         self.cargo_target.mkdir(exist_ok=True)
-        for language in languages or ws.languages:
+        ordered = sorted(languages or ws.languages, key=lambda name: name != "rust")
+        for language in ordered:
             if language == "rust":
                 (root / "bin" / "pfx_rust").unlink(missing_ok=True)
                 for source in (root / "rust").rglob("*.rs"):
                     os.utime(source)
-            for argv in BACKENDS[language].build_commands(ws):
+            commands = BACKENDS[language].build_commands(ws)
+            if language == "rust" and uses_ffi(ws):
+                commands = [*commands, ffi.build_command()]
+            for argv in commands:
                 result = self.launch(argv, root, timeout=300)
                 if not result.ok:
                     fault = classify_toolchain_fault(result)

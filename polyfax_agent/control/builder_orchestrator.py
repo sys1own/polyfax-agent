@@ -1,0 +1,749 @@
+"""Plane 2: the six-mode builder. It takes a locked design and never anything from the planner's conversation."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit
+from polyfax_agent.consistency.blueprint_builder import Locked, oracle_cases, unit_uid, workspace_from_design
+from polyfax_agent.contracts.cbir_bridge import CbirBridge
+from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
+from polyfax_agent.control.deepseek_provider import Provider
+from polyfax_agent.control.inner_wave_loop import Escalation, Synthesizer, parse_escalation
+from polyfax_agent.control.run_model import EventHook, Mode, RunConfig, RunResult
+from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, MomeArchive, StallDetector
+from polyfax_agent.governance.progress import ProgressTracker
+from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
+from polyfax_agent.overlay.brownfield import BrownfieldHarness
+from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes
+from polyfax_agent.overlay.workspace import Runner, UnitCode, tree_digests, tree_root
+from polyfax_agent.sandbox.runner import Sandbox
+from polyfax_agent.schemas import certificates as cert
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import (
+    BudgetExhausted,
+    PolyfaxError,
+    PreflightError,
+    ProviderError,
+    SecurityError,
+    ToolchainFault,
+)
+from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
+from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.toolchain.discovery import inventory, require_languages
+from polyfax_agent.verify_core import dual_falsifier, formal, frozen, gates, leak_scanner, mutation_audit
+
+_SKIP = frozenset({".git", "target", "bin", "__pycache__", ".pytest_cache"})
+
+
+class _Halt(Exception):
+    def __init__(self, exit_code: PolyfaxExitCode, verdict: str, message: str = "",
+                 certificate: Any = None, tag: int = 0):
+        super().__init__(message)
+        self.exit_code, self.verdict, self.message = exit_code, verdict, message
+        self.certificate, self.tag = certificate, tag
+
+
+class BuilderOrchestrator:
+    def __init__(self, run_dir: Path, design: BuildSpec, locked: Locked, *, db: StateDB, run_id: str,
+                 provider: Provider | None = None, config: RunConfig | None = None,
+                 on_event: EventHook | None = None, repo: Path | None = None, request: str = ""):
+        self.run_dir, self.design, self.locked, self.db, self.run_id = Path(run_dir), design, locked, db, run_id
+        self.provider, self.config, self.hook = provider, config or RunConfig(), on_event
+        self.repo, self.request = repo, request
+        self.result = RunResult(run_id, PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR, "INTERNAL_ERROR",
+                                budget_cap_usd=self.config.budget_usd)
+        self.ledger = RefutationLedger(db, run_id)
+        self.progress = ProgressTracker()
+        self.stall = StallDetector()
+        self.belief = BeliefMeter()
+        self.archive = MomeArchive()
+        self.uids = {u.name: unit_uid(u.name, u.language, u.signature) for u in design.units}
+        self.spec_digests = {u.name: seal_jcs(Tag.POLYFAX_SUBCOMPONENT_SPEC, u.model_dump(mode="json"))
+                             for u in design.units}
+        self.audit_outcome: AuditOutcome | None = None
+        self.frozen_root = ""
+        self.formal: dict[str, str] = {}
+        self.completed_waves: list[int] = []
+
+    # ---- shared plumbing --------------------------------------------------------------------------------
+
+    def emit(self, kind: str, **data: Any) -> None:
+        event = {"type": kind, **data}
+        self.result.events.append(event)
+        if self.hook:
+            self.hook(event)
+
+    def mode(self, mode: Mode, **data: Any) -> None:
+        self.emit("mode", mode=mode.value, **data)
+
+    def _write(self, name: str, value: Any) -> None:
+        (self.run_dir / name).write_text(canonical_jcs(value), encoding="utf-8")
+
+    def _checkpoint(self, status: str, wave_root: str = "") -> None:
+        self.db.save_checkpoint(
+            self.run_id, status=status, blueprint_digest=self.locked.blueprint_digest,
+            completed_waves=self.completed_waves,
+            verified_uids=sorted(self.uids[n] for n in self._committed_names()), wave_root=wave_root,
+            budget_cap_usd=self.config.budget_usd, payload={"mode": self.design.mode})
+
+    def _committed_names(self) -> list[str]:
+        rows = self.db.query("SELECT uid FROM wave_states WHERE run_id=?", (self.run_id,))
+        known = {uid: name for name, uid in self.uids.items()}
+        return sorted(known[r["uid"]] for r in rows if r["uid"] in known)
+
+    def _save_unit(self, wave_id: int, name: str, code: UnitCode | None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO wave_states VALUES (?,?,?,?,?,?)",
+                        (self.run_id, wave_id, self.uids[name], self.spec_digests[name],
+                         code.body if code else "", json.dumps(list(code.imports) if code else [])))
+
+    def _restorable(self) -> dict[str, UnitCode]:
+        """Checkpointed bodies whose unit specification is unchanged."""
+        rows = {r["uid"]: r for r in self.db.query("SELECT * FROM wave_states WHERE run_id=?", (self.run_id,))}
+        kept: dict[str, UnitCode] = {}
+        for name, uid in self.uids.items():
+            row = rows.get(uid)
+            if row and row["spec_digest"] == self.spec_digests[name]:
+                kept[name] = UnitCode(row["body"], tuple(json.loads(row["imports"])))
+        return kept
+
+    def _witness_pool(self) -> tuple[Any, ...]:
+        rows = self.db.query("SELECT payload FROM dual_witness_pool WHERE run_id=? ORDER BY digest", (self.run_id,))
+        return tuple(dual_falsifier.DualFalsifierWitness(**json.loads(r["payload"])) for r in rows)
+
+    def _pool(self, witnesses: tuple[Any, ...]) -> None:
+        for witness in witnesses:
+            payload = witness.model_dump(mode="json")
+            digest = seal_jcs(Tag.POLYFAX_DUAL_FALSIFIER_WITNESS, payload)
+            self.db.execute("INSERT OR IGNORE INTO dual_witness_pool VALUES (?,?,?,?)",
+                            (self.run_id, digest, witness.unit_uid, json.dumps(payload)))
+
+    def _progress(self, event: str, outcome: WaveOutcome | None = None, waves: int = 1,
+                  mep_id: str | None = None) -> None:
+        suites = sum(1 for n in self._committed_names())
+        self.progress.observe(event, waves=(len(self.completed_waves), waves),
+                              gates=(outcome.stages_passed if outcome else 0, 6),
+                              suites=(suites, len(self.design.units)), mep_id=mep_id)
+
+    # ---- entry point ------------------------------------------------------------------------------------
+
+    def run(self) -> RunResult:
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self._write("design.json", self.design.model_dump(mode="json"))
+        self._write("blueprint.json", self.locked.blueprint.model_dump(mode="json"))
+        self._write("oracle_pack.json", self.locked.oracle_pack.model_dump(mode="json"))
+        self._write("assumptions.json", self.locked.assumptions.model_dump(mode="json"))
+        scratch = Path(tempfile.mkdtemp(prefix="polyfax_run_"))
+        sandbox = Sandbox(scratch / "sandbox")
+        try:
+            self._checkpoint("RUNNING")
+            self._seed()
+            runner = Runner(sandbox)
+            if self.design.mode == "GREENFIELD":
+                self._greenfield(runner, scratch)
+            else:
+                self._brownfield(runner, scratch)
+        except _Halt as halt:
+            self._finish(halt.exit_code, halt.verdict, halt.message, halt.certificate, halt.tag)
+        except BudgetExhausted as exc:
+            self._finish(exc.exit_code, "BUDGET_EXHAUSTED_CHECKPOINTED", str(exc))
+        except ToolchainFault as exc:
+            certificate = cert.ToolchainFaultCertificate(
+                fault_subclass=exc.subclass, command_argv=tuple(exc.argv) or ("unknown",),
+                stderr_excerpt=str(exc)[:1200], remediation_hint="install or repair the toolchain, then resume")
+            self._finish(exc.exit_code, "FATAL_TOOLCHAIN_HALT", str(exc), certificate, 0x20)
+        except SecurityError as exc:
+            self._security(str(exc))
+        except (ProviderError, PolyfaxError) as exc:
+            self._finish(exc.exit_code, "HALTED", str(exc))
+        finally:
+            if not self.config.keep_work:
+                shutil.rmtree(scratch, ignore_errors=True)
+        return self.result
+
+    def _security(self, message: str, violation: str = "SECRET_LEAK", path: str = "workspace") -> None:
+        for name in ("SECRET_LEAK", "HOST_OR_UNC_PATH_LEAK", "FROZEN_CORE_DRIFT", "AST_PURITY_ESCAPE"):
+            if name in message:
+                violation = name
+        certificate = cert.SecurityOrTamperCertificate(
+            violation=violation, offending_path=path,
+            evidence_digest=seal_jcs(Tag.CERT_SECURITY_OR_TAMPER, message))
+        self._finish(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "FATAL_INTEGRITY_OR_SECURITY_HALT",
+                     message, certificate, 0x25)
+
+    def _finish(self, exit_code: PolyfaxExitCode, verdict: str, message: str = "", certificate: Any = None,
+                tag: int = 0) -> None:
+        self.mode(Mode.TERMINATE, verdict=verdict)
+        result = self.result
+        result.exit_code, result.verdict, result.message = exit_code, verdict, message[:2000]
+        if certificate is not None:
+            items = certificate if isinstance(certificate, list) else [certificate]
+            result.certificates = [c.model_dump(mode="json") for c in items]
+            result.certificate_tag = tag
+        result.witnesses = [w.model_dump(mode="json") for w in self._witness_pool()]
+        result.progress = [p.model_dump(mode="json") for p in self.progress.history]
+        result.waves_committed = len(self.completed_waves)
+        if self.provider:
+            result.spent_usd = round(self.provider.governor.spent(), 8)
+            result.calls = [asdict(c) for c in self.provider.calls]
+        self._write("certificate.json", {"certificate_tag": result.certificate_tag,
+                                         "certificates": result.certificates, "exit_code": int(exit_code),
+                                         "run_id": self.run_id, "verdict": verdict})
+        status = {0: "CERTIFIED", 3: "BUDGET_PAUSED", 4: "ESCALATED_OR_STALLED"}.get(int(exit_code), "CLOSED")
+        self._checkpoint(status)
+        self.emit("terminate", exit_code=int(exit_code), verdict=verdict)
+
+    # ---- cycle zero -------------------------------------------------------------------------------------
+
+    def _seed(self) -> None:
+        self.mode(Mode.SEED_SKELETON)
+        self.frozen_root = frozen.verify_lock()
+        self.result.toolchain = inventory()
+        self.audit_outcome = audit(self.design, self.request)
+        receipt = self.audit_outcome.receipt.model_copy(
+            update={"blueprint_digest_0x07": self.locked.blueprint_digest})
+        self._write("audit_receipt.json", receipt.model_dump(mode="json"))
+        self.emit("gate", gate="autospec", passed=self.audit_outcome.passed)
+        if self.audit_outcome.infeasible:
+            certificates = [cert.SpecContradictionMusCertificate(
+                prover_backend=c.backend, mus_clause_ids=c.clause_ids, proof_or_derivation_jcs=c.derivation_jcs,
+                blueprint_digest_0x07=self.locked.blueprint_digest) for c in self.audit_outcome.contradictions]
+            raise _Halt(PolyfaxExitCode.SPEC_INFEASIBILITY_CERTIFIED, "SPEC_INFEASIBILITY_CERTIFIED",
+                        "; ".join(f"{c.backend}: {', '.join(c.clause_ids)}"
+                                  for c in self.audit_outcome.contradictions), certificates, 0x23)
+        self._verify_locks()
+        drift = self.audit_outcome.findings
+        if drift and all(f.code == "POLYGLOT_TYPE_MISMATCH" for f in drift):
+            contract = self.design.wire_contracts[0]
+            raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED", drift[0].message,
+                        cert.BoundaryArchMismatchCertificate(
+                            contract_id=drift[0].message.split(":")[0], mismatch_class="SCHEMA_INCLUSION_FAIL",
+                            producer_uid=contract.producer_lang, consumer_uid=contract.consumer_lang,
+                            witness_payload_jcs=canonical_jcs([f.message for f in drift])), 0x22)
+        if not self.audit_outcome.passed:
+            raise PreflightError("Auto-Specification Audit failed: " + "; ".join(
+                f"{f.code} {f.message}" for f in self.audit_outcome.findings)[:1500])
+        require_languages(tuple(self.locked.blueprint.target_languages))
+
+    def _verify_locks(self) -> None:
+        """The design, hidden suite and oracle pack that run must be exactly what was locked."""
+        pack = self.locked.oracle_pack
+        grouped: dict[str, list] = {}
+        for case in oracle_cases(self.design):
+            grouped.setdefault(case["unit"], []).append(case)
+        found = {n: seal_jcs(Tag.POLYFAX_LOCKED_ORACLE_PACK, c) for n, c in grouped.items()}
+        found.update({t.path: seal_jcs(Tag.POLYFAX_LOCKED_ORACLE_PACK, t.content) for t in self.design.test_files})
+        pack_digest = seal_jcs(Tag.POLYFAX_LOCKED_ORACLE_PACK, pack.model_dump(mode="json"))
+        blueprint_digest = seal_jcs(Tag.POLYFAX_INIT_LOCK_BLUEPRINT, self.locked.blueprint.model_dump(mode="json"))
+        hidden = seal_jcs(Tag.POLYFAX_LOCKED_ORACLE_PACK, list(self.config.hidden_cases))
+        violation = None
+        if set(pack.unit_suite_blake3s) - set(found):
+            violation = "ORACLE_INCOMPLETE_SKIP"
+        elif found != dict(pack.unit_suite_blake3s) or pack_digest != self.locked.oracle_digest \
+                or pack_digest != self.locked.blueprint.locked_oracle_blake3 \
+                or blueprint_digest != self.locked.blueprint_digest \
+                or hidden != pack.host_only_hidden_suite_blake3:
+            violation = "LOCK_DIGEST_MISMATCH"
+        if violation:
+            raise _Halt(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "FATAL_INTEGRITY_OR_SECURITY_HALT",
+                        f"{violation}: the oracle or blueprint differs from what was locked",
+                        cert.SecurityOrTamperCertificate(
+                            violation=violation, offending_path="oracle_pack",
+                            evidence_digest=pack_digest), 0x25)
+
+    # ---- greenfield -------------------------------------------------------------------------------------
+
+    def _greenfield(self, runner: Runner, scratch: Path) -> None:
+        ws = workspace_from_design(self.design)
+        cases = oracle_cases(self.design)
+        harness = Harness(ws, self.design, runner, scratch / "overlay", cases,
+                          policy=self.locked.oracle_pack.mutation_policy, max_mutants=self.config.max_mutants)
+        kept = self._restorable()
+        committed = [n for n in self._committed_names() if n in kept or ws.units[n].lane == "DETERMINISTIC_EMITTER"]
+        waves = harness.waves()
+        self.result.waves_total = len(waves)
+        # A unit whose specification changed, and everything built on it, is compiled again.
+        valid: list[str] = []
+        for wave in waves:
+            valid += [n for n in wave if n in committed and set(ws.units[n].callees) <= set(valid)]
+        harness.restore(kept, valid)
+        self.evidence: dict[str, Any] = {}
+        compiler = SoftwareEpochContextCompiler(self.design, self.uids)
+        synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
+        for wave_id, names in enumerate(waves):
+            pending = [n for n in names if n not in harness.committed]
+            if not pending:
+                self.completed_waves.append(wave_id)
+                restored = harness.verify_wave(names, harness.code, self._witness_pool())
+                if not restored.ok:
+                    raise _Halt(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "CHECKPOINT_REVERIFY_FAILED",
+                                restored.failure.slice)
+                harness.commit(restored, harness.code)
+                self.evidence.update(restored.evidence)
+                self.result.mutation.update({n: asdict(r) for n, r in restored.mutation.items()})
+                self.emit("wave_restored", wave=wave_id, units=names)
+                continue
+            outcome = self._wave(harness, synthesizer, compiler, wave_id, pending, len(waves))
+            self.completed_waves.append(wave_id)
+            for name in pending:
+                self._save_unit(wave_id, name, harness.code.get(name))
+            self._checkpoint("RUNNING", outcome.wave_root)
+            self._progress("WAVE_COMMITTED", outcome, len(waves))
+            self.emit("wave_commit", wave=wave_id, units=pending, wave_root=outcome.wave_root)
+        self._dual_audit(harness, synthesizer, compiler, len(waves))
+        self._certify(harness, ws, cases)
+
+    def _synthesizer(self, compiler: SoftwareEpochContextCompiler, needed: bool) -> Synthesizer | None:
+        if needed and self.provider is None:
+            raise PreflightError("this build has model-compiled units but no model provider is configured")
+        return Synthesizer(self.provider, compiler) if self.provider else None
+
+    def _record_prefix(self, compiler: SoftwareEpochContextCompiler) -> None:
+        key = str(compiler.epoch)
+        self.result.prefix_digests.setdefault(key, [])
+        if compiler.prefix_digest not in self.result.prefix_digests[key]:
+            self.result.prefix_digests[key].append(compiler.prefix_digest)
+        self.db.execute("INSERT OR REPLACE INTO epoch_state VALUES (?,?,?)",
+                        (self.run_id, compiler.epoch, compiler.prefix_digest))
+
+    def _escalate(self, escalation: Escalation, wave_id: int, harness: Harness) -> None:
+        """Halt atomically at wave k-1: nothing from wave k is committed."""
+        certificate = cert.EscalationWitnessCertificate(
+            witness_kind=escalation.witness_kind, run_id=self.run_id,
+            blueprint_digest_0x07=self.locked.blueprint_digest,
+            ambiguous_contract_or_uid=f"{escalation.unit} ({escalation.uid}): {escalation.ambiguous}",
+            origin_wave_id=wave_id, origin_unit_uids=(escalation.uid,),
+            competing_behaviors_jcs=canonical_jcs(list(escalation.behaviors)),
+            minimal_repro_trace=escalation.trace, preserved_wave_root_0x0e=tree_root(harness.current))
+        self.emit("escalation", unit=escalation.unit, ambiguous=escalation.ambiguous,
+                  behaviors=list(escalation.behaviors), wave=wave_id)
+        raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, "AIRGAP_ESCALATION",
+                    escalation.ambiguous, certificate, 0x27)
+
+    def _wave(self, harness: Harness, synthesizer: Synthesizer | None, compiler: SoftwareEpochContextCompiler,
+              wave_id: int, names: list[str], total_waves: int) -> WaveOutcome:
+        ws = harness.ws
+        self.mode(Mode.KAHN_WAVE_SYNTH, wave=wave_id, units=names)
+        codes: dict[str, UnitCode] = {}
+        attempts = {n: 0 for n in names}
+        failures: dict[str, str] = {}
+        guidance: dict[str, str] = {}
+        refuted: dict[str, Failure] = {}
+        pivots = wave_repairs = 0
+        todo = [n for n in names if ws.units[n].lane == "LLM_BLU_NARROW"]
+        while True:
+            for name in list(todo):
+                unit = ws.units[name]
+                attempts[name] += 1
+                self._record_prefix(compiler)
+                if attempts[name] >= self.config.max_unit_repairs and name in failures and not guidance.get(name):
+                    guidance[name] = synthesizer.analyse(unit, failures[name],
+                                                         codes[name].body if name in codes else "")
+                code, reply = synthesizer.compile(
+                    unit, failure=failures.get(name, ""), guidance=guidance.get(name, ""),
+                    previous=codes[name].body if name in codes else "")
+                if reply and "escalation" in reply:
+                    spec_text = " ".join([unit.spec, *[a.statement for a in self.design.assumptions]])
+                    escalation = parse_escalation(reply, name, unit.uid, spec_text)
+                    if escalation:
+                        self._escalate(escalation, wave_id, harness)
+                    failures[name] = "The specification decides this behaviour. Implement it; do not escalate."
+                if code is None:
+                    self._progress("JSON_PARSE_ERROR", waves=total_waves)
+                    failures.setdefault(name, "The reply was not one JSON object with a non-empty body_code.")
+                else:
+                    digest = normalized_ast_hash(unit.language, code.body)
+                    if self.ledger.blocks(unit.uid, digest, self._dependencies(harness, name)):
+                        self.emit("rung0_block", unit=name)
+                        self._progress("RUNG0_DUPLICATE", waves=total_waves)
+                        self.stall.assess(Mode.LOCAL_REPAIR.value, self.progress, rung0_blocked=True)
+                        repeat = " You repeated a body that was already refuted; change the logic."
+                        if repeat not in failures.setdefault(name, ""):
+                            failures[name] += repeat
+                    else:
+                        codes[name] = code
+                        todo.remove(name)
+                        continue
+                wave_repairs += 1
+                if attempts[name] > self.config.max_unit_repairs or wave_repairs > self.config.max_wave_repairs:
+                    last = refuted.get(name)
+                    if last is not None and last.route.cert_tag == 0x22:
+                        self._mismatch(name, last.slice)
+                    self._exhausted(name, failures[name], last)
+            if todo:
+                continue
+            outcome = harness.verify_wave(names, codes, self._witness_pool(), fuzz_seeds=self.config.fuzz_seeds)
+            self.emit("gates", wave=wave_id, stages_passed=outcome.stages_passed, ok=outcome.ok,
+                      detail="" if outcome.ok else outcome.failure.slice[:300])
+            self.result.mutation.update({n: asdict(r) for n, r in outcome.mutation.items()})
+            if outcome.ok:
+                outcome.wave_root = harness.commit(outcome, codes)
+                self.evidence.update(outcome.evidence)
+                self._archive(harness, names, outcome)
+                self.belief.observe(False)
+                return outcome
+            failure = outcome.failure
+            refuted.update({n: failure for n in failure.unit_names})
+            self._pool(outcome.witnesses)
+            self._route(failure, harness, outcome)
+            name = next((n for n in failure.unit_names if n in codes and ws.units[n].lane == "LLM_BLU_NARROW"), None)
+            structural_cert = failure.route.cert_tag == 0x22
+            if name is None:
+                name = next((n for n in names if n in codes), None)
+            if name is None:
+                raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
+                            f"{failure.stage}: {failure.slice}", self._bug_certificate(failure, names), 0x21)
+            unit = ws.units[name]
+            mep, fresh = self.ledger.record(
+                unit.uid, normalized_ast_hash(unit.language, codes[name].body), self._dependencies(harness, name),
+                f"Do not repeat: {failure.slice[:240]}")
+            self._progress(f"REFUTATION_{failure.stage}", outcome, total_waves, mep.mep_id if fresh else None)
+            tier = self.stall.assess(Mode.LOCAL_REPAIR.value, self.progress, fingerprint=failure.fingerprint)
+            failures[name] = failure.counterexample or failure.slice
+            wave_repairs += 1
+            structural = failure.route.action == "ARCH_PIVOT"
+            exhausted = attempts[name] >= self.config.max_unit_repairs or wave_repairs >= self.config.max_wave_repairs
+            if structural or tier >= 1 or exhausted:
+                pivots += 1
+                if pivots > self.config.max_pivots:
+                    if structural_cert:
+                        self._mismatch(name, failures[name])
+                    self._exhausted(name, failures[name], failure, stalled=tier >= 1 and not exhausted)
+                belief = self.belief.observe(True)
+                self.mode(Mode.PRIMAL_ARCH_PIVOT, unit=name, pivot=pivots, p_impossible=round(belief, 3),
+                          niche=self.archive.select(pivoting=True))
+                compiler.new_epoch(self.ledger.directives(unit.uid))
+                self.result.epochs = compiler.epoch
+                self.stall.new_epoch()
+                guidance[name] = synthesizer.analyse(unit, failures[name], codes[name].body)
+                attempts[name] = 0
+                wave_repairs = 0
+            else:
+                self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempts[name] + 1)
+            todo = [name]
+
+    def _route(self, failure: Failure, harness: Harness, outcome: WaveOutcome) -> None:
+        """Faults that must never enter the repair loop."""
+        route = failure.route
+        if route.fault_class == "SECURITY_OR_TAMPER_HALT":
+            violation = "VERBATIM_KERNEL_TAMPER" if "hash" in failure.slice else "AST_PURITY_ESCAPE"
+            if "secret_leak" in failure.slice.lower() or "path_leak" in failure.slice.lower():
+                violation = "SECRET_LEAK" if "SECRET" in failure.slice else "HOST_OR_UNC_PATH_LEAK"
+            certificate = cert.SecurityOrTamperCertificate(
+                violation=violation, offending_path=",".join(failure.unit_names),
+                evidence_digest=seal_jcs(Tag.CERT_SECURITY_OR_TAMPER, failure.slice))
+            raise _Halt(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "FATAL_INTEGRITY_OR_SECURITY_HALT",
+                        failure.slice, certificate, 0x25)
+        if route.fault_class == "ORACLE_INADEQUACY":
+            name = failure.unit_names[0]
+            report = outcome.mutation[name]
+            certificate = cert.OracleInadequacyCertificate(
+                reason="LOW_EFF_MUTATION_SCORE", measured_spr=report.spr, measured_eff_ms=report.eff_ms,
+                required_eff_ms=report.required, surviving_mutant_ids=report.survivors)
+            raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED", failure.slice,
+                        certificate, 0x24)
+
+    def _dependencies(self, harness: Harness, name: str) -> str:
+        bodies = [[c, harness.code[c].body if c in harness.code else ""] for c in harness.ws.units[name].callees]
+        return seal_jcs(Tag.CERT_CANONICAL_MEP, bodies)
+
+    def _bug_certificate(self, failure: Failure, names: list[str]) -> cert.LocalUnitImplBugCertificate:
+        stage = failure.stage if failure.stage in ("STAGE_1", "STAGE_3", "STAGE_4", "STAGE_5") else "STAGE_5"
+        return cert.LocalUnitImplBugCertificate(
+            failing_stage=stage, attributed_uids=tuple(self.uids[n] for n in (failure.unit_names or names)),
+            diagnostic_fingerprint_0x0d=failure.fingerprint, minimal_counterexample_jcs=failure.counterexample,
+            compiler_or_test_slice=failure.slice[:1600])
+
+    def _exhausted(self, name: str, detail: str, failure: Failure | None, *, stalled: bool = False) -> None:
+        self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY, unit=name)
+        self.stall.dual_audit_done = True
+        failure = failure or Failure("STAGE_1", None, (name,), detail)
+        exit_code = PolyfaxExitCode.STALLED_OR_ESCALATION_HALT if stalled \
+            else PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED
+        raise _Halt(exit_code, "STALLED_CIRCUIT_BREAKER" if stalled else "INCONCLUSIVE_UNVERIFIED",
+                    f"{name}: repair exhausted: {detail[:600]}", self._bug_certificate(failure, [name]), 0x21)
+
+    def _mismatch(self, name: str, detail: str) -> None:
+        self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY, unit=name)
+        unit = next(u for u in self.design.units if u.name == name)
+        parity = "schema_violation" in detail
+        certificate = cert.BoundaryArchMismatchCertificate(
+            contract_id=f"{name}:wire", mismatch_class="WIRE_ROUNDTRIP_DIVERGENCE" if parity
+            else "SENTINEL_REACHED_UNDECLARED_EDGE" if "sentinel" in detail else "CROSS_MODULE_CONFLICT",
+            producer_uid=self.uids[name],
+            consumer_uid=self.uids.get(unit.callees[0], self.uids[name]) if unit.callees else self.uids[name],
+            witness_payload_jcs=canonical_jcs(detail[:1200]))
+        raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
+                    f"{name}: boundary mismatch: {detail[:600]}", certificate, 0x22)
+
+    def _archive(self, harness: Harness, names: list[str], outcome: WaveOutcome) -> None:
+        ws = harness.ws
+        edges = sum(len(u.callees) for u in ws.units.values())
+        emitted = sum(u.lane == "DETERMINISTIC_EMITTER" for u in ws.units.values())
+        for name in names:
+            unit = ws.units[name]
+            body = harness.code[name].body if name in harness.code else ""
+            branches = body.count("if ") + body.count("match ") + body.count("for ") + body.count("while ")
+            bridged = any(ws.units[c].language != unit.language for c in unit.callees)
+            descriptor = (min(1.0, edges / max(len(ws.units), 1) / 3), float(bridged), emitted / len(ws.units),
+                          min(1.0, branches / 12))
+            elite = Elite(f"{unit.uid}:{outcome.wave_root[:8]}", outcome.stages_passed / 6, len(unit.callees),
+                          len(body.splitlines()))
+            if self.archive.add(descriptor, elite):
+                self.db.execute("INSERT OR REPLACE INTO mome_cvt_cells VALUES (?,?,?,?)",
+                                (self.run_id, self.archive.niche(descriptor), elite.node_id,
+                                 json.dumps(elite.objectives)))
+
+    # ---- dual audit and certification -------------------------------------------------------------------
+
+    def _dual_audit(self, harness: Harness, synthesizer: Synthesizer | None,
+                    compiler: SoftwareEpochContextCompiler, total_waves: int) -> None:
+        self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY)
+        self.stall.dual_audit_done = True
+        if synthesizer is None or not self.config.dual_critic:
+            return
+        ws = harness.ws
+        for name, unit in sorted(ws.units.items()):
+            if unit.lane != "LLM_BLU_NARROW":
+                continue
+            self._record_prefix(compiler)
+            spec = harness.specs[name]
+            try:
+                inputs = synthesizer.falsify(unit)
+            except BudgetExhausted:
+                self.emit("dual_skipped", unit=name, reason="budget")
+                continue
+            execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
+            found = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
+                                          spec.postconditions)
+            self.emit("dual", unit=name, proposed=len(inputs), confirmed=len(found))
+            if found:
+                self._pool(tuple(found[:4]))
+                self._repair_after_dual(harness, synthesizer, compiler, name, total_waves)
+
+    def _repair_after_dual(self, harness: Harness, synthesizer: Synthesizer,
+                           compiler: SoftwareEpochContextCompiler, name: str, total_waves: int) -> None:
+        unit = harness.ws.units[name]
+        witness = next(w for w in self._witness_pool() if w.unit_uid == unit.uid)
+        failure = f"counterexample input={witness.input_jcs} observed={witness.observed_jcs} " \
+                  f"violates={witness.violated_id}"
+        previous = harness.code[name]
+        for attempt in range(1, self.config.max_unit_repairs + 1):
+            self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt)
+            guidance = synthesizer.analyse(unit, failure, previous.body) \
+                if attempt == self.config.max_unit_repairs else ""
+            code, _ = synthesizer.compile(unit, failure=failure, previous=previous.body, guidance=guidance)
+            if code is None:
+                continue
+            outcome = harness.verify_wave([name], {name: code}, self._witness_pool(),
+                                          fuzz_seeds=self.config.fuzz_seeds)
+            if outcome.ok:
+                harness.commit(outcome, {name: code})
+                self.evidence.update(outcome.evidence)
+                wave = self.db.query("SELECT wave_id FROM wave_states WHERE run_id=? AND uid=?",
+                                     (self.run_id, unit.uid))
+                self._save_unit(wave[0]["wave_id"] if wave else 0, name, code)
+                return
+            self._route(outcome.failure, harness, outcome)
+            failure = outcome.failure.counterexample or outcome.failure.slice
+        raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
+                    f"{name}: a confirmed counterexample could not be repaired: {failure[:400]}",
+                    self._bug_certificate(Failure("STAGE_5", None, (name,), failure, failure), [name]), 0x21)
+
+    def _certify(self, harness: Harness, ws, cases: list[dict[str, Any]]) -> None:
+        replies = harness.runner.run_cases(ws, harness.current, cases)
+        passed = sum(case_passes(r, c["expect"]) for r, c in zip(replies, cases, strict=True))
+        hidden = list(self.config.hidden_cases)
+        hidden_replies = harness.runner.run_cases(ws, harness.current, hidden) if hidden else []
+        hidden_passed = sum(case_passes(r, c["expect"]) for r, c in zip(hidden_replies, hidden, strict=True))
+        leak_scanner.require_clean(leak_scanner.scan_tree(harness.current, _SKIP))
+        units = []
+        for name, unit in ws.units.items():
+            evidence = self.evidence[name]
+            proof = formal.prove_kernel(ws, unit, harness.specs[name].preconditions,
+                                        harness.specs[name].postconditions)
+            body = harness.code[name].body if name in harness.code else ""
+            units.append(gates.UnitEvidence(**{
+                **asdict(evidence), "formal_proof_digest": proof["proof_digest"] if proof else None,
+                "sentinel_present": "polyfax_sentinel" in body}))
+        self.result.hidden_total, self.result.hidden_passed = len(hidden), hidden_passed
+        self.result.committed_wave_integration_errors = len(cases) - passed
+        target = self.run_dir / "workspace"
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.copytree(harness.current, target, ignore=shutil.ignore_patterns(*_SKIP))
+        self._seal_certificate(tuple(units), declared=len(cases), executed=len(replies),
+                               fidelity=passed / len(cases) if cases else 1.0, hidden_total=len(hidden),
+                               hidden_passed=hidden_passed, wave_root=tree_root(harness.current))
+
+    def _seal_certificate(self, units: tuple[gates.UnitEvidence, ...], *, declared: int, executed: int,
+                          fidelity: float, hidden_total: int, hidden_passed: int, wave_root: str,
+                          untouched: float = 1.0) -> None:
+        toolchain = self.result.toolchain
+        evidence = gates.SystemEvidence(
+            units=units,
+            blueprint_digest_matches=seal_jcs(Tag.POLYFAX_INIT_LOCK_BLUEPRINT,
+                                              self.locked.blueprint.model_dump(mode="json"))
+            == self.locked.blueprint_digest,
+            oracle_digest_matches=seal_jcs(Tag.POLYFAX_LOCKED_ORACLE_PACK,
+                                           self.locked.oracle_pack.model_dump(mode="json"))
+            == self.locked.oracle_digest,
+            frozen_core_matches=frozen.verify_lock() == self.frozen_root,
+            declared_cases=declared, executed_cases=executed, untouched_byte_identity=untouched,
+            oracle_fidelity=fidelity, hidden_total=hidden_total, hidden_passed=hidden_passed)
+        results = gates.evaluate(evidence)
+        verdict, exit_code = gates.verdict(results)
+        tier = gates.system_tier(evidence)
+        scores = [u.eff_ms for u in units if u.eff_ms is not None]
+        rates = [u.spr for u in units if u.spr is not None]
+        certificate = cert.BuildCertificate(
+            run_id=self.run_id, verdict=verdict, tcb_tier=tier, blueprint_digest_0x07=self.locked.blueprint_digest,
+            oracle_digest_0x0b=self.locked.oracle_digest, frozen_core_root_0x19=self.frozen_root,
+            toolchain_digest_0x18=toolchain["digest_0x18"],
+            audit_receipt_digest_0x14=seal_jcs(
+                Tag.POLYFAX_AUTO_SPEC_AUDIT_RECEIPT,
+                json.loads((self.run_dir / "audit_receipt.json").read_text())),
+            final_wave_root_0x0e=wave_root, sandbox_backend=toolchain["sandbox_backend"],
+            network_isolation=toolchain["network_isolation"], kani_available=toolchain["kani_available"],
+            mutation_backend=mutation_audit.BACKEND, eff_mutation_score=min(scores) if scores else None,
+            spr=min(rates) if rates else None,
+            dual_witness_digests_0x13=tuple(seal_jcs(Tag.POLYFAX_DUAL_FALSIFIER_WITNESS,
+                                                     w.model_dump(mode="json")) for w in self._witness_pool()),
+            gate_results_jcs=canonical_jcs(results),
+            assumptions_ledger_digest_0x06=self.locked.blueprint.assumptions_ledger_blake3)
+        self.result.gates, self.result.tcb_tier = results, tier
+        self.result.units = [{**asdict(u), "tier": gates.unit_tier(u),
+                              "name": next((n for n, i in self.uids.items() if i == u.uid), u.uid)}
+                             for u in units]
+        failed = [g for g, ok in results.items() if not ok]
+        self._finish(exit_code, verdict, f"failed gates: {', '.join(failed)}" if failed else "", certificate, 0x0C)
+
+    # ---- brownfield -------------------------------------------------------------------------------------
+
+    def _brownfield(self, runner: Runner, scratch: Path) -> None:
+        if self.repo is None:
+            raise PreflightError("a brownfield build needs the repository path")
+        leaks = [f for f in leak_scanner.scan_tree(self.repo, _SKIP) if f.violation == "SECRET_LEAK"]
+        leak_scanner.require_clean(leaks)
+        harness = BrownfieldHarness(self.repo, self.design, runner, scratch / "brownfield")
+        harness.prepare()
+        base_snapshot = seal_jcs(Tag.POLYFAX_WAVE_SNAPSHOT_ROOT, harness.baseline_digests)
+        upstream = "unavailable"
+        if CbirBridge.available():
+            bridge = CbirBridge(runner.sandbox)
+            _, base = bridge.baseline(harness.baseline_dir)
+            upstream = base.name
+        self.emit("baseline", digest=base_snapshot, legacy_tests=len(harness.legacy.passed),
+                  context_builder=upstream)
+        if harness.acceptance_is_vacuous():
+            raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
+                        "the acceptance tests already pass before any change",
+                        cert.OracleInadequacyCertificate(
+                            reason="TAUTOLOGICAL_POSTCONDITION", measured_spr=1.0, measured_eff_ms=0.0,
+                            required_eff_ms=0.0, surviving_mutant_ids=("unchanged-baseline",)), 0x24)
+        grouped = harness.units_by_path()
+        self.result.waves_total = 1
+        compiler = SoftwareEpochContextCompiler(self.design, self.uids)
+        synthesizer = self._synthesizer(compiler, True)
+        pristine = {p: (harness.current / p).read_bytes() if (harness.current / p).is_file() else None
+                    for p in grouped}
+        replies: dict[str, dict] = {}
+        failure = ""
+        guidance = ""
+        for attempt in range(1, self.config.max_unit_repairs + 2):
+            self.mode(Mode.KAHN_WAVE_SYNTH if attempt == 1 else Mode.LOCAL_REPAIR, attempt=attempt)
+            for path, units in grouped.items():
+                if path in replies and failure and not any(u.name in failure or path in failure for u in units):
+                    continue
+                self._record_prefix(compiler)
+                source = pristine[path].decode() if pristine[path] is not None else ""
+                reply = synthesizer.patch(self.uids[units[0].name], path, [u.name for u in units], source,
+                                          failure=failure, guidance=guidance)
+                if reply and "escalation" in reply:
+                    spec_text = " ".join(u.spec for u in units)
+                    escalation = parse_escalation(reply, units[0].name, self.uids[units[0].name], spec_text)
+                    if escalation:
+                        self._escalate_brownfield(escalation, harness)
+                replies[path] = reply or {}
+            for path, content in pristine.items():
+                target = harness.current / path
+                if content is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(content)
+            items = {str(i.get("symbol")): str(i.get("code", "")) for r in replies.values()
+                     for i in r.get("items", []) if isinstance(i, dict)}
+            imports = {p: tuple(str(i) for i in r.get("imports", []) or []) for p, r in replies.items()}
+            problems = harness.apply(harness.current, items, imports)
+            if not problems:
+                outcome = harness.run_tests(harness.current)
+                lost = harness.legacy.passed - outcome.passed
+                if outcome.ok and not lost:
+                    break
+                failure = (f"legacy tests now failing: {sorted(lost)}\n" if lost else "") + outcome.log[-1500:]
+            else:
+                failure = "; ".join(problems)
+                if any("escape:" in p for p in problems):
+                    raise SecurityError("AST_PURITY_ESCAPE: " + failure)
+            self.emit("gates", wave=0, ok=False, detail=failure[-300:])
+            if attempt > self.config.max_unit_repairs:
+                raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
+                            f"repair exhausted: {failure[-600:]}",
+                            self._bug_certificate(Failure("STAGE_4", None, tuple(self.uids), failure[-1500:]),
+                                                  list(self.uids)), 0x21)
+            if attempt == self.config.max_unit_repairs:
+                first = next(iter(grouped.values()))[0]
+                guidance = synthesizer.analyse(
+                    _PathUnit(self.uids[first.name], first.name, first.language), failure[-900:], "")
+        identity = harness.untouched_identity()
+        leak_scanner.require_clean([f for p in harness.target_files() if (harness.current / p).is_file()
+                                    for f in leak_scanner.scan_text((harness.current / p).read_text(), p)
+                                    if p not in {t.path for t in self.design.test_files}])
+        self.completed_waves = [0]
+        for unit in self.design.units:
+            patched = next((str(i.get("code", "")) for i in replies.get(unit.path, {}).get("items", [])
+                            if i.get("symbol") == unit.name), "")
+            self._save_unit(0, unit.name, UnitCode(patched))
+        for unit in self.design.units:
+            report = harness.mutation(unit)
+            self.result.mutation[unit.name] = {**asdict(report), "advisory": True}
+        final = harness.run_tests(harness.current)
+        self.result.untouched_byte_identity = identity
+        now = tree_digests(harness.current)
+        self.result.changed_files = sorted(p for p in set(now) | set(harness.baseline_digests)
+                                           if now.get(p) != harness.baseline_digests.get(p))
+        self.result.committed_wave_integration_errors = len(final.failed)
+        for generated in ("Cargo.lock",):
+            if generated not in harness.baseline_digests:
+                (harness.current / generated).unlink(missing_ok=True)
+                if generated in self.result.changed_files:
+                    self.result.changed_files.remove(generated)
+        for name, source in (("workspace", harness.current), ("baseline", harness.baseline_dir)):
+            shutil.rmtree(self.run_dir / name, ignore_errors=True)
+            shutil.copytree(source, self.run_dir / name, ignore=shutil.ignore_patterns(*_SKIP))
+        declared = len(harness.legacy.passed | final.passed)
+        units = tuple(gates.UnitEvidence(uid=self.uids[u.name], lane="VERBATIM_PINNED", exercised=True)
+                      for u in self.design.units)
+        self._seal_certificate(units, declared=declared, executed=len(final.passed),
+                               fidelity=1.0 if final.ok else 0.0, hidden_total=0, hidden_passed=0,
+                               wave_root=tree_root(harness.current), untouched=identity)
+
+    def _escalate_brownfield(self, escalation: Escalation, harness: BrownfieldHarness) -> None:
+        certificate = cert.EscalationWitnessCertificate(
+            witness_kind=escalation.witness_kind, run_id=self.run_id,
+            blueprint_digest_0x07=self.locked.blueprint_digest,
+            ambiguous_contract_or_uid=f"{escalation.unit}: {escalation.ambiguous}", origin_wave_id=0,
+            origin_unit_uids=(escalation.uid,), competing_behaviors_jcs=canonical_jcs(list(escalation.behaviors)),
+            minimal_repro_trace=escalation.trace, preserved_wave_root_0x0e=tree_root(harness.baseline_dir))
+        raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, "AIRGAP_ESCALATION", escalation.ambiguous,
+                    certificate, 0x27)
+
+
+class _PathUnit:
+    def __init__(self, uid: str, name: str, language: str):
+        self.uid, self.name, self.language = uid, name, language

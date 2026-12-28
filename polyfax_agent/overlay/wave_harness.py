@@ -143,11 +143,17 @@ class Harness:
                 if name not in codes:
                     return self._fail(outcome, "STAGE_1", (name,), "no body was produced")
                 code = codes[name]
+                leaks = leak_scanner.scan_text("\n".join([code.body, *code.imports]), relative)
+                if leaks:
+                    return self._fail(outcome, "STAGE_1", (name,), f"{leaks[0].violation} in the body of {name}",
+                                      security_violation=leaks[0].violation)
                 found = ast_guard.purity_violations(unit.language, code.body, code.imports, self.extra_imports)
                 findings[name] = tuple(found)
                 if found:
                     text = "purity: " + "; ".join(found)
-                    return self._fail(outcome, "STAGE_1", (name,), text, counterexample=text)
+                    escape = any(f.startswith("escape:") for f in found)
+                    return self._fail(outcome, "STAGE_1", (name,), text, counterexample=text,
+                                      security_violation="AST_PURITY_ESCAPE" if escape else None)
             write_text(self.staging, relative, content)
         outcome.stages_passed = 1
 
@@ -175,7 +181,8 @@ class Harness:
             bad_post = "ok" in reply and not all(predicates.evaluate(p, case["input"], reply["ok"]) for p in post)
             if not case_passes(reply, case["expect"]) or bad_post:
                 return self._fail(outcome, "STAGE_4", (case["unit"],), describe(case, reply),
-                                  counterexample=describe(case, reply), sentinel_reached="sentinel" in reply)
+                                  counterexample=describe(case, reply), sentinel_reached="sentinel" in reply,
+                                  interface_parity=0.0 if "schema_violation" in reply else 1.0)
         for name in names:
             unit = ws.units[name]
             if unit.lane != "LLM_BLU_NARROW":
@@ -261,6 +268,10 @@ class Harness:
         """Lookup-table heuristic, confirmed by renaming string identifiers when the evidence is thin."""
         cases = self.cases_for((name,))
         text = self._spec_text(name)
+        fingerprints = ast_guard.case_fingerprints(self.ws.units[name].language, code.body,
+                                                   [c["input"] for c in cases], text)
+        if fingerprints:
+            return fingerprints
         evidence = ast_guard.lookup_table_evidence(code.body, [c["input"] for c in cases], text)
         if len(evidence) >= ast_guard.LOOKUP_THRESHOLD:
             return evidence
@@ -293,6 +304,9 @@ class Harness:
         def evaluate(mutants: list[mutation_audit.Mutant]) -> list[str]:
             expected = self.runner.run_cases(self.ws, self.staging, probes)
             clone_tree(self.staging, self.mutants)
+            # Callees in other languages are called as built programs, which the clone leaves out.
+            if (self.staging / "bin").is_dir():
+                shutil.copytree(self.staging / "bin", self.mutants / "bin", dirs_exist_ok=True)
             results = []
             for mutant in mutants:
                 relative, content = unit_source(self.ws, unit, UnitCode(mutant.body, code.imports))

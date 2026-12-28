@@ -1,0 +1,417 @@
+"""Plane 1: drafts designs, renders Action Cards and enforces the digest lock. It never executes a build.
+
+Approval binds to exact digests. Any edit or chat turn voids them until the five-stage audit runs again.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit
+from polyfax_agent.consistency.blueprint_builder import Locked, lock_design
+from polyfax_agent.control.deepseek_provider import FLASH, Provider, estimate_tokens
+from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
+from polyfax_agent.planner import workspace_context as context
+from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
+from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import CardError, PreflightError, ProviderError
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
+from polyfax_agent.storage.state_db import StateDB
+
+MAX_DRAFT_ROUNDS = 3
+MAX_CLARIFY_ROUNDS = 3
+_UNAPPROVED = "0" * 64
+
+
+@dataclass(frozen=True)
+class Approval:
+    design: BuildSpec
+    locked: Locked
+    budget_cap_usd: float
+    request: str
+    parent_blueprint_digest: str | None
+    approval_digest: str
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def _jcs_field(item: dict[str, Any], key: str, default: Any = None) -> str:
+    value = item.pop(key, default)
+    return "" if value in (None, "", {}) else canonical_jcs(value)
+
+
+def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> BuildSpec:
+    """Normalise a planner reply into the closed design schema. Unknown keys are dropped, types enforced."""
+    def pick(item: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            raise PreflightError(f"planner returned a non-object entry: {_text(item)[:80]}")
+        return {k: item[k] for k in keys if k in item and item[k] is not None}
+
+    units = []
+    for raw in reply.get("units") or []:
+        unit = pick(raw, ("name", "language", "signature", "spec", "path", "emitter_kind", "preconditions",
+                          "postconditions", "invariants", "callees", "security_boundary"))
+        unit["emitter_spec_jcs"] = _jcs_field(dict(raw), "emitter_spec") if unit.get("emitter_kind") else ""
+        if unit.get("emitter_kind") and not unit["emitter_spec_jcs"]:
+            unit["emitter_spec_jcs"] = "{}"
+        units.append(unit)
+    wires = []
+    for raw in reply.get("wire_contracts") or []:
+        wire = pick(raw, ("contract_id", "producer_lang", "consumer_lang", "source"))
+        wire["producer_schema_jcs"] = canonical_jcs(raw.get("producer_schema", {}))
+        wire["consumer_schema_jcs"] = canonical_jcs(raw.get("consumer_schema", {}))
+        wires.append(wire)
+    constraints = []
+    for raw in reply.get("constraints") or []:
+        entry = pick(raw, ("id", "lhs", "op", "rhs", "source", "statement"))
+        entry["rhs"] = str(entry.get("rhs", ""))
+        entry["lhs"] = [{"var": t.get("var", ""), "coeff": str(t.get("coeff", 1))} for t in entry.get("lhs", [])]
+        constraints.append(entry)
+    assumptions = [{**pick(raw, ("category", "statement")), "provenance": "PLANNER_INFERRED_APPROVED"}
+                   for raw in reply.get("assumptions") or []]
+    try:
+        return BuildSpec(
+            title=str(reply.get("title") or request_title)[:120], mode=mode, summary=str(reply.get("summary", "")),
+            types=reply.get("types") or {}, units=tuple(units), wire_contracts=tuple(wires),
+            constraints=tuple(constraints),
+            dependencies=tuple(pick(d, ("clause_id", "ecosystem", "package", "constraint", "source"))
+                               for d in reply.get("dependencies") or []),
+            assumptions=tuple(assumptions),
+            open_questions=tuple(str(q) for q in reply.get("open_questions") or []))
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        raise PreflightError(f"planner reply does not fit the schema at {first['loc']}: {first['msg']}") from exc
+
+
+def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0) -> list[dict[str, Any]]:
+    cases = []
+    for raw in reply.get("cases") or []:
+        if isinstance(raw, dict) and raw.get("unit") in known and raw.get("kind") in ("ok", "nok") \
+                and isinstance(raw.get("input"), dict) and isinstance(raw.get("expect"), dict):
+            cases.append({"case_id": f"{raw['unit']}-{start + len(cases) + 1}", "unit": raw["unit"],
+                          "kind": raw["kind"], "input_jcs": canonical_jcs(raw["input"]),
+                          "expect_jcs": canonical_jcs(raw["expect"]), "authority": "SPEC_DERIVED_PRE_IMPL"})
+    return cases
+
+
+def assumptions_digest(design: BuildSpec) -> str:
+    return seal_jcs(Tag.POLYFAX_ASSUMPTION_LEDGER, [a.model_dump(mode="json") for a in design.assumptions])
+
+
+def assumption_ids(design: BuildSpec) -> list[str]:
+    return [f"asm_{seal_jcs(Tag.POLYFAX_ASSUMPTION_LEDGER, [a.category, a.statement])[:8]}"
+            for a in design.assumptions]
+
+
+def card_blueprint_digest(design: BuildSpec) -> str:
+    """The INIT_LOCK digest before approval. An unlockable (infeasible or malformed) design hashes its IR."""
+    try:
+        return lock_design(design, _UNAPPROVED).blueprint_digest
+    except (PreflightError, ValueError, KeyError, TypeError):
+        return seal_jcs(Tag.POLYFAX_SYSTEM_TOPOLOGY_IR, design.model_dump(mode="json"))
+
+
+class PlannerService:
+    def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None):
+        """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed."""
+        self.project, self.db, self.provider_for = Path(project), db, provider_for
+        self.pricing = pricing or Pricing.load()
+
+    # ---- session state ----------------------------------------------------------------------------------
+
+    def _load(self, session_id: str) -> tuple[str, dict[str, Any]]:
+        found = self.db.load_session(session_id)
+        if not found:
+            raise CardError(400, f"unknown plan session {session_id!r}")
+        return found
+
+    def _save(self, state: str, payload: dict[str, Any]) -> None:
+        self.db.save_session(payload["session_id"], state, payload)
+
+    def design(self, session_id: str) -> BuildSpec:
+        return BuildSpec.model_validate(self._load(session_id)[1]["design"])
+
+    # ---- model calls ------------------------------------------------------------------------------------
+
+    def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str]) -> dict[str, Any]:
+        if self.provider_for is None:
+            raise PreflightError("planning from prose needs a model provider")
+        provider: Provider = self.provider_for(payload["session_id"])
+        user = f"MODE: {mode}\n" + "".join(f"\n## {k}\n{v}\n" for k, v in sections.items() if v)
+        if estimate_tokens(PLANNER_PROTOCOL + user) > context.INPUT_CAP_TOKENS:
+            raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
+        for attempt in (1, 2):
+            reply = provider.call("planner", PLANNER_PROTOCOL, user, label=f"plan:{mode.lower()}")
+            if reply is not None:
+                return reply
+            user += "\nThe previous reply was not one complete JSON object. Be more concise." if attempt == 1 else ""
+        raise ProviderError("the planner did not return JSON")
+
+    @staticmethod
+    def _contract_json(design: BuildSpec) -> str:
+        data = design.model_dump(mode="json")
+        data.pop("cases", None)
+        data.pop("test_files", None)
+        return canonical_jcs(data)
+
+    def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str) -> list[dict]:
+        cases: list[dict[str, Any]] = []
+        for start in range(0, len(names), 2):
+            batch = names[start:start + 2]
+            reply = self._call(payload, "CASES", {
+                "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
+                "UNITS": ", ".join(batch), "PROBLEMS WITH THE PREVIOUS CASES": notes})
+            cases += cases_from_reply(reply, set(batch), len(cases))
+        return cases
+
+    def _draft_design(self, payload: dict[str, Any], workspace: str, mode: str, supplied_cases: list[dict],
+                      supplied_tests: list[dict]) -> tuple[BuildSpec, AuditOutcome]:
+        request = payload["request"]
+        design: BuildSpec | None = None
+        outcome: AuditOutcome | None = None
+        contract_notes = case_notes = ""
+        cases: list[dict] = []
+        tests = list(supplied_tests)
+        for _ in range(MAX_DRAFT_ROUNDS):
+            if design is None or contract_notes:
+                reply = self._call(payload, "CONTRACT", {
+                    "BUILD MODE": mode, "REQUEST": request, "WORKSPACE": workspace,
+                    "PREVIOUS DRAFT": self._contract_json(design) if design else "",
+                    "PROBLEMS TO FIX": contract_notes})
+                try:
+                    design = design_from_reply(reply, mode, request[:80])
+                except PreflightError as exc:
+                    contract_notes = str(exc)
+                    continue
+                payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
+                cases = []
+            contract_notes = ""
+            early = audit(design, request)
+            if early.infeasible:
+                return design, early
+            llm_units = [u.name for u in design.units if not u.emitter_kind]
+            if mode == "GREENFIELD":
+                have = {c["unit"] for c in supplied_cases}
+                wanted = [n for n in llm_units if n not in have]
+                redo = [n for n in wanted if n in case_notes] if case_notes else wanted
+                if not cases or redo:
+                    kept = [c for c in cases if c["unit"] not in (redo or wanted)]
+                    cases = kept + self._cases(payload, design, redo or wanted, case_notes) if (redo or wanted) else []
+            elif not supplied_tests:
+                reply = self._call(payload, "TESTS", {
+                    "REQUEST": request, "DESIGN": self._contract_json(design), "WORKSPACE": workspace,
+                    "PROBLEMS WITH THE PREVIOUS TESTS": case_notes})
+                tests = [{"path": str(t.get("path", "")), "content": str(t.get("content", "")),
+                          "authority": "SPEC_DERIVED_PRE_IMPL"}
+                         for t in reply.get("test_files") or [] if isinstance(t, dict)]
+            design = BuildSpec.model_validate({**design.model_dump(mode="json"), "cases": supplied_cases + cases,
+                                               "test_files": tests})
+            outcome = audit(design, request)
+            if outcome.passed or outcome.infeasible:
+                return design, outcome
+            contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage != 4)[:1500]
+            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:1500]
+        if design is None:
+            raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
+        return design, outcome or audit(design, request)
+
+    # ---- cards ------------------------------------------------------------------------------------------
+
+    def _projection(self, design: BuildSpec) -> dict[str, Any]:
+        llm = sum(not u.emitter_kind for u in design.units)
+
+        def cost(calls: int, prompt: int, output: int) -> float:
+            return round(calls * self.pricing.cost(FLASH, prompt, 0, output), 5)
+
+        return {"llm_units": llm, "deterministic_units": len(design.units) - llm,
+                "expected_usd": cost(2 * llm, 4000, 500), "worst_case_usd": cost(8 * llm, 9600, 4096),
+                "planner_daily_allowance_usd": PLANNER_DAILY_USD}
+
+    def _card(self, payload: dict[str, Any], state: str) -> ActionCard:
+        design = BuildSpec.model_validate(payload["design"])
+        live = state not in ("STALE_EDITED", "DRAFTING")
+        previews = {}
+        for unit in design.units:
+            found = [c for c in design.cases if c.unit == unit.name]
+            previews[unit.name] = {
+                "ok": sum(c.kind == "ok" for c in found), "nok": sum(c.kind == "nok" for c in found),
+                "scenarios": [{"kind": c.kind, "input": c.input_jcs, "expect": c.expect_jcs} for c in found[:6]]}
+        for test in design.test_files:
+            previews[test.path] = {"authority": test.authority, "content": test.content[:800]}
+        return ActionCard(
+            plan_session_id=payload["session_id"], entry_flow=payload["entry_flow"], card_state=state,
+            blueprint_digest=card_blueprint_digest(design) if live else None,
+            audit_receipt_digest=payload.get("receipt_digest") if live else None,
+            assumptions_digest=assumptions_digest(design) if live else None,
+            parent_blueprint_digest=payload.get("parent"),
+            architecture_summary={
+                "title": design.title, "mode": design.mode, "summary": design.summary,
+                "units": [{"name": u.name, "language": u.language, "signature": u.signature,
+                           "callees": list(u.callees), "emitter": u.emitter_kind, "spec": u.spec}
+                          for u in design.units]},
+            oracle_preview=previews,
+            assumptions=tuple({"id": i, **a.model_dump(mode="json")}
+                              for i, a in zip(assumption_ids(design), design.assumptions, strict=True)),
+            open_questions=design.open_questions, clarification_chips=tuple(payload.get("chips", [])),
+            cost_projection=self._projection(design), autospec_audit=payload.get("audit", {}))
+
+    def _settle(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome) -> ActionCard:
+        payload["design"] = design.model_dump(mode="json")
+        receipt = outcome.receipt.model_dump(mode="json")
+        payload["receipt_digest"] = seal_jcs(Tag.POLYFAX_AUTO_SPEC_AUDIT_RECEIPT, receipt)
+        payload["audit"] = {
+            "passed": outcome.passed, "infeasible": outcome.infeasible, "receipt": receipt,
+            "findings": [f"{f.code}: {f.message}" for f in outcome.findings],
+            "contradictions": [{"backend": c.backend, "clause_ids": list(c.clause_ids)}
+                               for c in outcome.contradictions]}
+        if outcome.infeasible:
+            state = "INFEASIBLE"
+        elif not outcome.passed:
+            state = "NEEDS_CLARIFICATION" if payload.get("rounds", 0) < MAX_CLARIFY_ROUNDS else "REFUSED"
+        elif payload["entry_flow"] == "DIRECT_TO_BUILDER":
+            state = "AWAITING_ASSUMPTIONS_APPROVAL"
+        else:
+            state = "READY_FOR_APPROVAL"
+        self._save(state, payload)
+        return self._card(payload, state)
+
+    # ---- public API -------------------------------------------------------------------------------------
+
+    def draft(self, request: str, entry_flow: EntryFlow = "INTERACTIVE_FLASH_PLANNER", *,
+              files: list[Path] | None = None, repo: Path | None = None, examples: list[dict] | None = None,
+              acceptance: list[dict] | None = None) -> ActionCard:
+        if not request.strip():
+            raise PreflightError("the request is empty")
+        payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request.strip(),
+                   "entry_flow": entry_flow, "rounds": 0}
+        artifacts = context.ingest(self.project, files or [])
+        slice_report: dict[str, Any] = {}
+        if repo is not None:
+            found, slice_report = context.impact_slice(Path(repo), request)
+            artifacts += found
+        workspace, selected = context.pack(artifacts) if artifacts else ("", {})
+        context._screen("request", request)
+        payload.update(mode="BROWNFIELD_PATCH" if repo is not None else "GREENFIELD", workspace=workspace,
+                       repo=str(Path(repo).resolve()) if repo is not None else None,
+                       ingest={"selected": selected, **slice_report}, examples=examples or [],
+                       acceptance=acceptance or [])
+        design, outcome = self._draft_design(payload, workspace, payload["mode"], payload["examples"],
+                                             payload["acceptance"])
+        return self._settle(payload, design, outcome)
+
+    def import_design(self, design: BuildSpec, request: str = "",
+                      entry_flow: EntryFlow = "DIRECT_TO_BUILDER") -> ActionCard:
+        """A structured design supplied by the user: audited, no model involved."""
+        payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request, "entry_flow": entry_flow,
+                   "rounds": 0, "mode": design.mode}
+        return self._settle(payload, design, audit(design, request))
+
+    def card(self, session_id: str) -> ActionCard:
+        state, payload = self._load(session_id)
+        return self._card(payload, state)
+
+    def clarify(self, session_id: str, answer: str) -> ActionCard:
+        state, payload = self._load(session_id)
+        if state == "LOCKED_DISPATCHED":
+            raise CardError(409, "this card was already dispatched")
+        context._screen("answer", answer)
+        payload["rounds"] = payload.get("rounds", 0) + 1
+        payload["request"] += f"\nClarification: {answer.strip()}"
+        self._save("STALE_EDITED", payload)
+        design, outcome = self._draft_design(payload, payload.get("workspace", ""), payload["mode"],
+                                             payload.get("examples", []), payload.get("acceptance", []))
+        return self._settle(payload, design, outcome)
+
+    def edit(self, session_id: str, design: BuildSpec) -> ActionCard:
+        """Any edit voids both digests until `reaudit` runs."""
+        state, payload = self._load(session_id)
+        if state == "LOCKED_DISPATCHED":
+            raise CardError(409, "this card was already dispatched")
+        payload["design"] = design.model_dump(mode="json")
+        payload.pop("receipt_digest", None)
+        self._save("STALE_EDITED", payload)
+        return self._card(payload, "STALE_EDITED")
+
+    def reaudit(self, session_id: str) -> ActionCard:
+        _, payload = self._load(session_id)
+        design = BuildSpec.model_validate(payload["design"])
+        return self._settle(payload, design, audit(design, payload["request"]))
+
+    def approve(self, session_id: str, blueprint_digest: str | None, assumptions: str | None,
+                approved_assumption_ids: list[str], budget_cap_usd: float) -> Approval:
+        state, payload = self._load(session_id)
+        if not blueprint_digest or not assumptions:
+            raise CardError(400, "blueprint_digest and assumptions_digest are required")
+        if state == "INFEASIBLE":
+            raise CardError(422, "the specification is certified infeasible; nothing can be approved")
+        if state == "STALE_EDITED":
+            raise CardError(409, "the card was edited; audit it again and approve the new digest")
+        if state not in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL"):
+            raise CardError(409, f"card state {state} cannot be approved")
+        design = BuildSpec.model_validate(payload["design"])
+        if blueprint_digest != card_blueprint_digest(design) or assumptions != assumptions_digest(design):
+            raise CardError(409, "digest mismatch: the card changed since it was shown")
+        missing = sorted(set(assumption_ids(design)) - set(approved_assumption_ids))
+        if missing:
+            raise CardError(409, f"unapproved assumptions: {', '.join(missing)}")
+        outcome = audit(design, payload["request"])
+        if outcome.infeasible:
+            raise CardError(422, "the specification is infeasible")
+        if not outcome.passed:
+            raise CardError(409, "the design no longer passes the audit")
+        if not 0 < budget_cap_usd <= 1000:
+            raise CardError(400, "budget_cap_usd must be positive")
+        approval = seal_jcs(Tag.POLYFAX_ACTION_CARD, {
+            "session": session_id, "blueprint": blueprint_digest, "assumptions": assumptions,
+            "approved": sorted(approved_assumption_ids), "budget_cap_usd": str(budget_cap_usd)})
+        locked = lock_design(design, approval)
+        self._save("LOCKED_DISPATCHED", payload)
+        return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval)
+
+    def revise(self, session_id: str, witness: dict[str, Any], answer: str) -> ActionCard:
+        """A revision card for a mid-build escalation, chained to the dispatched blueprint."""
+        state, payload = self._load(session_id)
+        if state != "LOCKED_DISPATCHED":
+            raise CardError(409, "only a dispatched card can be revised")
+        context._screen("answer", answer)
+        design = BuildSpec.model_validate(payload["design"])
+        parent = witness.get("blueprint_digest_0x07")
+        question = {k: witness.get(k) for k in (
+            "ambiguous_contract_or_uid", "competing_behaviors_jcs", "minimal_repro_trace")}
+        reply = self._call(payload, "REVISE", {
+            "REQUEST": payload["request"], "DESIGN": canonical_jcs(design.model_dump(mode="json")),
+            "BUILDER QUESTION": json.dumps(question), "USER ANSWER": answer})
+        updates = {str(u.get("name")): u for u in reply.get("units") or [] if isinstance(u, dict)}
+        updates = {name: u for name, u in updates.items() if name in {x.name for x in design.units}}
+        if not updates:
+            raise PreflightError("the revision names no existing unit")
+        data = design.model_dump(mode="json")
+        for unit in data["units"]:
+            change = updates.get(unit["name"])
+            if change:
+                unit["spec"] = str(change.get("spec") or unit["spec"])
+                if change.get("postconditions") is not None:
+                    unit["postconditions"] = [str(p) for p in change["postconditions"]]
+        new_cases = cases_from_reply(reply, set(updates), 100)
+        data["cases"] = [c for c in data["cases"]] + new_cases
+        data["open_questions"] = []
+        data["assumptions"] += [
+            {"category": a.get("category"), "statement": a.get("statement"), "value_jcs": "null",
+             "provenance": "PLANNER_INFERRED_APPROVED"}
+            for a in reply.get("assumptions") or [] if isinstance(a, dict)]
+        payload["request"] += f"\nDecision: {answer.strip()}"
+        payload.update(entry_flow="ESCALATION_REVISION", parent=parent)
+        try:
+            revised = BuildSpec.model_validate(data)
+        except ValidationError as exc:
+            raise PreflightError(f"the revision does not fit the schema: {exc.errors()[0]['msg']}") from exc
+        return self._settle(payload, revised, audit(revised, ""))

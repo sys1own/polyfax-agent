@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import ClassVar, Literal
 
 from pydantic import Field
 
@@ -37,6 +37,8 @@ class OracleCase(Frozen):
 
 class TestFile(Frozen):
     """Brownfield acceptance or regression test, run with the native runner."""
+
+    __test__: ClassVar[bool] = False  # a schema, not a pytest class
 
     path: str
     content: str

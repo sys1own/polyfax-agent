@@ -74,6 +74,18 @@ IMPORT_ALLOW = {
 }
 
 
+# Constructs that break the build contract but reach nothing outside the process: these go to repair.
+HYGIENE_NAMES = frozenset({"exit", "quit", "abort", "_Exit", "quick_exit", "todo", "unimplemented",
+                           "polyfax_sentinel", "__builtin_trap", "recover", "print", "println", "input_",
+                           "breakpoint"})
+HYGIENE_TEXT = frozenset({r"\bNotImplementedError\b", r"\bSystemExit\b", r"\bimport\b", r"\bpanic\(",
+                          r"\bprocess::exit\b", r"#\s*define", r"#\s*pragma"})
+DANGEROUS_IMPORTS = re.compile(
+    r"^<?(os|sys|subprocess|socket|shutil|ctypes|importlib|builtins|pickle|multiprocessing|threading|urllib|"
+    r"http|requests|asyncio|pathlib|std::process|std::net|std::fs|std::env|std::ffi|std::os|os/exec|net|"
+    r"syscall|unsafe|reflect|cstdlib|cstdio|fstream|filesystem|unistd\.h|thread)([./:]|>?$)")
+
+
 @cache
 def parser(language: str) -> Parser:
     module, attr = _GRAMMARS[language]
@@ -116,21 +128,24 @@ def check_imports(language: str, imports: tuple[str, ...], extra_allowed: tuple[
         ok = base in allowed or (language == "python" and base.split(".")[0] in allowed) or \
             (language == "rust" and any(base == a or base.startswith(a + "::") for a in allowed))
         if not ok:
-            found.append(f"import not allowed: {name}")
+            kind = "escape" if DANGEROUS_IMPORTS.match(base) else "disallowed"
+            found.append(f"{kind}: import not allowed: {name}")
     return found
 
 
 def purity_violations(language: str, body: str, imports: tuple[str, ...] = (),
                       extra_allowed: tuple[str, ...] = ()) -> list[str]:
+    """Findings prefixed `escape:` halt the run (exit 6); `disallowed:` findings go to repair."""
     root, source, _ = parse_body(language, body)
     found = check_imports(language, imports, extra_allowed)
     if root.has_error:
-        found.append("body does not parse")
+        found.append("disallowed: body does not parse")
     code = _strip_literals(root, source)
     for pattern in FORBIDDEN_TEXT[language]:
         match = re.search(pattern, code)
         if match:
-            found.append(f"forbidden construct: {match.group(0).strip()}")
+            kind = "disallowed" if pattern in HYGIENE_TEXT else "escape"
+            found.append(f"{kind}: forbidden construct: {match.group(0).strip()}")
     for node in walk(root):
         if node.type in ("call", "call_expression", "new_expression", "macro_invocation"):
             target = node.child_by_field_name("function") or node.child_by_field_name("constructor") or \
@@ -139,7 +154,8 @@ def purity_violations(language: str, body: str, imports: tuple[str, ...] = (),
                 text = source[target.start_byte:target.end_byte].decode()
                 name = text.split("::")[-1] if language in ("rust", "cpp20") else text
                 if name in FORBIDDEN_NAMES[language]:
-                    found.append(f"forbidden call: {text}")
+                    kind = "disallowed" if name in HYGIENE_NAMES else "escape"
+                    found.append(f"{kind}: forbidden call: {text}")
         elif node.type in ("import_statement", "import_from_statement") and language == "python":
             module = node.child_by_field_name("module_name") or node.child_by_field_name("name")
             if module is not None:
@@ -151,7 +167,7 @@ def purity_violations(language: str, body: str, imports: tuple[str, ...] = (),
                 found += check_imports(language, (text,), extra_allowed)
         elif node.type == "identifier" and language in ("typescript", "javascript"):
             if source[node.start_byte:node.end_byte].decode() in FORBIDDEN_NAMES[language]:
-                found.append(f"forbidden global: {source[node.start_byte:node.end_byte].decode()}")
+                found.append(f"escape: forbidden global: {source[node.start_byte:node.end_byte].decode()}")
     return sorted(set(found))
 
 
@@ -179,3 +195,40 @@ def lookup_table_evidence(body: str, case_inputs: list[Any], spec_text: str) -> 
 
 
 LOOKUP_THRESHOLD = 3
+
+_EQUALITY = re.compile(
+    r"(?:\binput\.(\w+)\s*===?\s*(-?\d+|\"[^\"]*\"|'[^']*'))|(?:(-?\d+|\"[^\"]*\"|'[^']*')\s*===?\s*input\.(\w+))")
+_LITERAL_TUPLE = re.compile(r"(?<![\w\]>])\(\s*(-?\d+(?:\s*,\s*-?\d+)+)\s*\)")
+
+
+def case_fingerprints(language: str, body: str, case_inputs: list[Any], spec_text: str) -> list[str]:
+    """Branches that pick out one locked case by testing several of its input values for equality.
+
+    A condition such as `input.used == 8 && input.amount == 3`, or a literal tuple `(8, 3)`, that matches a
+    fixture and is not stated by the specification is a memorised answer, whatever the numbers' size.
+    """
+    def flat(name: str) -> str:
+        return name.replace("_", "").lower()
+
+    def stated(value: str) -> bool:
+        return re.search(rf"(?<![\w.]){re.escape(value)}(?![\w.])", spec_text) is not None
+
+    cases = [{flat(k): str(v) for k, v in c.items() if isinstance(v, (int, str)) and not isinstance(v, bool)}
+             for c in case_inputs if isinstance(c, dict)]
+    root, source, _ = parse_body(language, body)
+    conditions = []
+    for node in walk(root):
+        condition = node.child_by_field_name("condition") if "if" in node.type or "ternary" in node.type else None
+        if condition is not None:
+            conditions.append(source[condition.start_byte:condition.end_byte].decode("utf-8", "replace"))
+    found = []
+    for text in conditions:
+        pairs = {flat(a or d): (b or c).strip("\"'") for a, b, c, d in _EQUALITY.findall(text)}
+        if len(pairs) >= 2 and any(all(case.get(f) == v for f, v in pairs.items()) for case in cases) \
+                and not all(stated(v) for v in pairs.values()):
+            found.append(" and ".join(f"{f}={v}" for f, v in sorted(pairs.items())))
+    for match in _LITERAL_TUPLE.finditer(body):
+        values = [v.strip() for v in match.group(1).split(",")]
+        if any(all(v in case.values() for v in values) for case in cases) and not all(stated(v) for v in values):
+            found.append(f"tuple ({', '.join(values)})")
+    return found

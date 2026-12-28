@@ -14,7 +14,8 @@ from polyfax_agent.schemas.errors import PreflightError
 EMITTER_VERSION = "1.0"
 BINARY = {"add": "+", "sub": "-", "mul": "*", "div": "/", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
           "eq": "==", "and": "&&", "or": "||"}
-IMPLEMENTED = ("NUMERICAL_MATH_KERNEL", "FSM_TRANSITION_TABLE", "CLI_ARG_PARSER")
+IMPLEMENTED = ("NUMERICAL_MATH_KERNEL", "FSM_TRANSITION_TABLE", "CLI_ARG_PARSER", "DATA_SCHEMA_CODEC",
+               "FFI_PYO3_CBINDGEN_GLUE")
 
 
 def kernel_expr(node: dict[str, Any], language: str, kind: str, names: set[str], field_of) -> str:
@@ -261,8 +262,31 @@ def _cli(ws: Workspace, unit: Unit, language: str) -> str:
     return "\n".join(out)
 
 
+def _codec(ws: Workspace, unit: Unit, language: str) -> str:
+    """Record in, the same record out: the generated per-language codec validates and re-encodes it."""
+    if unit.in_type != unit.out_type:
+        raise PreflightError("codec units take and return the same record type")
+    return {"python": "return input", "rust": "Ok(input)", "go": "return input, nil"}.get(language, "return input;")
+
+
+def _ffi(ws: Workspace, unit: Unit, language: str) -> str:
+    """A Python unit that calls one Rust unit in-process through the generated C ABI (PyO3 is not used)."""
+    callee = ws.units.get(unit.callees[0]) if len(unit.callees) == 1 else None
+    if language != "python" or callee is None or callee.language != "rust" or \
+            (callee.in_type, callee.out_type) != (unit.in_type, unit.out_type):
+        raise PreflightError("FFI glue units are Python, with one Rust callee of the same input and output types")
+    return "\n".join([
+        "import os", "from pffi import RustLibrary", "from pfruntime import to_wire", "import pftypes",
+        "path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'bin', 'libpfx.so')",
+        f"reply = RustLibrary(path).call({callee.name!r}, to_wire(input))",
+        "if 'ok' in reply:", f"    return pftypes.dec_{unit.out_type}(reply['ok'])",
+        "if 'err' in reply:", "    raise PolyError(reply['err'])",
+        "raise RuntimeError('ffi failure: ' + str(reply)[:200])"])
+
+
 def emit_body(ws: Workspace, unit: Unit) -> str:
-    builders = {"NUMERICAL_MATH_KERNEL": _kernel, "FSM_TRANSITION_TABLE": _fsm, "CLI_ARG_PARSER": _cli}
+    builders = {"NUMERICAL_MATH_KERNEL": _kernel, "FSM_TRANSITION_TABLE": _fsm, "CLI_ARG_PARSER": _cli,
+                "DATA_SCHEMA_CODEC": _codec, "FFI_PYO3_CBINDGEN_GLUE": _ffi}
     if unit.emitter_kind not in builders:
         raise PreflightError(f"UNSUPPORTED_LANGUAGE_EMITTER: {unit.emitter_kind or 'none'}")
     return builders[unit.emitter_kind](ws, unit, unit.language)

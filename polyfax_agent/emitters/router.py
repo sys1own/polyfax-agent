@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from polyfax_agent.emitters import cpp_lang, go_lang, logic, python_lang, rust_lang
+from polyfax_agent.emitters import cpp_lang, ffi, go_lang, logic, python_lang, rust_lang
 from polyfax_agent.emitters.model import Unit, Workspace
 from polyfax_agent.emitters.node_lang import NodeBackend
 
@@ -41,6 +41,10 @@ def render_unit(ws: Workspace, unit: Unit, body: str | None, imports: tuple[str,
     return backend.unit_file(ws, unit, body, imports)
 
 
+def uses_ffi(ws: Workspace) -> bool:
+    return any(u.emitter_kind == "FFI_PYO3_CBINDGEN_GLUE" for u in ws.units.values())
+
+
 def workspace_files(ws: Workspace) -> dict[str, str]:
     """All generated support files (codecs, dispatchers, bridges); no unit files."""
     commands = {lang: BACKENDS[lang].run_argv() for lang in ws.languages}
@@ -49,4 +53,6 @@ def workspace_files(ws: Workspace) -> dict[str, str]:
         files.update(BACKENDS[language].support_files(ws, commands))
     if "go" in ws.languages:
         files["go/pfxif.go"] = logic.GO_IF
+    if uses_ffi(ws):
+        files.update(ffi.glue_files(ws, files["rust/src/main.rs"]))
     return files

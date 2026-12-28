@@ -1,0 +1,173 @@
+"""Delivery of a certified run: clean-room archive, brownfield patch, or opt-in atomic merge-back."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
+from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
+from polyfax_agent.storage.sealing import Tag, seal_file
+from polyfax_agent.verify_core import leak_scanner
+
+ARCHIVE_EXTRAS = ("BUILD_DOSSIER.md", "certificate.json")
+
+
+class NotCertified(PolyfaxError):
+    exit_code = PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED
+
+
+def _files(root: Path) -> dict[str, Path]:
+    return {p.relative_to(root).as_posix(): p for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def _digests(root: Path) -> dict[str, str]:
+    return {name: seal_file(Tag.POLYFAX_RAW_FILE_BYTES, path) for name, path in _files(root).items()}
+
+
+def _require_certified(run_dir: Path) -> None:
+    summary = audit_run(run_dir)
+    if summary["build_exit_code"] != 0:
+        raise NotCertified(f"only a certified build can be exported; this run is {summary['verdict']}")
+
+
+def _scan(texts: dict[str, str]) -> None:
+    leak_scanner.require_clean(leak_scanner.scan_files(texts))
+
+
+def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
+    if not shutil.which("git"):
+        raise PreflightError("git is required for patch export")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_AUTHOR_NAME": "polyfax", "GIT_AUTHOR_EMAIL": "polyfax@localhost",
+           "GIT_COMMITTER_NAME": "polyfax", "GIT_COMMITTER_EMAIL": "polyfax@localhost"}
+    return subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd,
+                          env=env, capture_output=True)
+
+
+def export_archive(run_dir: Path, out: Path) -> dict[str, str]:
+    """Deterministic zip holding only the verified code, the certificate and the dossier."""
+    run_dir, out = Path(run_dir), Path(out)
+    _require_certified(run_dir)
+    entries = {f"workspace/{name}": path for name, path in _files(run_dir / "workspace").items()}
+    entries.update({name: run_dir / name for name in ARCHIVE_EXTRAS})
+    _scan({name: path.read_bytes().decode("utf-8", "replace") for name, path in entries.items()
+           if name not in ARCHIVE_EXTRAS})
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in sorted(entries):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            archive.writestr(info, entries[name].read_bytes())
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(buffer.getvalue())
+    return {"archive": str(out), "digest_0x17": seal_file(Tag.POLYFAX_EXPORT_ARCHIVE, out)}
+
+
+def unified_patch(run_dir: Path) -> bytes:
+    """`git diff` between the sealed baseline and the verified tree."""
+    run_dir = Path(run_dir)
+    baseline, workspace = run_dir / "baseline", run_dir / "workspace"
+    if not baseline.is_dir():
+        raise PreflightError("patch export applies to brownfield runs only")
+    with tempfile.TemporaryDirectory(prefix="polyfax_diff_") as temp:
+        repo = Path(temp) / "repo"
+        shutil.copytree(baseline, repo)
+        for args in (["init", "-q"], ["add", "-A", "-f"], ["commit", "-qm", "base", "--allow-empty"]):
+            if _git(args, repo).returncode:
+                raise PreflightError(f"git {args[0]} failed")
+        for name in set(_files(baseline)) - set(_files(workspace)):
+            (repo / name).unlink()
+        shutil.copytree(workspace, repo, dirs_exist_ok=True)
+        _git(["add", "-A", "-f"], repo)
+        done = _git(["diff", "--cached", "--binary", "--no-color", "--no-ext-diff"], repo)
+        if done.returncode:
+            raise PreflightError("git diff failed")
+        return done.stdout
+
+
+def export_patch(run_dir: Path, out_dir: Path) -> dict[str, object]:
+    run_dir, out_dir = Path(run_dir), Path(out_dir)
+    _require_certified(run_dir)
+    patch = unified_patch(run_dir)
+    added = "\n".join(line[1:] for line in patch.decode("utf-8", "replace").splitlines()
+                      if line.startswith("+") and not line.startswith("+++"))
+    _scan({"changes.diff": added})
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / "changes.diff"
+    target.write_bytes(patch)
+    before, after = _digests(run_dir / "baseline"), _digests(run_dir / "workspace")
+    with tempfile.TemporaryDirectory(prefix="polyfax_apply_") as temp:
+        check = Path(temp) / "repo"
+        shutil.copytree(run_dir / "baseline", check)
+        _git(["init", "-q"], check)
+        for flags in (["apply", "--check"], ["apply"]):
+            done = _git([*flags, str(target.resolve())], check)
+            if done.returncode:
+                raise PreflightError(f"git {' '.join(flags)} rejected the patch: {done.stderr.decode()[:300]}")
+        shutil.rmtree(check / ".git")
+        if _digests(check) != after:
+            raise PreflightError("applying the patch does not reproduce the verified tree")
+    changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
+    untouched = {n: d for n, d in before.items() if n not in changed}
+    identity = sum(after.get(n) == d for n, d in untouched.items()) / len(untouched) if untouched else 1.0
+    manifest = {"schema_version": "polyfax.patch_manifest.v1", "untouched_byte_identity": identity,
+                "changed": {n: after.get(n) for n in changed}, "untouched": untouched,
+                "patch_digest_0x17": seal_file(Tag.POLYFAX_EXPORT_ARCHIVE, target)}
+    (out_dir / "changes.manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return {"patch": str(target), "untouched_byte_identity": identity, "changed": changed,
+            "git_apply_check": True}
+
+
+def merge_back(run_dir: Path, target: Path) -> list[str]:
+    """Stage every changed file, then swap them in. Refuses if the target drifted; rolls back on failure."""
+    run_dir, target = Path(run_dir), Path(target).resolve()
+    _require_certified(run_dir)
+    baseline, workspace = run_dir / "baseline", run_dir / "workspace"
+    if not target.is_dir() or not baseline.is_dir():
+        raise PreflightError("merge-back needs a brownfield run and an existing target directory")
+    before, after = _digests(baseline), _digests(workspace)
+    changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
+    for name in changed:
+        current = target / name
+        if not current.resolve().is_relative_to(target):
+            raise PreflightError(f"refusing to write outside the target: {name}")
+        found = seal_file(Tag.POLYFAX_RAW_FILE_BYTES, current) if current.is_file() else None
+        if found != before.get(name):
+            raise PreflightError(f"target drifted since the build: {name}")
+    _scan({n: (workspace / n).read_bytes().decode("utf-8", "replace") for n in changed if n in after})
+    staging = Path(tempfile.mkdtemp(prefix=".polyfax-staging-", dir=target))
+    done: list[str] = []
+    try:
+        for name in changed:
+            for source, area in ((workspace / name, "new"), (target / name, "old")):
+                if source.is_file():
+                    copy = staging / area / name
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, copy)
+        for name in changed:
+            destination = target / name
+            if name in after:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staging / "new" / name, destination)
+            else:
+                destination.unlink()
+            done.append(name)
+    except OSError:
+        for name in done:
+            if (staging / "old" / name).is_file():
+                os.replace(staging / "old" / name, target / name)
+            else:
+                (target / name).unlink(missing_ok=True)
+        raise
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    return changed

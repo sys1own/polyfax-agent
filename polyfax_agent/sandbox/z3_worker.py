@@ -48,8 +48,10 @@ def _marco(z3: Any, decls: str, clauses: list[dict[str, str]], limit: int) -> li
     """Enumerate MUSes: a map solver proposes seeds, unsat seeds shrink to a MUS, sat seeds grow to an MSS."""
     constraints = []
     for clause in clauses:
-        parsed = z3.parse_smt2_string(decls + clause["smt2"])
-        constraints.append(z3.And(*parsed) if len(parsed) != 1 else parsed[0])
+        parsed = z3.parse_smt2_string(f"{decls}(assert {clause['smt2']})")
+        if len(parsed) != 1:
+            raise ValueError(f"clause {clause['id']} did not parse as one assertion")
+        constraints.append(parsed[0])
     n = len(constraints)
 
     def sat(indices: list[int]) -> bool:

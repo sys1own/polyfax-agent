@@ -11,8 +11,10 @@ from polyfax_agent.storage.sealing import Tag, seal_file, seal_jcs
 MANIFEST_NAME = "run_manifest.json"
 
 
-def write_manifest(run_dir: Path, run_id: str, verdict: str, sealed: list[str]) -> str:
+def write_manifest(run_dir: Path, run_id: str, verdict: str, sealed: list[str],
+                   extra: dict | None = None) -> str:
     body = {
+        **(extra or {}),
         "schema_version": "polyfax.run_manifest.v1",
         "run_id": run_id,
         "verdict": verdict,
