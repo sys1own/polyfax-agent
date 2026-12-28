@@ -76,7 +76,8 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
             ["Unit", "Backend", "Mutants", "Contract kills", "Crash-only", "Unviable", "Likely equivalent", "EffMS",
              "Gating"],
             [[n, m["backend"], m["total"], m["contract_kills"], m["crash_only_kills"], m["unviable"],
-              m.get("likely_equivalent", 0), f"{m['eff_ms']:.3f}", "advisory" if m.get("advisory") else "yes"]
+              m.get("likely_equivalent", 0), "unmeasured" if m["eff_ms"] is None else f"{m['eff_ms']:.3f}",
+              "advisory" if m.get("advisory") else ("no evidence" if m["eff_ms"] is None else "yes")]
              for n, m in sorted(result.mutation.items())])
     lines += ["", "## Dual falsification", "",
               f"Confirmed counterexamples recorded during the run: {len(result.witnesses)}. Each was replayed by "

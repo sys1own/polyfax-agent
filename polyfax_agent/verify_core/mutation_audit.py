@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
 from polyfax_agent.verify_core.ast_guard import parse_body, walk
@@ -39,6 +40,20 @@ _NUMBERS = {"integer", "integer_literal", "number", "number_literal", "int_liter
 _BOOLEANS = {"true": "false", "false": "true", "True": "False", "False": "True"}
 
 
+def _field_value(node: Any) -> Any:
+    """The value side of one field in a record construction, or None."""
+    if node.type in ("keyword_argument", "field_initializer", "pair"):
+        return node.child_by_field_name("value")
+    if node.type == "keyed_element":
+        return node.named_children[-1]
+    if node.type == "expression_statement" and node.named_children \
+            and node.named_children[0].type == "assignment_expression":
+        assignment = node.named_children[0]
+        left = assignment.child_by_field_name("left")
+        return assignment.child_by_field_name("right") if left is not None and left.type == "field_expression" else None
+    return None
+
+
 @dataclass(frozen=True)
 class Mutant:
     mutant_id: str
@@ -54,6 +69,14 @@ def generate_mutants(language: str, body: str, errors: tuple[str, ...] = (),
     raw = body.encode()
     edits: list[tuple[int, int, str, str]] = []
     for node in walk(root):
+        # Units that only compose their callees have no operator to flip, but they can still wire a field wrongly.
+        values = [v for v in map(_field_value, node.named_children) if v is not None]
+        for first, second in zip(values, values[1:], strict=False):
+            a, b = first.start_byte - offset, first.end_byte - offset
+            c, d = second.start_byte - offset, second.end_byte - offset
+            if 0 <= a <= b <= c <= d <= len(raw):
+                swapped = raw[c:d] + raw[b:c] + raw[a:b]
+                edits.append((a, d, swapped.decode("utf-8", "replace"), "RETURN_VALUE"))
         start, end = node.start_byte - offset, node.end_byte - offset
         if start < 0 or end > len(raw):
             continue
@@ -66,8 +89,11 @@ def generate_mutants(language: str, body: str, errors: tuple[str, ...] = (),
             edits.append((start, end, str(int(text) + 1), "RETURN_VALUE"))
         elif node.type in ("true", "false", "boolean_literal") and text in _BOOLEANS:
             edits.append((start, end, _BOOLEANS[text], "RETURN_VALUE"))
-        elif node.type in ("if_statement", "if_expression", "elif_clause"):
+        elif node.type in ("if_statement", "if_expression", "elif_clause", "conditional_expression",
+                           "ternary_expression"):
             condition = node.child_by_field_name("condition")
+            if condition is None and language == "python" and node.type == "conditional_expression":
+                condition = node.named_children[1]
             if condition is None:
                 continue
             c_start, c_end = condition.start_byte - offset, condition.end_byte - offset
@@ -110,15 +136,15 @@ class MutationReport:
     crash_only_kills: int
     unviable: int
     spr: float
-    ms_contract: float
-    eff_ms: float
+    ms_contract: float | None
+    eff_ms: float | None  # None: no viable mutant exists, so nothing was measured
     required: float
     survivors: tuple[str, ...]
     likely_equivalent: int = 0
 
     @property
     def adequate(self) -> bool:
-        return self.eff_ms >= self.required and self.spr == 1.0
+        return self.spr == 1.0 and (self.eff_ms is None or self.eff_ms >= self.required)
 
 
 OUTCOMES = ("contract_kill", "crash_kill", "survived", "unviable", "equivalent")
@@ -135,11 +161,11 @@ def audit(language: str, body: str, errors: tuple[str, ...], spr: float,
     equivalent = outcomes.count("equivalent")
     viable = len(mutants) - unviable - equivalent
     kills = outcomes.count("contract_kill")
-    ms = 1.0 if viable == 0 else kills / viable
+    ms = None if viable == 0 else round(kills / viable, 6)
     required = policy.min_security_eff_score if security_boundary else policy.min_eff_mutation_score
     return MutationReport(
-        BACKEND, len(mutants), kills, outcomes.count("crash_kill"), unviable, spr, round(ms, 6),
-        round(ms * spr, 6), required,
+        BACKEND, len(mutants), kills, outcomes.count("crash_kill"), unviable, spr, ms,
+        None if ms is None else round(ms * spr, 6), required,
         tuple(f"{m.mutant_id} {m.operator_class} {m.description}" for m, o in zip(mutants, outcomes, strict=True)
               if o in ("survived", "crash_kill")),
         equivalent,

@@ -25,7 +25,7 @@ from polyfax_agent.storage.sealing import Tag, seal_bytes, seal_jcs
 from polyfax_agent.verify_core import ast_guard, dq_router, dual_falsifier, leak_scanner, mutation_audit, predicates
 from polyfax_agent.verify_core.gates import UnitEvidence
 
-_DEAD = ("crash", "sentinel", "timeout", "schema_violation")
+_DEAD = ("crash", "sentinel", "timeout")
 
 
 @dataclass
@@ -315,15 +315,20 @@ class Harness:
                     results.append("unviable")
                     continue
                 replies = self.runner.run_cases(self.ws, self.mutants, cases, timeout=10)
-                wrong = dead = False
+                wrong = dead = ill_typed = False
                 for case, reply in zip(cases, replies, strict=True):
-                    if any(k in reply for k in _DEAD):
+                    if "schema_violation" in reply:
+                        ill_typed = True  # a static language would have refused to compile this mutant
+                    elif any(k in reply for k in _DEAD):
                         dead = True
                     elif not case_passes(reply, case["expect"]) or ("ok" in reply and not all(
                             predicates.evaluate(p, case["input"], reply["ok"]) for p in spec.postconditions)):
                         wrong = True
                 if wrong or dead:
                     results.append("contract_kill" if wrong else "crash_kill")
+                    continue
+                if ill_typed:
+                    results.append("unviable")
                     continue
                 observed = self.runner.run_cases(self.ws, self.mutants, probes, timeout=20)
                 identical = all(dual_falsifier.same_reply(a, b) for a, b in zip(expected, observed, strict=True))

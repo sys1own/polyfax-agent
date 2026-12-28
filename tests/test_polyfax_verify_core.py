@@ -37,7 +37,7 @@ from polyfax_agent.schemas.design import (
 )
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain import discovery
-from polyfax_agent.verify_core import dq_router
+from polyfax_agent.verify_core import dq_router, gates, mutation_audit
 
 needs = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "g++", "python3")),
                            reason="needs cargo, g++ and python3")
@@ -393,3 +393,23 @@ def test_undeclared_edge_reaches_the_0xfe_sentinel(tmp_path):
     assert BACKENDS["rust"].sentinel_body(workspace.units["check_quota"])
     route = dq_router.route(dq_router.Evidence(failing_uids=("u_a",), sentinel_reached=True), ("u_a",))
     assert (route.cert_tag, route.action, route.spends_repair_budget) == (0x22, "ARCH_PIVOT", False)
+
+
+def test_a_unit_with_nothing_to_mutate_is_unmeasured_not_perfect():
+    report = mutation_audit.audit("python", "value = input\nreturn value", (), 1.0, lambda mutants: [])
+    assert report.total == 0 and report.eff_ms is None and report.adequate
+    evidence = gates.UnitEvidence(uid="u", lane="LLM_BLU_NARROW", eff_ms=report.eff_ms, pbt_passed=True,
+                                  dual_survived=True)
+    assert gates.unit_tier(evidence) == "TIER_3_INTEGRATION_BASIC"
+
+
+@pytest.mark.parametrize(("language", "body"), [
+    ("python", "return Report(name=input.name, total=input.total)"),
+    ("rust", "Ok(Report { name: input.name, total: input.total })"),
+    ("typescript", "return { name: input.name, total: input.total };"),
+    ("go", "return Report{Name: input.Name, Total: input.Total}, nil"),
+    ("cpp20", "Report out; out.name = input.name; out.total = input.total; return out;"),
+])
+def test_record_wiring_is_mutated_in_every_language(language, body):
+    mutants = mutation_audit.generate_mutants(language, body)
+    assert [m for m in mutants if m.operator_class == "RETURN_VALUE" and m.body != body], mutants
