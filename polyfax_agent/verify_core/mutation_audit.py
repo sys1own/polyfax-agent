@@ -1,0 +1,146 @@
+"""Contract-semantic mutation audit: EffMS = MS_contract x SPR.
+
+The backend here is a deterministic AST-scoped mutator over the synthesized body. Native mutation tools
+(mutmut, cargo-mutants, stryker, mull, gremlins) cannot consume locked NDJSON oracle cases, so they are not
+dispatched; `ToolchainInventory` records their presence and certificates name this backend.
+
+Only contract kills (a wrong value or error code against the locked oracle or a predicate) count towards
+MS_contract. Crash-only kills stay in the denominator and never in the numerator. Unviable mutants (that do
+not build) are excluded from both. A surviving mutant that no boundary-directed probe can tell apart from the
+candidate is counted as likely equivalent: excluded from the score and reported separately.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
+from polyfax_agent.verify_core.ast_guard import parse_body, walk
+
+BACKEND = "polyfax_ast_mutator_v1"
+
+_SWAPS = {
+    "<": ("<=", "BOUNDARY_RELATIONAL"), "<=": ("<", "BOUNDARY_RELATIONAL"),
+    ">": (">=", "BOUNDARY_RELATIONAL"), ">=": (">", "BOUNDARY_RELATIONAL"),
+    "==": ("!=", "BOUNDARY_RELATIONAL"), "!=": ("==", "BOUNDARY_RELATIONAL"),
+    "===": ("!==", "BOUNDARY_RELATIONAL"), "!==": ("===", "BOUNDARY_RELATIONAL"),
+    "+": ("-", "ARITHMETIC_SIGN"), "-": ("+", "ARITHMETIC_SIGN"),
+    "*": ("+", "ARITHMETIC_SIGN"), "+=": ("-=", "ARITHMETIC_SIGN"), "-=": ("+=", "ARITHMETIC_SIGN"),
+    "&&": ("||", "BOOLEAN_NEGATION"), "||": ("&&", "BOOLEAN_NEGATION"),
+    "and": ("or", "BOOLEAN_NEGATION"), "or": ("and", "BOOLEAN_NEGATION"),
+}
+_OPERATOR_PARENTS = {
+    "binary_expression", "binary_operator", "boolean_operator", "comparison_operator", "augmented_assignment",
+    "compound_assignment_expr", "assignment_expression", "augmented_assignment_expression",
+    "assignment_statement",
+}
+_NUMBERS = {"integer", "integer_literal", "number", "number_literal", "int_literal"}
+_BOOLEANS = {"true": "false", "false": "true", "True": "False", "False": "True"}
+
+
+@dataclass(frozen=True)
+class Mutant:
+    mutant_id: str
+    operator_class: str
+    description: str
+    body: str
+
+
+def generate_mutants(language: str, body: str, errors: tuple[str, ...] = (),
+                     policy: MutationAdequacyPolicy | None = None) -> list[Mutant]:
+    policy = policy or MutationAdequacyPolicy()
+    root, source, offset = parse_body(language, body)
+    raw = body.encode()
+    edits: list[tuple[int, int, str, str]] = []
+    for node in walk(root):
+        start, end = node.start_byte - offset, node.end_byte - offset
+        if start < 0 or end > len(raw):
+            continue
+        text = raw[start:end].decode("utf-8", "replace")
+        parent = node.parent.type if node.parent else ""
+        if not node.is_named and text in _SWAPS and parent in _OPERATOR_PARENTS:
+            replacement, operator = _SWAPS[text]
+            edits.append((start, end, replacement, operator))
+        elif node.type in _NUMBERS and text.isdigit():
+            edits.append((start, end, str(int(text) + 1), "RETURN_VALUE"))
+        elif node.type in ("true", "false", "boolean_literal") and text in _BOOLEANS:
+            edits.append((start, end, _BOOLEANS[text], "RETURN_VALUE"))
+        elif node.type in ("if_statement", "if_expression", "elif_clause"):
+            condition = node.child_by_field_name("condition")
+            if condition is None:
+                continue
+            c_start, c_end = condition.start_byte - offset, condition.end_byte - offset
+            inner = raw[c_start:c_end].decode()
+            if language == "python":
+                edits.append((c_start, c_end, "False", "CONTRACT_GUARD_DROP"))
+            else:
+                wrapped = inner.startswith("(") and language in ("typescript", "javascript", "cpp20")
+                never = "false" if not inner.startswith("let ") else None
+                if never:
+                    edits.append((c_start, c_end, f"({never})" if wrapped else never, "CONTRACT_GUARD_DROP"))
+        elif node.type in ("string_content", "string_fragment", "interpreted_string_literal_content") \
+                and text in errors and len(errors) > 1:
+            other = errors[(errors.index(text) + 1) % len(errors)]
+            edits.append((start, end, other, "ERROR_PATH_BYPASS"))
+
+    mutants: list[Mutant] = []
+    seen: set[str] = set()
+    for start, end, replacement, operator in sorted(set(edits)):
+        if operator not in policy.operator_classes:
+            continue
+        mutated = (raw[:start] + replacement.encode() + raw[end:]).decode()
+        if mutated == body or mutated in seen:
+            continue
+        seen.add(mutated)
+        line = raw[:start].count(b"\n") + 1
+        mutants.append(Mutant(f"m{len(mutants):03d}", operator,
+                              f"line {line}: {raw[start:end].decode()[:40]!r} -> {replacement[:40]!r}", mutated))
+    if len(mutants) > policy.max_mutants_per_unit:
+        step = len(mutants) / policy.max_mutants_per_unit
+        mutants = [mutants[int(i * step)] for i in range(policy.max_mutants_per_unit)]
+    return mutants
+
+
+@dataclass(frozen=True)
+class MutationReport:
+    backend: str
+    total: int
+    contract_kills: int
+    crash_only_kills: int
+    unviable: int
+    spr: float
+    ms_contract: float
+    eff_ms: float
+    required: float
+    survivors: tuple[str, ...]
+    likely_equivalent: int = 0
+
+    @property
+    def adequate(self) -> bool:
+        return self.eff_ms >= self.required and self.spr == 1.0
+
+
+OUTCOMES = ("contract_kill", "crash_kill", "survived", "unviable", "equivalent")
+
+
+def audit(language: str, body: str, errors: tuple[str, ...], spr: float,
+          evaluate: Callable[[list[Mutant]], list[str]], policy: MutationAdequacyPolicy | None = None,
+          *, security_boundary: bool = False) -> MutationReport:
+    """`evaluate` builds and runs each mutant against the locked oracle and returns one OUTCOMES per mutant."""
+    policy = policy or MutationAdequacyPolicy()
+    mutants = generate_mutants(language, body, errors, policy)
+    outcomes = evaluate(mutants) if mutants else []
+    unviable = outcomes.count("unviable")
+    equivalent = outcomes.count("equivalent")
+    viable = len(mutants) - unviable - equivalent
+    kills = outcomes.count("contract_kill")
+    ms = 1.0 if viable == 0 else kills / viable
+    required = policy.min_security_eff_score if security_boundary else policy.min_eff_mutation_score
+    return MutationReport(
+        BACKEND, len(mutants), kills, outcomes.count("crash_kill"), unviable, spr, round(ms, 6),
+        round(ms * spr, 6), required,
+        tuple(f"{m.mutant_id} {m.operator_class} {m.description}" for m, o in zip(mutants, outcomes, strict=True)
+              if o in ("survived", "crash_kill")),
+        equivalent,
+    )

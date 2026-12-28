@@ -1,0 +1,92 @@
+"""SQLite WAL state for builder runs and planner sessions."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_checkpoints (
+  run_id TEXT PRIMARY KEY, status TEXT NOT NULL, blueprint_digest TEXT NOT NULL,
+  completed_wave_ids TEXT NOT NULL, verified_uids TEXT NOT NULL, wave_root_0x0e TEXT NOT NULL,
+  budget_cap_usd REAL NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wave_states (
+  run_id TEXT, wave_id INTEGER, uid TEXT, spec_digest TEXT, body TEXT, imports TEXT,
+  PRIMARY KEY (run_id, uid));
+CREATE TABLE IF NOT EXISTS mome_cvt_cells (
+  run_id TEXT, cell INTEGER, node_id TEXT, objectives TEXT, PRIMARY KEY (run_id, cell, node_id));
+CREATE TABLE IF NOT EXISTS refutation_ledger (
+  run_id TEXT, mep_id TEXT, uid TEXT, ast_hash TEXT, dependency_hash TEXT, structural_wall TEXT,
+  directive TEXT, PRIMARY KEY (run_id, mep_id));
+CREATE TABLE IF NOT EXISTS dual_witness_pool (
+  run_id TEXT, digest TEXT, uid TEXT, payload TEXT, PRIMARY KEY (run_id, digest));
+CREATE TABLE IF NOT EXISTS epoch_state (run_id TEXT PRIMARY KEY, epoch INTEGER, prefix_blake3 TEXT);
+CREATE TABLE IF NOT EXISTS billing_hash_chain (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, day TEXT, run_id TEXT, plane TEXT, role TEXT, model TEXT,
+  kind TEXT, hold_id TEXT, usd REAL, prompt_tokens INTEGER, cached_tokens INTEGER, completion_tokens INTEGER,
+  prev_hash TEXT, entry_hash TEXT);
+CREATE TABLE IF NOT EXISTS planner_sessions (session_id TEXT PRIMARY KEY, state TEXT, payload TEXT);
+"""
+
+
+class StateDB:
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            if db.in_transaction:
+                db.execute("COMMIT")
+        finally:
+            db.close()
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        with self.connect() as db:
+            db.execute(sql, params)
+
+    def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(sql, params).fetchall()]
+
+    def save_checkpoint(self, run_id: str, *, status: str, blueprint_digest: str, completed_waves: list[int],
+                        verified_uids: list[str], wave_root: str, budget_cap_usd: float,
+                        payload: dict[str, Any]) -> None:
+        self.execute(
+            "INSERT OR REPLACE INTO run_checkpoints VALUES (?,?,?,?,?,?,?,?)",
+            (run_id, status, blueprint_digest, json.dumps(completed_waves), json.dumps(verified_uids), wave_root,
+             budget_cap_usd, json.dumps(payload)),
+        )
+
+    def load_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        rows = self.query("SELECT * FROM run_checkpoints WHERE run_id=?", (run_id,))
+        if not rows:
+            return None
+        row = rows[0]
+        for key in ("completed_wave_ids", "verified_uids", "payload"):
+            row[key] = json.loads(row[key])
+        return row
+
+    def save_session(self, session_id: str, state: str, payload: dict[str, Any]) -> None:
+        self.execute("INSERT OR REPLACE INTO planner_sessions VALUES (?,?,?)",
+                     (session_id, state, json.dumps(payload)))
+
+    def load_session(self, session_id: str) -> tuple[str, dict[str, Any]] | None:
+        rows = self.query("SELECT * FROM planner_sessions WHERE session_id=?", (session_id,))
+        return (rows[0]["state"], json.loads(rows[0]["payload"])) if rows else None

@@ -1,0 +1,165 @@
+"""Copy-on-write overlay trees, unified builds and black-box case execution."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.emitters import logic, rust_lang
+from polyfax_agent.emitters.model import Unit, Workspace
+from polyfax_agent.emitters.router import BACKENDS, render_unit, workspace_files
+from polyfax_agent.sandbox.runner import SENTINEL_EXIT, Sandbox, SandboxResult, classify_toolchain_fault
+from polyfax_agent.schemas.errors import ToolchainFault
+from polyfax_agent.storage.sealing import Tag, seal_file, seal_jcs
+
+_FICLONE = 0x40049409
+SKIP_DIRS = {".git", "target", "__pycache__", "bin", ".pytest_cache", "node_modules"}
+
+
+def clone_file(source: str, destination: str) -> None:
+    """Reflink where the filesystem allows it, else copy. Always yields a fresh mtime."""
+    with open(source, "rb") as src, open(destination, "wb") as dst:
+        try:
+            fcntl.ioctl(dst.fileno(), _FICLONE, src.fileno())
+        except OSError:
+            shutil.copyfileobj(src, dst)
+
+
+def clone_tree(source: Path, destination: Path) -> None:
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    for current, dirs, files in os.walk(source):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+        relative = Path(current).relative_to(source)
+        (destination / relative).mkdir(exist_ok=True)
+        for name in files:
+            path = Path(current) / name
+            if not path.is_symlink():
+                clone_file(str(path), str(destination / relative / name))
+
+
+def tree_files(root: Path) -> list[Path]:
+    found = []
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        found += [Path(current) / f for f in sorted(files)]
+    return found
+
+
+def tree_digests(root: Path) -> dict[str, str]:
+    return {p.relative_to(root).as_posix(): seal_file(Tag.POLYFAX_RAW_FILE_BYTES, p) for p in tree_files(root)}
+
+
+def tree_root(root: Path) -> str:
+    """Wave snapshot Merkle root (tag 0x0E)."""
+    return seal_jcs(Tag.POLYFAX_WAVE_SNAPSHOT_ROOT, tree_digests(root))
+
+
+def write_text(root: Path, relative: str, content: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class UnitCode:
+    body: str
+    imports: tuple[str, ...] = ()
+
+
+def unit_source(ws: Workspace, unit: Unit, code: UnitCode | None) -> tuple[str, str]:
+    if unit.lane == "DETERMINISTIC_EMITTER":
+        return render_unit(ws, unit, logic.emit_body(ws, unit))
+    return render_unit(ws, unit, code.body if code else None, code.imports if code else ())
+
+
+def materialize(ws: Workspace, root: Path, code: dict[str, UnitCode]) -> None:
+    """Write the whole unified workspace. Units without code are trap sentinels."""
+    for relative, content in workspace_files(ws).items():
+        write_text(root, relative, content)
+    for name, unit in ws.units.items():
+        relative, content = unit_source(ws, unit, code.get(name))
+        write_text(root, relative, content)
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    ok: bool
+    language: str = ""
+    log: str = ""
+
+
+class Runner:
+    """Builds and runs a workspace inside the sandbox with a shared incremental cargo target."""
+
+    def __init__(self, sandbox: Sandbox):
+        self.sandbox = sandbox
+        self.cargo_target = sandbox.scratch / "cargo-target"
+
+    def _env(self) -> dict[str, str]:
+        return {"CARGO_TARGET_DIR": str(self.cargo_target)}
+
+    def launch(self, argv: list[str], root: Path, *, stdin: str | None = None,
+             timeout: float | None = None) -> SandboxResult:
+        return self.sandbox.run(argv, root, stdin=stdin, env=self._env(), timeout=timeout,
+                                writable=(self.cargo_target,) if self.cargo_target.exists() else ())
+
+    def build(self, ws: Workspace, root: Path, languages: tuple[str, ...] | None = None) -> BuildResult:
+        (root / "bin").mkdir(exist_ok=True)
+        self.cargo_target.mkdir(exist_ok=True)
+        for language in languages or ws.languages:
+            if language == "rust":
+                (root / "bin" / "pfx_rust").unlink(missing_ok=True)
+                for source in (root / "rust").rglob("*.rs"):
+                    os.utime(source)
+            for argv in BACKENDS[language].build_commands(ws):
+                result = self.launch(argv, root, timeout=300)
+                if not result.ok:
+                    fault = classify_toolchain_fault(result)
+                    if fault:
+                        raise ToolchainFault(f"{language} build environment fault: {result.stderr[-500:]}",
+                                             fault, tuple(argv))
+                    return BuildResult(False, language, (result.stdout + result.stderr)[-4000:])
+            if language == "rust":
+                built, installed = rust_lang.artifact(str(self.cargo_target))
+                shutil.copy(built, root / installed)
+        return BuildResult(True)
+
+    def run_cases(self, ws: Workspace, root: Path, cases: list[dict[str, Any]],
+                  timeout: float = 30.0) -> list[dict[str, Any]]:
+        """One reply per case, in order. A dead or hung process yields `crash`, `sentinel` or `timeout`."""
+        replies: list[dict[str, Any] | None] = [None] * len(cases)
+        for language in ws.languages:
+            indices = [i for i, c in enumerate(cases) if ws.units[c["unit"]].language == language]
+            if not indices:
+                continue
+            batch = self._batch(language, root, [(i, cases[i]) for i in indices], timeout)
+            for i in indices:
+                replies[i] = batch.get(i) or self._batch(language, root, [(i, cases[i])], timeout).get(
+                    i, {"crash": "no reply"})
+        return [r if r is not None else {"crash": "no backend"} for r in replies]
+
+    def _batch(self, language: str, root: Path, items: list[tuple[int, dict]], timeout: float) -> dict[int, dict]:
+        stdin = "".join(json.dumps({"id": i, "unit": c["unit"], "input": c["input"]}) + "\n" for i, c in items)
+        result = self.launch(BACKENDS[language].run_argv(), root, stdin=stdin, timeout=timeout)
+        replies: dict[int, dict] = {}
+        for line in result.stdout.splitlines():
+            try:
+                reply = json.loads(line)
+                replies[int(reply.pop("id"))] = reply
+            except (ValueError, KeyError, TypeError):
+                continue
+        if len(items) == 1 and items[0][0] not in replies:
+            if result.returncode == SENTINEL_EXIT:
+                replies[items[0][0]] = {"sentinel": True}
+            elif result.timed_out:
+                replies[items[0][0]] = {"timeout": True}
+            else:
+                replies[items[0][0]] = {"crash": (result.stderr or "process died")[-400:]}
+        return replies

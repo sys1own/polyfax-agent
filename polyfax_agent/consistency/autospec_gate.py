@@ -1,0 +1,300 @@
+"""The deterministic five-stage Auto-Specification Audit Gate (tag 0x14). Zero model calls.
+
+It reads only the structured design, never free prose. The one use of the request text is numeric fidelity
+and the check that a certified contradiction rests on constants the user actually wrote.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Any
+
+from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
+from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
+from polyfax_agent.emitters.model import MAX_SAFE, Workspace, drop_nulls, violations
+from polyfax_agent.sandbox import z3_worker
+from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
+from polyfax_agent.verify_core import predicates, schema_prover
+
+BLUS_PER_MODULE = 3
+_NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.]*\d)(?![A-Za-z_])")
+
+
+@dataclass(frozen=True)
+class Finding:
+    stage: int
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class Contradiction:
+    backend: str
+    clause_ids: tuple[str, ...]
+    derivation_jcs: str
+
+
+@dataclass
+class AuditOutcome:
+    findings: list[Finding] = field(default_factory=list)
+    contradictions: list[Contradiction] = field(default_factory=list)
+    receipt: AutoSpecAuditReceipt | None = None
+
+    @property
+    def infeasible(self) -> bool:
+        return bool(self.contradictions)
+
+    @property
+    def passed(self) -> bool:
+        return not self.findings and not self.contradictions
+
+    def fail(self, stage: int, code: str, message: str) -> None:
+        self.findings.append(Finding(stage, code, message))
+
+
+def request_numbers(text: str) -> set[str]:
+    """Explicit quantities in the user's words (two or more digits, or decimals)."""
+    return {n for n in _NUMBER.findall(text) if len(n) >= 2}
+
+
+def _numbers_in(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?", text.replace("_", " ")))
+
+
+def find_cycle(edges: dict[str, tuple[str, ...]]) -> list[str]:
+    """Tarjan: the first strongly connected component with a cycle, or []."""
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    cyclic: list[str] = []
+
+    def visit(node: str) -> None:
+        index[node] = low[node] = len(index)
+        stack.append(node)
+        for child in edges.get(node, ()):
+            if child not in index:
+                visit(child)
+                low[node] = min(low[node], low[child])
+            elif child in stack:
+                low[node] = min(low[node], index[child])
+        if low[node] == index[node]:
+            component = []
+            while True:
+                member = stack.pop()
+                component.append(member)
+                if member == node:
+                    break
+            if (len(component) > 1 or node in edges.get(node, ())) and not cyclic:
+                cyclic.extend(sorted(component))
+
+    for name in sorted(edges):
+        if name not in index:
+            visit(name)
+    return cyclic
+
+
+def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> None:
+    stated = _numbers_in(request)
+
+    def certify(backend: str, ids: tuple[str, ...], sources: list[str], derivation: Any) -> None:
+        if all(s == "USER_EXPLICIT" for s in sources):
+            outcome.contradictions.append(Contradiction(backend, ids, canonical_jcs(derivation)))
+        else:
+            outcome.fail(3, "IMPOSSIBLE_NUMERIC_BOUNDS",
+                         f"contradiction involving inferred clauses {list(ids)}; drop or correct them")
+
+    if design.constraints:
+        by_id = {c.id: c for c in design.constraints}
+        declarations, clauses = lower_linear_constraints_to_smt2(
+            [c.model_dump(mode="json") for c in design.constraints])
+        solved = z3_worker.solve({"op": "muses", "declarations": declarations, "clauses": clauses, "limit": 8},
+                                 60)
+        if solved.get("status") not in ("sat", "unsat", "ok"):
+            outcome.fail(3, "SOLVER_TIMEOUT", f"solver status {solved.get('status')}")
+        for mus in solved.get("muses", []):
+            members = [by_id[i] for i in mus]
+            constants = {str(abs(Fraction(v))) for c in members for v in [c.rhs, *[t.coeff for t in c.lhs]]
+                         if abs(Fraction(v)) > 1}
+            invented = sorted(constants - stated)
+            if invented:
+                outcome.fail(3, "USER_NUMBER_MUTATED",
+                             f"constraints {mus} use numbers the request never states: {invented}")
+                continue
+            certify("Z3_MARCO_MUS", tuple(sorted(mus)), [c.source for c in members],
+                    {"clauses": [c for c in clauses if c["id"] in mus], "declarations": declarations,
+                     "statements": [by_id[i].statement for i in sorted(mus)]})
+    for contract in design.wire_contracts:
+        producer, consumer = json.loads(contract.producer_schema_jcs), json.loads(contract.consumer_schema_jcs)
+        try:
+            compatible, _ = schema_prover.inhabit([producer, consumer])
+            if not compatible:
+                certify("JSON_SCHEMA_REFUTATIONAL_NORM", (contract.contract_id,), [contract.source],
+                        {"contract": contract.contract_id, "producer": producer, "consumer": consumer,
+                         "result": "no instance satisfies both schemas"})
+                continue
+            escapes, witness = schema_prover.inclusion_counterexample(producer, consumer)
+            if escapes:
+                outcome.fail(2, "POLYGLOT_TYPE_MISMATCH",
+                             f"{contract.contract_id}: producer may send {canonical_jcs(witness)[:200]} "
+                             "which the consumer rejects")
+        except PreflightError as exc:
+            outcome.fail(2, "AMBIGUOUS_WIRE_ENCODING", f"{contract.contract_id}: {exc}")
+    if design.dependencies:
+        sources = {d.clause_id: d.source for d in design.dependencies}
+        try:
+            for conflict in schema_prover.version_conflicts(
+                    [(d.clause_id, d.ecosystem, d.package, d.constraint) for d in design.dependencies]):
+                ids = tuple(conflict["clause_ids"])
+                certify("SEMVER_INTERVAL_SOLVER", ids, [sources[i] for i in ids], conflict)
+        except PreflightError as exc:
+            outcome.fail(3, "CONFLICTING_DEPENDENCY_VERSIONS", str(exc))
+
+
+def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
+    by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
+    try:
+        cases = oracle_cases(design)
+    except ValueError as exc:
+        outcome.fail(4, "VACUOUS_ORACLE", f"case JSON does not parse: {exc}")
+        return
+    for case in cases:
+        if case["unit"] not in by_unit:
+            outcome.fail(4, "UNBOUND_SPEC_PREDICATE", f"case {case['case_id']} names unknown unit {case['unit']}")
+        else:
+            by_unit[case["unit"]].append(case)
+    designs = {u.name: u for u in design.units}
+    for name, unit in workspace.units.items():
+        spec = designs[name]
+        for text in (*spec.preconditions, *spec.postconditions, *spec.invariants):
+            try:
+                predicates.parse(text)
+            except PreflightError as exc:
+                outcome.fail(4, "UNBOUND_SPEC_PREDICATE", f"{name}: {exc}")
+                return
+        for text in spec.postconditions:
+            if "output" not in text:
+                outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postcondition ignores output: {text}")
+        found = by_unit[name]
+        ok = [c for c in found if c["kind"] == "ok"]
+        nok = [c for c in found if c["kind"] == "nok"]
+        for case in found:
+            label = f"{name}/{case['case_id']}"
+            problems = violations(case["input"], workspace.schema(unit.in_type))
+            if problems:
+                outcome.fail(4, "VACUOUS_ORACLE", f"{label}: input breaks {unit.in_type}: {problems[:2]}")
+                continue
+            expect = case["expect"]
+            if set(expect) == {"err"}:
+                if expect["err"] not in unit.errors:
+                    outcome.fail(2, "MISSING_ERROR_TAXONOMY", f"{label}: {expect['err']} is not declared")
+            elif set(expect) == {"ok"}:
+                problems = violations(drop_nulls(expect["ok"]), workspace.schema(unit.out_type))
+                if problems:
+                    outcome.fail(4, "VACUOUS_ORACLE",
+                                 f"{label}: expected output breaks {unit.out_type}: {problems[:2]}")
+                    continue
+                for text in spec.postconditions:
+                    if not predicates.evaluate(text, case["input"], expect["ok"]):
+                        outcome.fail(4, "VACUOUS_ORACLE",
+                                     f"{label}: expected output contradicts postcondition {text!r}")
+            else:
+                outcome.fail(4, "VACUOUS_ORACLE", f"{label}: expect must be {{\"ok\":..}} or {{\"err\":..}}")
+        if unit.lane != "LLM_BLU_NARROW":
+            continue
+        if len(ok) < 2 or len(nok) < 2:
+            code = "NO_REJECTION_SCENARIO" if len(nok) < 2 else "VACUOUS_ORACLE"
+            outcome.fail(4, code, f"{name}: needs at least 2 ok and 2 nok cases, has {len(ok)} and {len(nok)}")
+            continue
+        answers = {canonical_jcs(c["expect"]) for c in found}
+        if len(answers) < 2:
+            outcome.fail(4, "STUB_PASSES_ORACLE", f"{name}: a constant stub would pass every case")
+        samples = [c for c in found if "ok" in c["expect"]]
+        if spec.postconditions and samples and all(
+                all(predicates.evaluate(p, c["input"], m) for p in spec.postconditions)
+                for c in samples for m in _output_mutants(c["expect"]["ok"])):
+            outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postconditions accept every mutated output")
+
+
+def _output_mutants(output: Any) -> list[Any]:
+    """Type-directed single-field corruptions of an expected output."""
+    if not isinstance(output, dict):
+        return [None]
+    mutants: list[Any] = [{}]
+    for key, value in output.items():
+        if isinstance(value, bool):
+            replacements = [not value]
+        elif isinstance(value, int):
+            replacements = [value + 1, value - 1, -value - 1, min(value * 2 + 7, MAX_SAFE)]
+        elif isinstance(value, float):
+            replacements = [value + 1.0, -value - 1.0]
+        elif isinstance(value, str):
+            replacements = [value + "_x", ""]
+        elif isinstance(value, list):
+            replacements = [value[:-1], [*value, *value[:1]] or [None]]
+        else:
+            replacements = [None]
+        mutants += [{**output, key: r} for r in replacements if r != value]
+    return mutants
+
+
+def audit(design: BuildSpec, request: str = "") -> AuditOutcome:
+    outcome = AuditOutcome()
+    _contradictions(design, request, outcome)
+    greenfield = design.mode == "GREENFIELD"
+    workspace: Workspace | None = None
+
+    cycle = find_cycle({u.name: u.callees for u in design.units})
+    if cycle:
+        outcome.fail(1, "CYCLIC_DEPENDENCY_SCC", " -> ".join(cycle))
+    elif not design.units:
+        if not outcome.contradictions:
+            outcome.fail(1, "DANGLING_SYMBOL_REF", "the design has no units")
+    elif greenfield:
+        try:
+            workspace = workspace_from_design(design)
+        except (PreflightError, ValueError, KeyError, TypeError) as exc:
+            code = str(exc).split(":")[0] if str(exc).isupper() else "DANGLING_SYMBOL_REF"
+            outcome.fail(1, code if code.isupper() else "DANGLING_SYMBOL_REF", str(exc)[:400])
+    else:
+        per_file: dict[str, int] = {}
+        for unit in design.units:
+            if not unit.path or unit.path.startswith(("/", "..")) or "/../" in unit.path:
+                outcome.fail(1, "DANGLING_SYMBOL_REF", f"{unit.name}: brownfield units need a relative path")
+            per_file[unit.path] = per_file.get(unit.path, 0) + 1
+        for path, count in per_file.items():
+            if count > BLUS_PER_MODULE:
+                outcome.fail(1, "SCOPE_CAP_EXCEEDED", f"{path}: {count} units (cap {BLUS_PER_MODULE})")
+        if not design.test_files:
+            outcome.fail(4, "VACUOUS_ORACLE", "a brownfield change needs at least one acceptance test file")
+
+    if workspace is not None:
+        _oracle_adequacy(design, workspace, outcome)
+
+    if request and not outcome.contradictions:
+        body = canonical_jcs(design.model_dump(mode="json"))
+        missing = sorted(request_numbers(request) - _numbers_in(body))
+        if missing:
+            outcome.fail(5, "SILENT_REQUIREMENT_DROPPED",
+                         f"numbers from the request appear nowhere in the design: {missing}")
+
+    digest = seal_jcs(Tag.POLYFAX_SYSTEM_TOPOLOGY_IR, design.model_dump(mode="json"))
+
+    def status(stage: int) -> str:
+        if stage == 3 and outcome.contradictions:
+            return "INFEASIBLE"
+        return "FAIL" if any(f.stage == stage for f in outcome.findings) else "PASS"
+
+    outcome.receipt = AutoSpecAuditReceipt(
+        blueprint_digest_0x07=digest, stage1_structural=status(1), stage2_boundaries=status(2),
+        stage3_z3_consistency=status(3), stage4_oracle_adequacy=status(4), stage5_assumptions_pinned=status(5),
+        findings=tuple(f"{f.code}: {f.message}" for f in outcome.findings))
+    return outcome
+
+
+__all__ = ["AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_uid"]

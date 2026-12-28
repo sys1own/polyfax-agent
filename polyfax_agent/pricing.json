@@ -1,0 +1,14 @@
+{
+  "schema_version": "polyfax.pricing.v1",
+  "currency": "USD",
+  "note": "Peak (worst-case) USD per million tokens. Settled spend is priced at these rates, so it is an upper bound.",
+  "providers": {
+    "deepseek": {
+      "base_url": "https://api.deepseek.com/v1",
+      "models": {
+        "deepseek-flash": {"input_usd_per_mtok": 0.3, "cached_input_usd_per_mtok": 0.006, "output_usd_per_mtok": 1.2},
+        "deepseek-v4-pro": {"input_usd_per_mtok": 1.32, "cached_input_usd_per_mtok": 0.044, "output_usd_per_mtok": 3.96}
+      }
+    }
+  }
+}

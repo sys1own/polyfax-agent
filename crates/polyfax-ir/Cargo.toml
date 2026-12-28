@@ -1,0 +1,19 @@
+[package]
+name = "polyfax-ir"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Single-authority RFC 8785 JCS canonicalization and domain-separated BLAKE3 sealing for polyfax-agent"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_json_canonicalizer = "0.3"
+blake3 = "1.5"
+
+[[bin]]
+name = "polyfax-ir"
+path = "src/main.rs"
+
+[lib]
+path = "src/lib.rs"

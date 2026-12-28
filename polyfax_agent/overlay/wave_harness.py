@@ -1,0 +1,320 @@
+"""Bottom-up Kahn-wave verification over a copy-on-write unified build.
+
+A wave is verified in a staging tree and becomes the committed tree only when all six stages pass:
+1 interface parity, verbatim/emitted hash and AST purity; 2 boundary contracts; 3 unified native build;
+4 wave-local locked cases, shortcut detection and incremental mutation audit; 5 cumulative integration,
+dual witness pool and host fuzzer; 6 outbound leak scan.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.emitters.model import Workspace, drop_nulls, values_equal
+from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
+from polyfax_agent.overlay.workspace import Runner, UnitCode, clone_tree, tree_root, unit_source, write_text
+from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
+from polyfax_agent.schemas.control_contracts import DualFalsifierWitness
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.storage.sealing import Tag, seal_bytes, seal_jcs
+from polyfax_agent.verify_core import ast_guard, dq_router, dual_falsifier, leak_scanner, mutation_audit, predicates
+from polyfax_agent.verify_core.gates import UnitEvidence
+
+_DEAD = ("crash", "sentinel", "timeout", "schema_violation")
+
+
+@dataclass
+class Failure:
+    stage: str
+    route: dq_router.Route
+    unit_names: tuple[str, ...]
+    slice: str
+    counterexample: str | None = None
+
+    @property
+    def fingerprint(self) -> str:
+        """Diagnostic fingerprint (0x0D) used to stop identical repair attempts."""
+        return seal_jcs(Tag.POLYFAX_DIAGNOSTIC_FINGERPRINT,
+                        [self.stage, list(self.unit_names), self.counterexample or self.slice[:400]])
+
+
+@dataclass
+class WaveOutcome:
+    units: tuple[str, ...]
+    failure: Failure | None = None
+    evidence: dict[str, UnitEvidence] = field(default_factory=dict)
+    mutation: dict[str, mutation_audit.MutationReport] = field(default_factory=dict)
+    witnesses: tuple[DualFalsifierWitness, ...] = ()
+    stages_passed: int = 0
+    wave_root: str = ""
+
+    @property
+    def ok(self) -> bool:
+        return self.failure is None
+
+
+def case_passes(reply: dict[str, Any], expect: dict[str, Any]) -> bool:
+    if "ok" in expect:
+        return "ok" in reply and values_equal(drop_nulls(reply["ok"]), drop_nulls(expect["ok"]))
+    return reply.get("err") == expect["err"]
+
+
+def describe(case: dict[str, Any], reply: dict[str, Any]) -> str:
+    return json.dumps({"unit": case["unit"], "input": case["input"], "expected": case["expect"],
+                       "observed": reply})[:700]
+
+
+class Harness:
+    """Owns the committed tree and the staging tree of one greenfield run."""
+
+    def __init__(self, ws: Workspace, design: BuildSpec, runner: Runner, workdir: Path,
+                 cases: list[dict[str, Any]], *, policy: MutationAdequacyPolicy | None = None,
+                 extra_imports: tuple[str, ...] = (), max_mutants: int | None = None):
+        self.ws, self.design, self.runner, self.cases = ws, design, runner, cases
+        self.policy = policy or MutationAdequacyPolicy()
+        if max_mutants:
+            self.policy = self.policy.model_copy(update={"max_mutants_per_unit": max_mutants})
+        self.extra_imports = extra_imports
+        self.current = workdir / "current"
+        self.staging = workdir / "staging"
+        self.mutants = workdir / "mutants"
+        self.code: dict[str, UnitCode] = {}
+        self.committed: list[str] = []
+        self.locked_hashes: dict[str, str] = {}
+        self.specs = {u.name: u for u in design.units}
+
+    # ---- setup -----------------------------------------------------------------------------------------
+
+    def waves(self) -> list[list[str]]:
+        return kahn_waves(self.ws)
+
+    def skeleton(self) -> None:
+        build_skeleton(self.ws, self.runner, self.current)
+        for name, unit in self.ws.units.items():
+            if unit.lane == "DETERMINISTIC_EMITTER":
+                _, content = unit_source(self.ws, unit, None)
+                self.locked_hashes[name] = seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, content.encode())
+
+    def restore(self, code: dict[str, UnitCode], committed: list[str]) -> None:
+        """Rebuild the committed tree from checkpointed bodies. No model is involved."""
+        self.skeleton()
+        for name in committed:
+            relative, content = unit_source(self.ws, self.ws.units[name], code.get(name))
+            write_text(self.current, relative, content)
+        self.code = {name: code[name] for name in committed if name in code}
+        self.committed = list(committed)
+
+    def cases_for(self, names: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
+        wanted = set(names)
+        return [c for c in self.cases if c["unit"] in wanted]
+
+    # ---- ladder ----------------------------------------------------------------------------------------
+
+    def _fail(self, outcome: WaveOutcome, stage: str, names: tuple[str, ...], text: str,
+              counterexample: str | None = None, **evidence: Any) -> WaveOutcome:
+        uids = tuple(self.ws.units[n].uid for n in names)
+        route = dq_router.route(dq_router.Evidence(failing_uids=uids, **evidence),
+                                tuple(self.ws.units[n].uid for n in outcome.units))
+        outcome.failure = Failure(stage, route, names, text[:1600], counterexample)
+        return outcome
+
+    def verify_wave(self, names: list[str], codes: dict[str, UnitCode],
+                    pool: tuple[DualFalsifierWitness, ...] = (), *, fuzz_seeds: tuple[int, ...] = (101, 211)
+                    ) -> WaveOutcome:
+        outcome = WaveOutcome(tuple(names))
+        ws = self.ws
+        clone_tree(self.current, self.staging)
+
+        # Stage 1: locked hashes and purity.
+        findings: dict[str, tuple[str, ...]] = {}
+        for name in names:
+            unit = ws.units[name]
+            relative, content = unit_source(ws, unit, codes.get(name))
+            if unit.lane == "DETERMINISTIC_EMITTER":
+                if seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, content.encode()) != self.locked_hashes[name]:
+                    return self._fail(outcome, "STAGE_1", (name,), "emitted kernel hash mismatch",
+                                      security_violation="VERBATIM_KERNEL_TAMPER")
+            else:
+                if name not in codes:
+                    return self._fail(outcome, "STAGE_1", (name,), "no body was produced")
+                code = codes[name]
+                found = ast_guard.purity_violations(unit.language, code.body, code.imports, self.extra_imports)
+                findings[name] = tuple(found)
+                if found:
+                    text = "purity: " + "; ".join(found)
+                    return self._fail(outcome, "STAGE_1", (name,), text, counterexample=text)
+            write_text(self.staging, relative, content)
+        outcome.stages_passed = 1
+
+        # Stage 2: every call edge of the wave must land on an already committed or same-wave unit.
+        for name in names:
+            missing = [c for c in ws.units[name].callees if c not in self.committed]
+            if missing:
+                return self._fail(outcome, "STAGE_2", (name, *missing), f"{name} calls uncommitted {missing}",
+                                  boundary_contract_failed=f"{name}->{missing[0]}")
+        outcome.stages_passed = 2
+
+        # Stage 3: unified native build.
+        built = self.runner.build(ws, self.staging)
+        if not built.ok:
+            blamed = tuple(n for n in names if unit_source(ws, ws.units[n], codes.get(n))[0].split("/")[-1]
+                           in built.log) or tuple(names)
+            return self._fail(outcome, "STAGE_3", blamed, f"{built.language} build failed:\n{built.log[-1400:]}")
+        outcome.stages_passed = 3
+
+        # Stage 4: wave-local locked cases.
+        local = self.cases_for(names)
+        replies = self.runner.run_cases(ws, self.staging, local)
+        for case, reply in zip(local, replies, strict=True):
+            post = self.specs[case["unit"]].postconditions
+            bad_post = "ok" in reply and not all(predicates.evaluate(p, case["input"], reply["ok"]) for p in post)
+            if not case_passes(reply, case["expect"]) or bad_post:
+                return self._fail(outcome, "STAGE_4", (case["unit"],), describe(case, reply),
+                                  counterexample=describe(case, reply), sentinel_reached="sentinel" in reply)
+        for name in names:
+            unit = ws.units[name]
+            if unit.lane != "LLM_BLU_NARROW":
+                continue
+            shortcut = self._shortcut(name, codes[name])
+            if shortcut:
+                return self._fail(outcome, "STAGE_4", (name,), f"hard-coded fixture values: {shortcut}",
+                                  counterexample=f"lookup table over {shortcut}")
+            report = self._mutation(name, codes[name])
+            outcome.mutation[name] = report
+            if not report.adequate:
+                return self._fail(
+                    outcome, "STAGE_4", (name,),
+                    f"EffMS {report.eff_ms} < {report.required}; survivors: " + "; ".join(report.survivors[:8]),
+                    oracle_inadequate="LOW_EFF_MUTATION_SCORE")
+        outcome.stages_passed = 4
+
+        # Stage 5: cumulative integration, witness pool, host fuzzer.
+        earlier = self.cases_for(self.committed)
+        for case, reply in zip(earlier, self.runner.run_cases(ws, self.staging, earlier), strict=True):
+            if not case_passes(reply, case["expect"]):
+                return self._fail(outcome, "STAGE_5", (case["unit"],), "integration regression: "
+                                  + describe(case, reply), counterexample=describe(case, reply))
+        execute = lambda cases: self.runner.run_cases(ws, self.staging, cases)  # noqa: E731
+        found: list[DualFalsifierWitness] = []
+        for name in names:
+            unit, spec = ws.units[name], self.specs[name]
+            replay = [json.loads(w.input_jcs) for w in pool if w.unit_uid == unit.uid]
+            found += dual_falsifier.replay(ws, unit, replay, execute, "HOST_FUZZER", spec.preconditions,
+                                           spec.postconditions)
+            if unit.lane == "LLM_BLU_NARROW":
+                found += dual_falsifier.fuzz(ws, unit, execute, fuzz_seeds, 30, spec.preconditions,
+                                             spec.postconditions)
+        if found:
+            first = min(found, key=lambda w: len(w.input_jcs))
+            outcome.witnesses = tuple(found[:4])
+            name = next(n for n in names if ws.units[n].uid == first.unit_uid)
+            text = f"counterexample input={first.input_jcs} observed={first.observed_jcs} violates={first.violated_id}"
+            return self._fail(outcome, "STAGE_5", (name,), text[:700], counterexample=text[:700])
+        outcome.stages_passed = 5
+
+        # Stage 6: outbound leak scan of everything newly written.
+        written = dict(unit_source(ws, ws.units[n], codes.get(n)) for n in names)
+        leaks = leak_scanner.scan_files(written)
+        if leaks:
+            return self._fail(outcome, "STAGE_6", tuple(names), f"{leaks[0].violation} in {leaks[0].path}",
+                              security_violation=leaks[0].violation)
+        outcome.stages_passed = 6
+
+        for name in names:
+            unit = ws.units[name]
+            report = outcome.mutation.get(name)
+            required = self.policy.min_security_eff_score if self.specs[name].security_boundary \
+                else self.policy.min_eff_mutation_score
+            outcome.evidence[name] = UnitEvidence(
+                uid=unit.uid, lane=unit.lane, eff_ms=report.eff_ms if report else None, required_eff_ms=required,
+                spr=report.spr if report else None, purity_findings=findings.get(name, ()),
+                exercised=bool(self.cases_for((name,))) or unit.lane != "LLM_BLU_NARROW",
+                dual_survived=True, pbt_passed=True)
+        return outcome
+
+    def commit(self, outcome: WaveOutcome, codes: dict[str, UnitCode]) -> str:
+        """Atomically promote the verified staging tree."""
+        assert outcome.ok
+        previous = self.current.with_name("previous")
+        shutil.rmtree(previous, ignore_errors=True)
+        self.current.rename(previous)
+        self.staging.rename(self.current)
+        shutil.rmtree(previous, ignore_errors=True)
+        self.code.update({n: codes[n] for n in outcome.units if n in codes})
+        self.committed += [n for n in outcome.units if n not in self.committed]
+        outcome.wave_root = tree_root(self.current)
+        return outcome.wave_root
+
+    # ---- anti-shortcut and mutation --------------------------------------------------------------------
+
+    def _spec_text(self, name: str) -> str:
+        spec = self.specs[name]
+        return " ".join([spec.spec, spec.signature, *spec.preconditions, *spec.postconditions, *spec.invariants,
+                         json.dumps(self.ws.types)])
+
+    def _shortcut(self, name: str, code: UnitCode) -> list[str]:
+        """Lookup-table heuristic, confirmed by renaming string identifiers when the evidence is thin."""
+        cases = self.cases_for((name,))
+        text = self._spec_text(name)
+        evidence = ast_guard.lookup_table_evidence(code.body, [c["input"] for c in cases], text)
+        if len(evidence) >= ast_guard.LOOKUP_THRESHOLD:
+            return evidence
+        strings = [v for v in evidence if not v.isdigit()]
+        if not strings:
+            return []
+        mapping = {v: v + "_q7" for v in strings}
+
+        def rename(value: Any) -> Any:
+            if isinstance(value, dict):
+                return {mapping.get(k, k): rename(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [rename(v) for v in value]
+            return mapping.get(value, value) if isinstance(value, str) else value
+
+        renamed = [{**c, "input": rename(c["input"]), "expect": rename(c["expect"])} for c in cases]
+        replies = self.runner.run_cases(self.ws, self.staging, renamed)
+        diverged = any(not case_passes(r, c["expect"]) for c, r in zip(renamed, replies, strict=True))
+        return evidence if diverged else []
+
+    def _mutation(self, name: str, code: UnitCode) -> mutation_audit.MutationReport:
+        unit, spec = self.ws.units[name], self.specs[name]
+        cases = self.cases_for((name,))
+
+        constants = sorted({int(n) for n in re.findall(r"(?<![\w.])\d{1,12}(?![\w.])", code.body)})
+        probes = [{"unit": name, "input": v} for v in dual_falsifier.boundary_probes(
+            self.ws.schema(unit.in_type), [c["input"] for c in cases], constants)
+            if all(predicates.evaluate(p, v) for p in spec.preconditions)]
+
+        def evaluate(mutants: list[mutation_audit.Mutant]) -> list[str]:
+            expected = self.runner.run_cases(self.ws, self.staging, probes)
+            clone_tree(self.staging, self.mutants)
+            results = []
+            for mutant in mutants:
+                relative, content = unit_source(self.ws, unit, UnitCode(mutant.body, code.imports))
+                write_text(self.mutants, relative, content)
+                if not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+                    results.append("unviable")
+                    continue
+                replies = self.runner.run_cases(self.ws, self.mutants, cases, timeout=10)
+                wrong = dead = False
+                for case, reply in zip(cases, replies, strict=True):
+                    if any(k in reply for k in _DEAD):
+                        dead = True
+                    elif not case_passes(reply, case["expect"]) or ("ok" in reply and not all(
+                            predicates.evaluate(p, case["input"], reply["ok"]) for p in spec.postconditions)):
+                        wrong = True
+                if wrong or dead:
+                    results.append("contract_kill" if wrong else "crash_kill")
+                    continue
+                observed = self.runner.run_cases(self.ws, self.mutants, probes, timeout=20)
+                identical = all(dual_falsifier.same_reply(a, b) for a, b in zip(expected, observed, strict=True))
+                results.append("equivalent" if identical else "survived")
+            return results
+
+        return mutation_audit.audit(unit.language, code.body, unit.errors, 1.0, evaluate, self.policy,
+                                    security_boundary=spec.security_boundary)

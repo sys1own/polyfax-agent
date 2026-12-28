@@ -1,0 +1,16 @@
+{
+  "schema_version": "polyfax.frozen_core.v1",
+  "files": {
+    "verify_core/__init__.py": "6b28a43efdefce293e0112b9e2d07280394f91e199b0739d5ccafece596d3a70",
+    "verify_core/ast_guard.py": "43fac21bf9730953a46144e79b376d93e63256a537baba9228680038bf7024d6",
+    "verify_core/dq_router.py": "081e262947d1163df1bce2ff762976f23391fd6f9d6f8a43c2598aa9aa3052a7",
+    "verify_core/dual_falsifier.py": "1fd61265d132f4606688fa6cea5aded1b469e97f6e287edafe1736dc87bccc2d",
+    "verify_core/frozen.py": "5024c346485cdc5c27459a632aac159f64f13d1d2c94e2c5406bd63d33a41bde",
+    "verify_core/gates.py": "2730fa3de852bf4b2cb9c9aa97e2d9b13b6ed1d1123daf49e75105dc65ddd57c",
+    "verify_core/leak_scanner.py": "1606fa216fa77adfad7214a53b300984f6d985b84ed9f05e514f9a0490db9d3d",
+    "verify_core/mutation_audit.py": "d6bb5e76997e737e23bd16a50b1efcddbcd24973c4321cdc4576464cacf6e116",
+    "verify_core/predicates.py": "11cf58d95ef84cc51eee6538e182b9b7ea10bf3ddb19037345fe6c1fc65adccf",
+    "verify_core/schema_prover.py": "408008aa7137dc21aae2e9111868d8b03a201f002e2193d7228c821ff8688a7f"
+  },
+  "root_blake3": "30cee008d0d15798044f4e8c4f468eafc485893963bd60843638c45127088499"
+}

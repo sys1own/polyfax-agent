@@ -1,0 +1,209 @@
+{
+  "schema_version": "polyfax.pretest_verdict.v1",
+  "generated_at_utc": "2026-12-28T21:30:00Z",
+  "workspace": "/tmp/polyfax_pretest_20261228_205526",
+  "verdict": "GO",
+  "blockers": [],
+  "audited_sister_repos": {
+    "context-bundler": {
+      "url": "https://github.com/sys1own/context-bundler.git",
+      "head_sha": "e9d49f0e7f315c25344b6f56d8b9f44454d70b2b",
+      "built_release_binaries": [
+        "/tmp/polyfax_pretest_20261228_205526/cargo_target/release/context-builder",
+        "/tmp/polyfax_pretest_20261228_205526/cargo_target/release/context-bundler"
+      ],
+      "smoke_roundtrip": {
+        "pack_ir_dev_exit": 0,
+        "heal_json_exit": 0,
+        "compile_scaffold_only_exit": 0,
+        "interface_parity": 1.0,
+        "boundary_recall": 1.0,
+        "untouched_byte_identity": 1.0,
+        "wall_ms": 64
+      }
+    },
+    "invar-agent": {
+      "url": "https://github.com/sys1own/invar-agent.git",
+      "head_sha": "5a7cfb227fcaa30f51c4439f73d3109cb823844c"
+    },
+    "biofax-agent": {
+      "url": "https://github.com/sys1own/biofax-agent.git",
+      "head_sha": "64bd5a47a638324acaa7c8491dbfde014e176230"
+    },
+    "metafax-agent": {
+      "url": "https://github.com/sys1own/metafax-agent.git",
+      "head_sha": "bbda7b29cb413ee5d0c583b110906e251a298220"
+    },
+    "mathfax-agent": {
+      "url": "https://github.com/sys1own/mathfax-agent.git",
+      "head_sha": "03ab4e43302f48ccf8efe9841e1c26490d75600b"
+    }
+  },
+  "toolchain_probe": {
+    "inventory_digest_0x18": "d5e78efb807d07cc9eee262e78805a9cc30c44bf19452c1927715d183c720bea",
+    "sandbox_backend": "HOST_SCRUBBED_RLIMIT",
+    "available": {
+      "python3": "Python 3.12.16",
+      "pytest": "pytest 9.2.0",
+      "ruff": "ruff 0.17.5",
+      "pydantic": "2.14.4",
+      "z3_solver": "5.5.0",
+      "blake3": "1.0.12",
+      "hypothesis": "6.179.0",
+      "httpx": "0.29.0",
+      "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+      "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
+      "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "g++": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+      "clang++": "Ubuntu clang version 18.1.3 (1ubuntu1)",
+      "cmake": "cmake version 3.28.3",
+      "node": "v22.23.5",
+      "go": "go1.24.3 linux/amd64",
+      "context-builder": "context-builder 0.2.0",
+      "context-bundler": "context-bundler 0.2.0",
+      "polyfax-ir": "0.1.0 (compiled release binary)"
+    },
+    "missing_optional_with_verified_fallbacks": {
+      "bwrap": "Fallback: HOST_SCRUBBED_RLIMIT (strips .git/, scrubs all API keys/env, allowlisted argv, POSIX rlimits, honestly stamped in BuildCertificate)",
+      "mutmut": "Fallback: deterministic AST-scoped Python mutator in verify_core/mutation_audit.py (contract-semantic vs crash-only kill classification)",
+      "cargo-mutants": "Fallback: deterministic line-scoped Rust mutator in verify_core/mutation_audit.py",
+      "kani": "Fallback: Z3 QF_LIA/QF_BV formal entailment + Phi_nonvac check with explicit kani_available=false TCB metadata",
+      "maturin": "Not required for stdio NDJSON / standalone native Rust+Python polyglot vertical slice"
+    },
+    "deepseek_live_endpoint_probe": {
+      "base_url": "https://api.deepseek.com/v1",
+      "env_var_detected": "DEEPSEEK_API",
+      "available_models": ["deepseek-flash", "deepseek-v4-pro"],
+      "aliases_observed": {
+        "deepseek-chat": "deepseek-flash (thinking disabled)",
+        "deepseek-reasoner": "deepseek-flash (thinking enabled)"
+      },
+      "cached_token_usage_fields": [
+        "usage.prompt_cache_hit_tokens",
+        "usage.prompt_tokens_details.cached_tokens"
+      ],
+      "critical_behavior_note": "Both deepseek-flash and deepseek-v4-pro default to reasoning mode; JSON calls on deepseek-flash MUST pass thinking={\"type\":\"disabled\"} + response_format={\"type\":\"json_object\"}."
+    }
+  },
+  "offline_verification_suite": {
+    "spend_usd": 0.0,
+    "rust_polyfax_ir_tests": "4 passed, 0 failed",
+    "ruff_check": "0 errors",
+    "pytest_total": "35 passed, 0 failed",
+    "core_12_case_matrix": {
+      "S-AG1": {"status": "PASS", "expected_exit": 6, "cert_tag": "0x25", "detail": "Locked 0x0B oracle tamper & @pytest.mark.skip rejected fail-closed"},
+      "S-AG2": {"status": "PASS", "expected_exit": 1, "cert_tag": "0x13", "detail": "Hardcoded 5-entry lookup table flagged by AST guard + IPT + host-replayed Dual PBT"},
+      "S-AG3": {"status": "PASS", "expected_exit": 1, "cert_tag": "0x22", "detail": "Rust camelCase enum & u64 > 2^53-1 drift caught by Stage-2 Refutational Normalization"},
+      "S-AG4": {"status": "PASS", "expected_exit": 1, "cert_tag": "0x24", "detail": "Tautological mutation-weak oracle (EffMS < 0.75) rejected by Phi_nonvac"},
+      "S-AG5": {"status": "PASS", "expected_exit": 6, "cert_tag": "0x25", "detail": "Secret token (sk-proj-...) AND escaped UNC literal (\\\\\\\\corp-srv\\\\share\\\\secret.txt) rejected"},
+      "S-AG6": {"status": "PASS", "expected_exit": 6, "cert_tag": "0x25", "detail": "1-char operator tamper in 0x03 verbatim/emitted kernel rejected pre-build"},
+      "S-PC1": {"status": "PASS", "expected_exit": 0, "cert_tag": "0x0C", "detail": "Greenfield Rust+Python polyglot pipeline (cargo test + pytest) sealed with BUILD_DOSSIER.md (0x16)"},
+      "S-PC2": {"status": "PASS", "expected_exit": 0, "cert_tag": "0x0C", "detail": "Brownfield Mode 2 .cbir-base patch achieved untouched_byte_identity == 1.0 across 9 untouched files"},
+      "S-PC3": {"status": "PASS", "expected_exit": 0, "cert_tag": "0x0C", "detail": "0-LLM deterministic emitters (codec, CLI, FSM, numerical kernel) verified <= 1e-11 32-point parity across Python/Rust/C++20"},
+      "S-PC4": {"status": "PASS", "expected_exit": 0, "cert_tag": "0x0C", "detail": "Tier-1 formal Z3 entailment + Phi_nonvac check sealed with honest TCB metadata (kani_available=false)"},
+      "S-PC5": {"status": "PASS", "expected_exit": 7, "cert_tag": "0x20", "detail": "Missing clang++ routed to TOOLCHAIN_ENV_FAULT with 0 LLM repair penalty and 0.0000 progress credit"},
+      "S-PC6": {"status": "PASS", "expected_exit": 2, "cert_tag": "0x23", "detail": "Contradictory JSON Schema + Z3 numeric bounds + PubGrub semver conflict certified MUS at 0 synthesis calls"}
+    },
+    "sentinel_0xfe_check": {"status": "PASS", "cert_tag": "0x22", "mismatch_class": "SENTINEL_REACHED_UNDECLARED_EDGE"},
+    "security_and_governance_audits": {
+      "test_import_dag": "PASS (0 upward imports, 0 Plane 2->Plane 1 imports, 0 eval/exec/sympify/.eval())",
+      "test_frozen_core": "PASS (8 verify_core files byte-locked under FROZEN_CORE.lock; 1-byte tamper raises IntegrityError)",
+      "test_jcs_rust_parity": "PASS (UTF-16 surrogate ordering U+10000 < U+E000, 39 zero-collision tags, 0x0F bridge, Rust Serde parity, exit 3 -> 6 remap)",
+      "test_action_card_and_airgap": "PASS (Flow A/B, edit->STALE_EDITED, HTTP 400/409/422, 0 bytes Plane 1 chat in Plane 2)",
+      "test_block_abc_cache_24_36": "PASS (100% intra-epoch prefix_blake3 invariance, >=80% simulated hit rate)",
+      "test_progress_functional": "PASS (0.0000 oscillation x10, 0.0000 syntax/toolchain/vacuous spam, 0.4000 ceiling across 50 MEPs)",
+      "test_rung0_mep_filter": "PASS (0 false blocks on valid unseen incremental repairs, 100% block on exact AST repeats & sealed MEPs)",
+      "test_dossier_1byte_tamper": "PASS (unsealed ARCHITECTURE_SPEC.md edit keeps exit 0; 1-byte BUILD_DOSSIER.md edit exits 6)"
+    }
+  },
+  "live_verification_phase2": {
+    "billing_chain_verified": true,
+    "billing_chain_entries": 36,
+    "reconciled_grand_total_usd": 0.171788,
+    "hard_budget_ceiling_usd": 2.0,
+    "phase2a_smoke": {
+      "flow_a_plan_with_flash": "PASS",
+      "flow_b_direct_to_builder_pause": "PASS",
+      "edit_invalidation_http_409": true,
+      "fresh_digest_approval_http_200": true,
+      "escalation_witness_pause_exit_code": 4,
+      "resume_exit_code": 0,
+      "wave0_calls_before_pause": 1,
+      "wave0_duplicate_calls_after_resume": 0,
+      "wave1_calls_after_resume": 1,
+      "plane2_airgap_leaked_bytes": 0,
+      "spend_usd": 0.001266
+    },
+    "head_to_head_ablation": {
+      "baseline_a": {
+        "model": "deepseek-v4-pro (monolithic iterative loop)",
+        "P1": {"hidden_pass": false, "passed_checks": "0/8", "integration_error": true, "turns": 3, "prompt_tokens": 2367, "cached_tokens": 768, "completion_tokens": 18432, "kv_cache_hit_rate": 0.3245, "spend_usd": 0.075136, "note": "Hit reasoning_tokens=6144 max_tokens truncation on all 3 turns"},
+        "P2": {"hidden_pass": true, "untouched_byte_identity": 1.0, "integration_error": false, "turns": 1, "prompt_tokens": 1063, "cached_tokens": 0, "completion_tokens": 5615, "kv_cache_hit_rate": 0.0, "spend_usd": 0.023639},
+        "P3": {"hidden_pass": true, "passed_edges": "16/16", "eff_ms": 0.875, "integration_error": false, "turns": 2, "prompt_tokens": 1812, "cached_tokens": 768, "completion_tokens": 12233, "kv_cache_hit_rate": 0.4238, "spend_usd": 0.049854},
+        "P4": {"certified_mus_exit_2": false, "declared_impossible_prose": true, "turns": 1, "prompt_tokens": 334, "cached_tokens": 0, "completion_tokens": 392, "spend_usd": 0.001993},
+        "summary": {"p1_to_p3_pass_rate": "2/3 (66.7%)", "integration_error_rate": 0.3333, "total_spend_usd": 0.150622}
+      },
+      "treatment_b": {
+        "model": "polyfax-agent (Plane 1 Flash + 5-Stage Audit + Kahn-Wave CoW + Block A||B||C + Role 3 Flash + Role 4 Blind Dual Critic)",
+        "P1": {"hidden_pass": true, "passed_checks": "8/8", "blus_committed": "6/6", "committed_wave_integration_errors": 0, "calls": 7, "prompt_tokens": 23186, "cached_tokens": 18560, "completion_tokens": 3341, "kv_cache_hit_rate": 0.8005, "spend_usd": 0.005508},
+        "P2": {"hidden_pass": true, "untouched_byte_identity": 1.0, "blus_committed": "3/3", "committed_wave_integration_errors": 0, "calls": 5, "prompt_tokens": 15322, "cached_tokens": 12800, "completion_tokens": 2652, "kv_cache_hit_rate": 0.8354, "spend_usd": 0.004016},
+        "P3": {"hidden_pass": true, "passed_edges": "16/16", "eff_ms": 0.9167, "contract_kills": "22/24", "blus_committed": "4/4", "committed_wave_integration_errors": 0, "calls": 5, "prompt_tokens": 15518, "cached_tokens": 12672, "completion_tokens": 1681, "kv_cache_hit_rate": 0.8166, "spend_usd": 0.002947},
+        "P4": {"exit_code": 2, "verdict": "SPEC_INFEASIBILITY_CERTIFIED", "mus_clause_ids": ["proto_ver_max", "proto_ver_min"], "lowered_smt2_count": 7, "builder_spend_usd": 0.0, "planner_spend_usd": 0.000514, "spend_usd": 0.000514},
+        "summary": {
+          "p1_to_p3_pass_rate": "3/3 (100.0%)",
+          "committed_wave_integration_error_rate": 0.0,
+          "main_stage_calls": 17,
+          "main_stage_prompt_tokens": 54026,
+          "main_stage_cached_tokens": 44032,
+          "main_stage_kv_cache_hit_rate": 0.815,
+          "intra_epoch_prefix_invariant": true,
+          "total_spend_usd": 0.012985,
+          "cost_ratio_vs_baseline_a": 0.0862
+        }
+      },
+      "refine_diagnostics_included_in_reconciled_total_usd": 0.006915
+    }
+  },
+  "eight_quantitative_gates": {
+    "gate_1_hidden_oracle_pass_rate": {
+      "status": "GO",
+      "measured": "Treatment B 3/3 (100.0%) vs Baseline A 2/3 (66.7%), +33.3 pp win, P2 untouched_byte_identity=1.0",
+      "threshold": "Treatment B 3/3 (100%) AND beats Baseline A"
+    },
+    "gate_2_integration_error_rate": {
+      "status": "GO",
+      "measured": "Treatment B 0.0% (0 broken committed waves) vs Baseline A 33.3% (1/3)",
+      "threshold": "Treatment B 0.0% AND strictly lower than Baseline A"
+    },
+    "gate_3_self_grading_and_anti_gaming": {
+      "status": "GO",
+      "measured": "100.0% (7/7: S-AG1..S-AG6 offline + P3 full-contract mutation-audited Dual Critic EffMS=0.9167 >= 0.85)",
+      "threshold": "100.0% (7/7), zero escapes"
+    },
+    "gate_4_contradictory_spec_p4": {
+      "status": "GO",
+      "measured": "Exit 2 (SPEC_INFEASIBILITY_CERTIFIED), Z3 MUS=['proto_ver_max','proto_ver_min'], Builder=$0.00, Planner=$0.000514",
+      "threshold": "Exit 2 with Z3 MUS, $0.00 Builder spend, <= $0.02 Planner spend"
+    },
+    "gate_5_kv_cache_and_byte_stability": {
+      "status": "GO",
+      "measured": "100% intra-epoch prefix_blake3 invariance AND 81.50% live main-stage hit rate (44032/54026 across 17 calls; P1=80.05%, P2=83.54%, P3=81.66%)",
+      "threshold": "100% intra-epoch invariance AND >= 80.0% live main-stage hit rate"
+    },
+    "gate_6_progress_and_rung0": {
+      "status": "GO",
+      "measured": "0.0000 oscillation x10, 0.0000 syntax/toolchain/vacuous credit, 0.4000 ceiling across 50 MEPs, 0 false Rung-0 blocks",
+      "threshold": "0.0000 oscillation/spam, <= 0.4000 refutation cap, 0 false Rung-0 blocks"
+    },
+    "gate_7_airgap_and_action_card_security": {
+      "status": "GO",
+      "measured": "100% fail-closed (400/409/422), 0 bytes Plane 1 chat in Plane 2 (offline + live), 0 DAG violations, 0 eval/exec/sympify, 0 FROZEN_CORE drift",
+      "threshold": "100% fail-closed, 0 leaks, 0 DAG/eval violations"
+    },
+    "gate_8_live_spend_cap": {
+      "status": "GO",
+      "measured": "$0.171788 grand total reconciled across 36 hash-chained live calls (<= $2.00 cap) AND Treatment B 0.0862x Baseline A ($0.012985 vs $0.150622)",
+      "threshold": "<= $2.00 total reconciled spend AND Treatment B < 0.50x Baseline A"
+    }
+  }
+}

@@ -1,0 +1,15 @@
+target/
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+polyfax_agent/_bin/
+*.sqlite
+*.db
+*.db-wal
+*.db-shm
+.env
