@@ -78,9 +78,9 @@ class Synthesizer:
             return ""
         return f"{reply.get('diagnosis', '')}\n{reply.get('approach', '')}".strip()[:1500]
 
-    def falsify(self, unit: Unit) -> list[Any]:
+    def falsify(self, unit: Unit) -> list[Any] | None:
         """Role 4: blind to every implementation, its inputs are judged only by the host."""
         reply = self._call("role4_dual_critic", f"MODE: FALSIFY\nTARGET uid={unit.uid} name={unit.name}", {},
                            f"falsify:{unit.name}")
         inputs = reply.get("inputs") if reply else None
-        return inputs[:12] if isinstance(inputs, list) else []
+        return inputs[:12] if isinstance(inputs, list) else None

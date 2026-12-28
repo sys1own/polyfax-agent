@@ -98,19 +98,23 @@ def _witness(unit: Unit, source: str, value: Any, reply: dict[str, Any], violate
                                 observed_jcs=canonical_jcs(reply), violated_id=violated)
 
 
+def admitted(ws: Workspace, unit: Unit, inputs: list[Any], preconditions: tuple[str, ...] = ()) -> list[Any]:
+    """The inputs a host check can use: valid for the input type and allowed by the preconditions."""
+    schema = ws.schema(unit.in_type)
+    return [v for v in inputs if not violations(v, schema) and all(predicates.evaluate(p, v) for p in preconditions)]
+
+
 def replay(ws: Workspace, unit: Unit, inputs: list[Any], execute: Execute, source: str,
            preconditions: tuple[str, ...] = (), postconditions: tuple[str, ...] = ()
            ) -> list[DualFalsifierWitness]:
     """Run candidate inputs on the host, twice, and keep only confirmed violations."""
-    schema = ws.schema(unit.in_type)
-    admitted = [v for v in inputs if not violations(v, schema)
-                and all(predicates.evaluate(p, v) for p in preconditions)]
-    if not admitted:
+    usable = admitted(ws, unit, inputs, preconditions)
+    if not usable:
         return []
-    cases = [{"unit": unit.name, "input": v} for v in admitted]
+    cases = [{"unit": unit.name, "input": v} for v in usable]
     first, second = execute(cases), execute(list(reversed(cases)))[::-1]
     found = []
-    for value, a, b in zip(admitted, first, second, strict=True):
+    for value, a, b in zip(usable, first, second, strict=True):
         violated = check_reply(ws, unit, value, a, postconditions, preconditions)
         if violated is None and not same_reply(a, b):
             violated = "NONDETERMINISM"
@@ -125,11 +129,16 @@ def same_reply(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return a.get("err") == b.get("err") and a.keys() == b.keys()
 
 
-def fuzz(ws: Workspace, unit: Unit, execute: Execute, seeds: tuple[int, ...], count: int = 40,
-         preconditions: tuple[str, ...] = (), postconditions: tuple[str, ...] = ()) -> list[DualFalsifierWitness]:
+def fuzz_inputs(ws: Workspace, unit: Unit, seeds: tuple[int, ...], count: int = 40) -> list[Any]:
     schema = ws.schema(unit.in_type)
     inputs = []
     for seed in seeds:
         rng = random.Random(seed)
         inputs += [generate(schema, rng) for _ in range(count)]
-    return replay(ws, unit, inputs, execute, "HOST_FUZZER", preconditions, postconditions)
+    return inputs
+
+
+def fuzz(ws: Workspace, unit: Unit, execute: Execute, seeds: tuple[int, ...], count: int = 40,
+         preconditions: tuple[str, ...] = (), postconditions: tuple[str, ...] = ()) -> list[DualFalsifierWitness]:
+    return replay(ws, unit, fuzz_inputs(ws, unit, seeds, count), execute, "HOST_FUZZER", preconditions,
+                  postconditions)

@@ -36,6 +36,7 @@ You are an adversarial critic. You have the same contract and you have not seen 
 inputs for the target unit that are most likely to expose a violation of the contract: exact boundaries, one
 below and one above each limit, empty and maximal collections, repeated keys, zero, ties in ordering, and
 sequences that reach unusual states. Every input must match the input type and satisfy the preconditions.
+Keep every list to at most 6 elements and every string short: a reply that does not fit is discarded whole.
 Reply: {"uid": "<target uid>", "inputs": [<input object>, ...]} with at most 12 inputs. Do not state expected
 outputs; the host judges them against the contract.
 

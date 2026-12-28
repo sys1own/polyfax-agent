@@ -208,12 +208,15 @@ class Harness:
                                   + describe(case, reply), counterexample=describe(case, reply))
         execute = lambda cases: self.runner.run_cases(ws, self.staging, cases)  # noqa: E731
         found: list[DualFalsifierWitness] = []
+        fuzzed: set[str] = set()
         for name in names:
             unit, spec = ws.units[name], self.specs[name]
             replay = [json.loads(w.input_jcs) for w in pool if w.unit_uid == unit.uid]
             found += dual_falsifier.replay(ws, unit, replay, execute, "HOST_FUZZER", spec.preconditions,
                                            spec.postconditions)
-            if unit.lane == "LLM_BLU_NARROW":
+            if dual_falsifier.admitted(ws, unit, dual_falsifier.fuzz_inputs(ws, unit, fuzz_seeds, 30),
+                                       spec.preconditions):
+                fuzzed.add(name)
                 found += dual_falsifier.fuzz(ws, unit, execute, fuzz_seeds, 30, spec.preconditions,
                                              spec.postconditions)
         if found:
@@ -241,7 +244,8 @@ class Harness:
                 uid=unit.uid, lane=unit.lane, eff_ms=report.eff_ms if report else None, required_eff_ms=required,
                 spr=report.spr if report else None, purity_findings=findings.get(name, ()),
                 exercised=bool(self.cases_for((name,))) or unit.lane != "LLM_BLU_NARROW",
-                dual_survived=True, pbt_passed=True)
+                # The adversarial critic runs after all waves; the builder records its survival then.
+                dual_survived=unit.lane != "LLM_BLU_NARROW", pbt_passed=name in fuzzed)
         return outcome
 
     def commit(self, outcome: WaveOutcome, codes: dict[str, UnitCode]) -> str:

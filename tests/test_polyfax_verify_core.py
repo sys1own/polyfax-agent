@@ -8,6 +8,7 @@ import shutil
 import pytest
 from fixtures import LEDGER_10_FILES, write_tree
 from support import (
+    QUOTA_PYTHON,
     QUOTA_RUST,
     QUOTA_TYPES,
     ScriptedTransport,
@@ -413,3 +414,13 @@ def test_a_unit_with_nothing_to_mutate_is_unmeasured_not_perfect():
 def test_record_wiring_is_mutated_in_every_language(language, body):
     mutants = mutation_audit.generate_mutants(language, body)
     assert [m for m in mutants if m.operator_class == "RETURN_VALUE" and m.body != body], mutants
+
+
+@needs
+def test_tier_2_is_not_granted_when_the_critic_probed_nothing(tmp_path):
+    transport = ScriptedTransport(compile={"check_quota": body(QUOTA_PYTHON)},
+                                  falsify={"check_quota": {"inputs": []}})
+    result = run_build(tmp_path, quota_design("python"), transport)
+    assert int(result.exit_code) == 0, result.message
+    assert result.tcb_tier == "TIER_3_INTEGRATION_BASIC"
+    assert all(result.gates.values())

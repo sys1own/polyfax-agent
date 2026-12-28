@@ -28,6 +28,7 @@ class UnitEvidence:
     formal_proof_digest: str | None = None
     dual_survived: bool = False
     pbt_passed: bool = False
+    artifact_digest: str | None = None  # digest of the certified source this evidence is about
 
 
 @dataclass(frozen=True)
@@ -79,7 +80,7 @@ def evaluate(e: SystemEvidence) -> dict[str, bool]:
         "fid": e.build_passed and e.interface_parity == 1.0 and e.boundary_recall == 1.0
         and e.oracle_fidelity == 1.0,
         "active": not any(u.sentinel_present or not u.exercised or u.lookup_findings for u in units),
-        "epistemic": bool(units),
+        "epistemic": bool(units) and all(u.artifact_digest for u in units),
         "novel": not e.mep_collision,
         "nontrivial": e.hidden_passed == e.hidden_total and e.dual_counterexamples == 0,
     }

@@ -20,7 +20,7 @@ from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, Mome
 from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
 from polyfax_agent.overlay.brownfield import BrownfieldHarness
-from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes
+from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes, unit_source
 from polyfax_agent.overlay.workspace import Runner, UnitCode, tree_digests, tree_root
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas import certificates as cert
@@ -34,7 +34,7 @@ from polyfax_agent.schemas.errors import (
     ToolchainFault,
 )
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
-from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_file, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain.discovery import inventory, require_languages
 from polyfax_agent.verify_core import dual_falsifier, formal, frozen, gates, leak_scanner, mutation_audit
@@ -274,13 +274,15 @@ class BuilderOrchestrator:
             valid += [n for n in wave if n in committed and set(ws.units[n].callees) <= set(valid)]
         harness.restore(kept, valid)
         self.evidence: dict[str, Any] = {}
+        self.dual_checked: set[str] = set()
         compiler = SoftwareEpochContextCompiler(self.design, self.uids)
         synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
         for wave_id, names in enumerate(waves):
             pending = [n for n in names if n not in harness.committed]
             if not pending:
                 self.completed_waves.append(wave_id)
-                restored = harness.verify_wave(names, harness.code, self._witness_pool())
+                restored = harness.verify_wave(names, harness.code, self._witness_pool(),
+                                               fuzz_seeds=self.config.fuzz_seeds)
                 if not restored.ok:
                     raise _Halt(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "CHECKPOINT_REVERIFY_FAILED",
                                 restored.failure.slice)
@@ -519,9 +521,13 @@ class BuilderOrchestrator:
             except BudgetExhausted:
                 self.emit("dual_skipped", unit=name, reason="budget")
                 continue
+            if inputs is None or not dual_falsifier.admitted(ws, unit, inputs, spec.preconditions):
+                self.emit("dual_skipped", unit=name, reason="no usable critic inputs")
+                continue
             execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
             found = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
                                           spec.postconditions)
+            self.dual_checked.add(name)
             self.emit("dual", unit=name, proposed=len(inputs), confirmed=len(found))
             if found:
                 self._pool(tuple(found[:4]))
@@ -563,6 +569,21 @@ class BuilderOrchestrator:
         hidden_replies = harness.runner.run_cases(ws, harness.current, hidden) if hidden else []
         hidden_passed = sum(case_passes(r, c["expect"]) for r, c in zip(hidden_replies, hidden, strict=True))
         leak_scanner.require_clean(leak_scanner.scan_tree(harness.current, _SKIP))
+        final = harness.runner.build(ws, harness.current)
+        everything = replies + hidden_replies
+        parity = 0.0 if any("schema_violation" in r for r in everything) else 1.0
+        edges = [callee for unit in ws.units.values() for callee in unit.callees]
+        recall = sum(callee in harness.committed for callee in edges) / len(edges) if edges else 1.0
+        repeated = any(
+            self.ledger.blocks(unit.uid, normalized_ast_hash(unit.language, harness.code[name].body),
+                               self._dependencies(harness, name))
+            for name, unit in ws.units.items() if name in harness.code)
+        execute = lambda batch: harness.runner.run_cases(ws, harness.current, batch)  # noqa: E731
+        surviving = sum(
+            len(dual_falsifier.replay(
+                ws, unit, [json.loads(w.input_jcs) for w in self._witness_pool() if w.unit_uid == unit.uid],
+                execute, "HOST_FUZZER", harness.specs[name].preconditions, harness.specs[name].postconditions))
+            for name, unit in ws.units.items())
         units = []
         for name, unit in ws.units.items():
             evidence = self.evidence[name]
@@ -571,7 +592,10 @@ class BuilderOrchestrator:
             body = harness.code[name].body if name in harness.code else ""
             units.append(gates.UnitEvidence(**{
                 **asdict(evidence), "formal_proof_digest": proof["proof_digest"] if proof else None,
-                "sentinel_present": "polyfax_sentinel" in body}))
+                "sentinel_present": "polyfax_sentinel" in body,
+                "dual_survived": unit.lane != "LLM_BLU_NARROW" or name in self.dual_checked,
+                "artifact_digest": self._artifact(harness.current,
+                                                  unit_source(ws, unit, harness.code.get(name))[0])}))
         self.result.hidden_total, self.result.hidden_passed = len(hidden), hidden_passed
         self.result.committed_wave_integration_errors = len(cases) - passed
         target = self.run_dir / "workspace"
@@ -579,11 +603,19 @@ class BuilderOrchestrator:
         shutil.copytree(harness.current, target, ignore=shutil.ignore_patterns(*_SKIP))
         self._seal_certificate(tuple(units), declared=len(cases), executed=len(replies),
                                fidelity=passed / len(cases) if cases else 1.0, hidden_total=len(hidden),
-                               hidden_passed=hidden_passed, wave_root=tree_root(harness.current))
+                               hidden_passed=hidden_passed, wave_root=tree_root(harness.current),
+                               measured={"build_passed": final.ok, "interface_parity": parity,
+                                         "boundary_recall": recall, "mep_collision": repeated,
+                                         "dual_counterexamples": surviving})
+
+    @staticmethod
+    def _artifact(tree: Path, relative: str) -> str | None:
+        path = tree / relative
+        return seal_file(Tag.POLYFAX_RAW_FILE_BYTES, path) if path.is_file() else None
 
     def _seal_certificate(self, units: tuple[gates.UnitEvidence, ...], *, declared: int, executed: int,
                           fidelity: float, hidden_total: int, hidden_passed: int, wave_root: str,
-                          untouched: float = 1.0) -> None:
+                          untouched: float = 1.0, measured: dict[str, Any] | None = None) -> None:
         toolchain = self.result.toolchain
         evidence = gates.SystemEvidence(
             units=units,
@@ -595,7 +627,7 @@ class BuilderOrchestrator:
             == self.locked.oracle_digest,
             frozen_core_matches=frozen.verify_lock() == self.frozen_root,
             declared_cases=declared, executed_cases=executed, untouched_byte_identity=untouched,
-            oracle_fidelity=fidelity, hidden_total=hidden_total, hidden_passed=hidden_passed)
+            oracle_fidelity=fidelity, hidden_total=hidden_total, hidden_passed=hidden_passed, **(measured or {}))
         results = gates.evaluate(evidence)
         verdict, exit_code = gates.verdict(results)
         tier = gates.system_tier(evidence)
@@ -727,11 +759,13 @@ class BuilderOrchestrator:
             shutil.rmtree(self.run_dir / name, ignore_errors=True)
             shutil.copytree(source, self.run_dir / name, ignore=shutil.ignore_patterns(*_SKIP))
         declared = len(harness.legacy.passed | final.passed)
-        units = tuple(gates.UnitEvidence(uid=self.uids[u.name], lane="VERBATIM_PINNED", exercised=True)
+        units = tuple(gates.UnitEvidence(uid=self.uids[u.name], lane="LLM_BLU_NARROW", exercised=True,
+                                         artifact_digest=self._artifact(harness.current, u.path))
                       for u in self.design.units)
         self._seal_certificate(units, declared=declared, executed=len(final.passed),
                                fidelity=1.0 if final.ok else 0.0, hidden_total=0, hidden_passed=0,
-                               wave_root=tree_root(harness.current), untouched=identity)
+                               wave_root=tree_root(harness.current), untouched=identity,
+                               measured={"build_passed": final.ok})
 
     def _escalate_brownfield(self, escalation: Escalation, harness: BrownfieldHarness) -> None:
         certificate = cert.EscalationWitnessCertificate(

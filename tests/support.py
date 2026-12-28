@@ -40,7 +40,9 @@ class ScriptedTransport:
         if isinstance(script, list):
             script = script.pop(0) if len(script) > 1 else script[0]
         if script is None:
-            script = {"diagnosis": "d", "approach": "a"} if mode == "ANALYSE" else {"inputs": []}
+            # An unscripted critic probes the quota input shape; inputs that do not fit a unit are discarded.
+            script = {"diagnosis": "d", "approach": "a"} if mode == "ANALYSE" \
+                else {"inputs": [{"used": 1, "amount": 2, "limit": 10}]}
         text = script if isinstance(script, str) else json.dumps(script)
         prompt = estimate_tokens(system + user)
         return Completion(text, prompt, int(prompt * 0.8), estimate_tokens(text))
