@@ -111,8 +111,12 @@ def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> N
 
     if design.constraints:
         by_id = {c.id: c for c in design.constraints}
-        declarations, clauses = lower_linear_constraints_to_smt2(
-            [c.model_dump(mode="json") for c in design.constraints])
+        try:
+            declarations, clauses = lower_linear_constraints_to_smt2(
+                [c.model_dump(mode="json") for c in design.constraints])
+        except PreflightError as exc:
+            outcome.fail(3, "MALFORMED_CONSTRAINT", f"{exc}; a variable is a plain snake_case quantity name")
+            return
         solved = z3_worker.solve(
             {"op": "muses", "declarations": "".join(declarations), "clauses": clauses, "limit": 8}, 60)
         if solved.get("status") not in ("sat", "unsat", "ok"):

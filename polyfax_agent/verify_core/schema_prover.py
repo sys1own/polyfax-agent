@@ -127,6 +127,8 @@ def inclusion_counterexample(producer: dict[str, Any], consumer: dict[str, Any],
                              ) -> tuple[bool, Any]:
     """Search for a value the producer may emit that the consumer rejects (refutes producer ⊆ consumer)."""
     producer, consumer = _check(producer), _check(consumer)
+    if not set(consumer) - {"title", "description", "$schema"}:
+        return False, None  # the consumer accepts anything, so nothing the producer sends can escape it
     found, base = inhabit([producer], depth)
     if not found:
         return False, None

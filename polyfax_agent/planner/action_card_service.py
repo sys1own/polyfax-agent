@@ -24,6 +24,7 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import CardError, PreflightError, ProviderError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.verify_core import predicates
 
 MAX_DRAFT_ROUNDS = 3
 MAX_CLARIFY_ROUNDS = 3
@@ -49,6 +50,23 @@ def _jcs_field(item: dict[str, Any], key: str, default: Any = None) -> str:
     return "" if value in (None, "", {}) else canonical_jcs(value)
 
 
+def checkable(name: str, texts: Any) -> tuple[list[str], list[dict[str, str]]]:
+    """Split planner predicates into ones the host can evaluate and notes about the rest.
+
+    A sentence such as "x is an integer" cannot be enforced, so it must not look like an obligation. Each one
+    dropped is listed on the card, where the user sees it before approving.
+    """
+    kept, notes = [], []
+    for text in texts if isinstance(texts, list) else []:
+        try:
+            predicates.parse(str(text))
+            kept.append(str(text))
+        except PreflightError:
+            notes.append({"category": "ENV_CONTRACT", "value_jcs": "null", "provenance": "PLANNER_INFERRED_APPROVED",
+                          "statement": f"Not machine-checkable, so not enforced for {name}: {str(text)[:200]}"})
+    return kept, notes
+
+
 def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> BuildSpec:
     """Normalise a planner reply into the closed design schema. Unknown keys are dropped, types enforced."""
     def pick(item: Any, keys: tuple[str, ...]) -> dict[str, Any]:
@@ -56,13 +74,17 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
             raise PreflightError(f"planner returned a non-object entry: {_text(item)[:80]}")
         return {k: item[k] for k in keys if k in item and item[k] is not None}
 
-    units = []
+    units, unchecked = [], []
     for raw in reply.get("units") or []:
         unit = pick(raw, ("name", "language", "signature", "spec", "path", "emitter_kind", "preconditions",
                           "postconditions", "invariants", "callees", "security_boundary"))
         unit["emitter_spec_jcs"] = _jcs_field(dict(raw), "emitter_spec") if unit.get("emitter_kind") else ""
         if unit.get("emitter_kind") and not unit["emitter_spec_jcs"]:
             unit["emitter_spec_jcs"] = "{}"
+        for key in ("preconditions", "postconditions", "invariants"):
+            if key in unit:
+                unit[key], notes = checkable(str(unit.get("name")), unit[key])
+                unchecked += notes
         units.append(unit)
     wires = []
     for raw in reply.get("wire_contracts") or []:
@@ -77,7 +99,7 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
         entry["lhs"] = [{"var": t.get("var", ""), "coeff": str(t.get("coeff", 1))} for t in entry.get("lhs", [])]
         constraints.append(entry)
     assumptions = [{**pick(raw, ("category", "statement")), "provenance": "PLANNER_INFERRED_APPROVED"}
-                   for raw in reply.get("assumptions") or []]
+                   for raw in reply.get("assumptions") or []] + unchecked
     try:
         return BuildSpec(
             title=str(reply.get("title") or request_title)[:120], mode=mode, summary=str(reply.get("summary", "")),
@@ -218,7 +240,11 @@ class PlannerService:
             outcome = audit(design, request)
             if outcome.passed or outcome.infeasible:
                 return design, outcome
-            contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage != 4)[:1500]
+            # A predicate lives in the contract even though the oracle stage is what finds it unusable.
+            # A case that breaks a postcondition may mean the postcondition is wrong, so both drafters hear it.
+            in_cases = [f for f in outcome.findings if f.stage == 4 and f.code != "UNBOUND_SPEC_PREDICATE"
+                        and "postcondition" not in f.message]
+            contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f not in in_cases)[:1500]
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:1500]
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
@@ -400,7 +426,8 @@ class PlannerService:
             if change:
                 unit["spec"] = str(change.get("spec") or unit["spec"])
                 if change.get("postconditions") is not None:
-                    unit["postconditions"] = [str(p) for p in change["postconditions"]]
+                    unit["postconditions"], notes = checkable(unit["name"], change["postconditions"])
+                    data["assumptions"] += notes
         new_cases = cases_from_reply(reply, set(updates), 100)
         data["cases"] = [c for c in data["cases"]] + new_cases
         data["open_questions"] = []

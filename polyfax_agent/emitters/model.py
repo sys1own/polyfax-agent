@@ -142,7 +142,8 @@ class Workspace:
                 raise PreflightError(f"unit name {name!r} is reserved or malformed")
             for type_name in (unit.in_type, unit.out_type):
                 if type_name not in self.types:
-                    raise PreflightError(f"DANGLING_SYMBOL_REF: {name} uses unknown type {type_name}")
+                    raise PreflightError(f"{name} uses unknown type {type_name}; a unit takes and returns one record "
+                                         "type declared in types, never a bare scalar or list")
             for code in unit.errors:
                 if not ERROR_RE.match(code):
                     raise PreflightError(f"bad error code {code!r}")

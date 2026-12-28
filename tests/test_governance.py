@@ -13,8 +13,10 @@ from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing, closing_reserve, verify_chain
 from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
+from polyfax_agent.planner.action_card_service import checkable
 from polyfax_agent.schemas.errors import BudgetExhausted, IntegrityError, PreflightError
 from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.verify_core import schema_prover
 
 
 def governor(tmp_path, cap=1.0, plane="builder", run="r1"):
@@ -146,3 +148,16 @@ def test_prompt_prefix_is_byte_stable_across_thirty_six_calls():
     compiler.new_epoch([f"lesson {i}" for i in range(20)])
     assert compiler.block_a == before and compiler.prefix_digest not in digests
     assert compiler.block_b.count("\n- ") == 6
+
+
+def test_open_schemas_compare_without_recursing_forever():
+    open_object = {"type": "object", "required": ["a"], "properties": {"a": {"type": "integer"}}}
+    assert schema_prover.inclusion_counterexample(open_object, open_object) == (False, None)
+    listed = {"type": "array"}
+    assert schema_prover.inclusion_counterexample(listed, listed) == (False, None)
+
+
+def test_unenforceable_planner_predicates_are_listed_not_obeyed():
+    kept, notes = checkable("f", ["input.a > 0", "input.a is an integer", "g(input) == 1"])
+    assert kept == ["input.a > 0"]
+    assert [n["statement"].split(": ", 1)[1] for n in notes] == ["input.a is an integer", "g(input) == 1"]

@@ -37,13 +37,19 @@ Reply:
                   "statement": str}],
  "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
-CamelCase. Error codes look like E_NAME. A unit is a pure function of its input. Keep at most 3 units per
+CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
+or list: a function of one integer takes a record such as {"value": "int"} and returns one. Error codes look like E_NAME. A unit is a pure function of its input. Keep at most 3 units per
 module. Put every numeric limit, bound or ceiling that the request states into "constraints" as well, one
-entry per bound, using the same variable name for bounds on the same quantity (for example frame_bytes). State
+entry per bound, using the same variable name for bounds on the same quantity (for example retry_count). A field that one side
+writes and another side reads is one quantity: name it after the field, not after the side that uses it. A variable is a plain
+snake_case quantity name without dots, never input.x or output.x. State
 requirements that look contradictory exactly as given: a solver decides, not you. Record stated schemas of a
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
 min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
+A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). When there
+is nothing to add, leave the list empty. "a == x if c else y" means "(a == x) if c else y"; to compare with a
+conditional value write "a == (x if c else y)".
 For a brownfield patch, "units" are the functions or methods to change or add: "name" is the symbol
 ("Type::method" allowed), "signature" is the exact native header line, "path" the file, "types" is {}.
 
