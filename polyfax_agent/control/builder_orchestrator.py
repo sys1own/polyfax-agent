@@ -28,6 +28,7 @@ from polyfax_agent.schemas import certificates as cert
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import (
     BudgetExhausted,
+    CallCancelled,
     PolyfaxError,
     PreflightError,
     ProviderError,
@@ -148,6 +149,8 @@ class BuilderOrchestrator:
 
     def run(self) -> RunResult:
         self.run_dir.mkdir(parents=True, exist_ok=True)
+        # A resumed run is unsealed until it is sealed again; the old manifest describes the previous segment.
+        (self.run_dir / "run_manifest.json").unlink(missing_ok=True)
         self._write("design.json", self.design.model_dump(mode="json"))
         self._write("blueprint.json", self.locked.blueprint.model_dump(mode="json"))
         self._write("oracle_pack.json", self.locked.oracle_pack.model_dump(mode="json"))
@@ -164,6 +167,9 @@ class BuilderOrchestrator:
                 self._brownfield(runner, scratch)
         except _Halt as halt:
             self._finish(halt.exit_code, halt.verdict, halt.message, halt.certificate, halt.tag)
+        except CallCancelled as exc:
+            self._finish(exc.exit_code, "OPERATOR_STOPPED",
+                         f"{exc}; {len(self.completed_waves)} committed wave(s) kept")
         except BudgetExhausted as exc:
             self._finish(exc.exit_code, "BUDGET_EXHAUSTED_CHECKPOINTED", str(exc))
         except ToolchainFault as exc:

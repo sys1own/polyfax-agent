@@ -173,7 +173,7 @@ def test_infeasible_specification_is_certified_without_building(tmp_path):
     assert run["exit_code"] == 2 and run["group"] == "INFEASIBLE PROOF" and run["spent_usd"] == 0
     assert run["certificates"][0]["mus_clause_ids"] and run["sealed"]
     assert client.get(f"/api/v1/projects/{project}/runs/{view['run_id']}/audit").status_code == 200
-    assert [mode for mode, _ in transport.seen] == ["CONTRACT"]
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "VERIFY_CONTRADICTION"]
 
 
 @needs
@@ -260,9 +260,12 @@ def test_air_gap_pause_and_resume_buy_nothing_twice(tmp_path):
     assert paused["verdict"] == "OPERATOR_PAUSED" and paused["group"] == "CHECKPOINTED" and paused["resumable"]
 
     transport.hold = None
-    resumed = client.post("/api/v1/runs", json={"project_id": project, "resume_run_id": run_id,
+    lowered = client.post("/api/v1/runs", json={"project_id": project, "resume_run_id": run_id,
                                                 "budget_cap_usd": 0.10})
-    assert resumed.status_code == 200 and resumed.json()["budget_cap_usd"] == 0.75  # the cap is never lowered
+    assert lowered.status_code == 400 and "never lower" in lowered.json()["error"]["message"]
+    resumed = client.post("/api/v1/runs", json={"project_id": project, "resume_run_id": run_id,
+                                                "budget_cap_usd": 0.75})
+    assert resumed.status_code == 200 and resumed.json()["budget_cap_usd"] == 0.75
     studio.runs.wait(run_id)
     assert client.get(runs).json()["exit_code"] == 0
     assert [key for mode, key in transport.seen if mode == "COMPILE"] == ["check_quota", "report"]

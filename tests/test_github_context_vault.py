@@ -308,6 +308,28 @@ def test_bundle_preview_toggle_replace_remove_and_tamper(tmp_path, git, scratch)
                      "vault_removed"]
 
 
+@bundler
+@pytest.mark.parametrize("change", [{"owner_repo": "octo/other"}, {"active_in_planner": False},
+                                    {"spec_blake3_digest": "0" * 64}, {"meta_blake3_digest": None}])
+def test_an_edited_vault_record_fails_closed_and_can_be_removed(tmp_path, git, scratch, change):
+    studio, client = make(tmp_path, WebTransport())
+    reply = bundle(client, None).json()
+    project, vault_id = reply["project_id"], reply["item"]["vault_id"]
+    path = studio.store.project(project).home / "planner_store" / "vault" / vault_id / "meta.json"
+    record = json.loads(path.read_text()) | change
+    path.write_text(json.dumps({k: v for k, v in record.items() if v is not None}))
+    query = {"project_id": project}
+    listed = client.get("/api/v1/plan/vault", params=query).json()
+    assert listed["count"] == 1 and listed["active_count"] == 0
+    # A record with no seal at all is what an earlier version stored: refused the same, but not called tampered.
+    unsealed = record.get("meta_blake3_digest", "") is None
+    assert (listed["items"][0]["unsealed"], listed["items"][0]["tampered"]) == (unsealed, not unsealed)
+    assert client.get(f"/api/v1/plan/vault/{vault_id}", params=query).status_code == 422
+    patched = client.patch(f"/api/v1/plan/vault/{vault_id}", json={**query, "active_in_planner": True})
+    assert patched.status_code == 422
+    assert client.delete(f"/api/v1/plan/vault/{vault_id}", params=query).json()["vault"]["count"] == 0
+
+
 @needs
 @bundler
 def test_vaulted_maps_reach_the_planner_and_never_the_builder(tmp_path, git, scratch):

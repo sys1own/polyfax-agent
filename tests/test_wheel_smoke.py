@@ -35,8 +35,12 @@ def test_installed_wheel_finds_its_pricing_engine_and_core_lock(tmp_path):
     source = work / "source"
     shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(
         ".git", "target", "build", "dist", "*.egg-info", "__pycache__", ".pytest_cache", ".ruff_cache", "_bin"))
+    # An external CARGO_TARGET_DIR is honoured: the engine is built there and the source tree gets no target/.
+    external = work / "ext_target"
     subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation", "--quiet",
-                    "-w", str(work / "dist"), str(source)], check=True, capture_output=True, text=True)
+                    "-w", str(work / "dist"), str(source)], check=True, capture_output=True, text=True,
+                   env={**os.environ, "CARGO_TARGET_DIR": str(external)})
+    assert (external / "release" / "polyfax-ir").is_file() and not (source / "target").exists()
     wheel = next((work / "dist").glob("polyfax_agent-*.whl"))
     subprocess.run([sys.executable, "-m", "venv", str(work / "venv")], check=True)
     python = work / "venv" / "bin" / "python"

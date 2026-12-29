@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import threading
-from dataclasses import asdict
 from typing import Any
 
 from polyfax_agent.control import service
 from polyfax_agent.control.deepseek_provider import Transport
-from polyfax_agent.control.run_model import RunResult
-from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.service import builds
 from polyfax_agent.service.errors import ServiceError
@@ -71,6 +67,7 @@ class _Active:
     def __init__(self, project_id: str, run_id: str, cap: float, spent: float):
         self.project_id, self.run_id, self.cap = project_id, run_id, cap
         self.halt: str | None = None
+        self.cancel = threading.Event()  # set by Stop only; Pause lets the call in flight finish
         self.thread: threading.Thread | None = None
         self.telemetry = {"spent_usd": spent, "budget_cap_usd": cap, "prompt_tokens": 0, "cached_tokens": 0,
                           "calls": 0}
@@ -84,6 +81,9 @@ class RunManager:
         self.pricing, self.transport, self.max_run_usd = pricing, transport, max_run_usd
         self._active: dict[str, _Active] = {}
         self._admission = threading.Lock()
+
+    def is_active(self, run_id: str) -> bool:
+        return run_id in self._active
 
     def active_run(self, project_id: str) -> str | None:
         return next((a.run_id for a in list(self._active.values()) if a.project_id == project_id), None)
@@ -141,8 +141,7 @@ class RunManager:
                 ids: list[str], budget: float) -> tuple:
         project = self.store.project(project_id)
         run_dir = self.store.run_dir(project_id, run_id)
-        if (run_dir / "run_manifest.json").is_file():
-            audit_run(run_dir)
+        self.store.require_intact(project_id, run_id)
         if not (run_dir / "run.json").is_file():
             raise ServiceError(409, "that run stopped before it recorded anything to resume")
         record = service.read_json(run_dir / "run.json")
@@ -153,7 +152,11 @@ class RunManager:
             raise ServiceError(409, f"that run is final: {certificate['verdict']}")
         if certificate and certificate["verdict"] == "OPERATOR_STOPPED":
             raise ServiceError(409, "that run was stopped; approve a new card to build again")
-        cap = max(state["budget_cap_usd"], budget)
+        persisted = state["budget_cap_usd"]
+        if budget < persisted - 1e-9:
+            raise ServiceError(400, f"budget_cap_usd {budget:g} is below the persisted cap {persisted:g}; "
+                                    "a resume can keep or raise the cap, never lower it")
+        cap = budget
         if cap > self.max_run_usd:
             raise ServiceError(400, f"the persisted cap exceeds the server limit of {self.max_run_usd:g}")
         planner = self.plans.planner(project_id)
@@ -197,8 +200,8 @@ class RunManager:
                 project, approval, run_id=active.run_id, session_id=session_id, repo=repo, hidden=hidden,
                 budget=active.cap, pricing=self.pricing, transport=self.transport,
                 on_event=lambda e: self._on_event(active, e),
-                observer=lambda p, r: self._on_model(active, p, r), halt_requested=lambda: active.halt)
-            self._summarise(active, result)
+                observer=lambda p, r: self._on_model(active, p, r), halt_requested=lambda: active.halt,
+                cancel_event=active.cancel)
             self._active.pop(active.run_id, None)
             self._publish(active, "run_finished", {
                 "text": f"Sealed BUILD_DOSSIER.md (0x16): {result.verdict} (exit {int(result.exit_code)})",
@@ -209,16 +212,6 @@ class RunManager:
         finally:
             self._active.pop(active.run_id, None)
 
-    def _summarise(self, active: _Active, result: RunResult) -> None:
-        """Unsealed telemetry for the inspector. The certificate and dossier stay the record of truth."""
-        value = asdict(result)
-        value["exit_code"] = int(result.exit_code)
-        value["waves"] = active.waves
-        value.pop("events", None)
-        value.pop("certificates", None)
-        path = self.store.project(active.project_id).run_dir(active.run_id) / "run_summary.json"
-        path.write_text(json.dumps(value, default=str), encoding="utf-8")
-
     def halt(self, project_id: str, run_id: str, how: str) -> dict[str, Any]:
         if how not in ("pause", "stop"):
             raise ServiceError(400, "action must be pause or stop")
@@ -226,8 +219,10 @@ class RunManager:
         if active is None or active.project_id != project_id:
             raise ServiceError(409, "that run is not active")
         active.halt = how
-        self._publish(active, "halt_requested", {
-            "text": f"{how.title()} requested; the builder halts at the next unit boundary", "action": how})
+        if how == "stop":
+            active.cancel.set()
+        boundary = "cancelling the model call in flight" if how == "stop" else "halting at the next unit boundary"
+        self._publish(active, "halt_requested", {"text": f"{how.title()} requested; {boundary}", "action": how})
         return {"run_id": run_id, "requested": how}
 
     def wait(self, run_id: str, timeout: float = 120.0) -> None:

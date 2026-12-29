@@ -152,6 +152,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 .vault-list .empty { font-size: 11.5px; color: var(--text-muted); }
 .vault-card { border: 1px solid var(--border-purple); border-radius: 8px; background: var(--bg-card); padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; box-shadow: var(--glow-poly-ambient); }
 .vault-card.muted-card { border-color: var(--border-subtle); box-shadow: none; }
+.vault-card.tampered-card { border-color: var(--rose-line); box-shadow: none; }
 .vault-card.muted-card .vault-name, .vault-card.muted-card .vault-pill { color: var(--text-muted); }
 .vault-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .vault-line .badge { flex: none; font-weight: 500; }
@@ -239,6 +240,7 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 .msg.user { align-self: flex-end; background: var(--bg-elevated); border-color: var(--border-purple); }
 .msg.error { border-color: var(--rose-line); background: var(--rose-bg); color: var(--rose); }
 .msg.note { font-family: var(--mono); font-size: 11.5px; max-width: 100%; }
+.msg.note.refusal { border-color: var(--rose-line); border-left-width: 3px; font-weight: 600; }
 .msg-who { display: block; margin-bottom: 2px; }
 .msg-attach { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -251,6 +253,12 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 .card.proof { border-color: var(--proof-line); background: linear-gradient(180deg, var(--proof-bg), transparent 90px), var(--bg-card); }
 .card.ok { border-color: var(--ok-line); }
 .card.bad { border-color: var(--rose-line); }
+/* A card that states a verdict carries only that verdict's colour: no purple-turquoise hairline or ambient. */
+.card.warn, .card.proof, .card.ok, .card.bad { box-shadow: none; }
+.card.warn::before { background: var(--warn-line); }
+.card.proof::before { background: var(--proof-line); }
+.card.ok::before { background: var(--ok-line); }
+.card.bad::before { background: var(--rose-line); }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .card-title { margin: 0; font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
 .audit-row { display: flex; flex-wrap: wrap; gap: 5px; }

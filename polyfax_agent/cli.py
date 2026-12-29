@@ -48,7 +48,7 @@ def _examples(path: str | None) -> list[dict[str, Any]]:
     if not path:
         return []
     found = []
-    for number, raw in enumerate(service.read_json(Path(path)), 1):
+    for number, raw in enumerate(_json_list(path), 1):
         try:
             found.append({"case_id": f"{raw['unit']}-h{number}", "unit": raw["unit"], "kind": raw["kind"],
                           "input_jcs": canonical_jcs(raw["input"]), "expect_jcs": canonical_jcs(raw["expect"]),
@@ -56,6 +56,26 @@ def _examples(path: str | None) -> list[dict[str, Any]]:
         except (KeyError, TypeError) as exc:
             raise PreflightError(f"each example needs unit, kind, input and expect (entry {number})") from exc
     return found
+
+
+def _json_list(path: str) -> list[Any]:
+    data = service.read_json(Path(path))
+    if not isinstance(data, list):
+        raise PreflightError(f"{path} must hold a JSON list")
+    return data
+
+
+def _hidden_cases(path: str | None) -> list[dict[str, Any]]:
+    """Host-only cases, checked for shape before anything is built or paid for."""
+    if not path:
+        return []
+    cases = _json_list(path)
+    for number, case in enumerate(cases, 1):
+        if not (isinstance(case, dict) and isinstance(case.get("unit"), str) and isinstance(case.get("input"), dict)
+                and isinstance(case.get("expect"), dict) and set(case["expect"]) in ({"ok"}, {"err"})):
+            raise PreflightError(f"hidden case {number} needs unit (text), input (object) and expect "
+                                 '({"ok": ...} or {"err": ...})')
+    return cases
 
 
 def _acceptance(specs: tuple[str, ...]) -> list[dict[str, str]]:
@@ -247,7 +267,7 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
         approve_assumptions, approved, approve_all, budget, hidden_cases, as_json) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
     planner = context.planner()
-    hidden = service.read_json(Path(hidden_cases)) if hidden_cases else []
+    hidden = _hidden_cases(hidden_cases)
     if session and (approve_blueprint or approve_assumptions):
         approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, budget)
         payload = context.project.planner_db().load_session(session)[1]
@@ -286,7 +306,7 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
 @click.option("--approve-assumptions")
 @click.option("--assumption", "approved", multiple=True)
 @click.option("--approve-all", is_flag=True)
-@click.option("--budget", type=float, help="Raise the persisted cap. It is never lowered.")
+@click.option("--budget", type=float, help="Raise the persisted cap. A lower value is refused.")
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_obj
 def resume(context: Context, run_id, answer, approve_blueprint, approve_assumptions, approved, approve_all, budget,
@@ -301,7 +321,11 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
     if exit_code in (0, 2, 6):
         click.echo(f"run {run_id} is final: {certificate['verdict']}")
         sys.exit(exit_code)
-    cap = max(state["budget_cap_usd"], budget or 0.0)
+    persisted = state["budget_cap_usd"]
+    if budget is not None and budget < persisted - 1e-9:
+        raise PreflightError(f"--budget {budget:g} is below the persisted cap {persisted:g}; "
+                             "a resume can keep or raise the cap, never lower it")
+    cap = persisted if budget is None else budget
     session = record["session_id"]
     planner = context.planner()
     if certificate["certificate_tag"] == 0x27:
@@ -329,8 +353,7 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
 def audit(context: Context, target) -> None:
     """Re-check every seal of a run. Exit 0 clean, 6 on any change to a sealed file."""
     run_dir = context.project.resolve_run(target)
-    summary = audit_run(run_dir, context.project.home / "state.sqlite")
-    click.echo(json.dumps(summary, indent=2))
+    click.echo(json.dumps(audit_run(run_dir), indent=2))
 
 
 @cli.command()
@@ -339,7 +362,7 @@ def audit(context: Context, target) -> None:
 def verify(context: Context, target) -> None:
     """Audit, then rebuild the sealed code and run its locked checks again. No model is used."""
     run_dir = context.project.resolve_run(target)
-    summary = audit_run(run_dir, context.project.home / "state.sqlite")
+    summary = audit_run(run_dir)
     outcome = service.replay(run_dir)
     click.echo(json.dumps({"audit": summary["verdict"], "replay": outcome}, indent=2))
     if not outcome["ok"]:

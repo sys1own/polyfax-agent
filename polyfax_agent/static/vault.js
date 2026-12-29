@@ -3,7 +3,7 @@
 (function () {
   const F = window.PolyfaxFormat;
   const $ = (id) => document.getElementById(id);
-  const OPEN_KEY = "polyfax.context.open";
+  const OPEN_KEY = "polyfax.contextOpen";
   const TIERS = { tiny: "Tiny", small: "Small", medium: "Medium", large: "Large", very_large: "Very large" };
   const ADDRESS = "https://github.com/";
 
@@ -32,7 +32,7 @@
   function setOpen(open) {
     $("context-box").classList.toggle("open", open);
     $("context-toggle").setAttribute("aria-expanded", String(open));
-    $("context-panel").hidden = !open;
+    $("context-body").hidden = !open;
     try { localStorage.setItem(OPEN_KEY, open ? "1" : "0"); } catch (error) { /* private mode: not remembered */ }
   }
 
@@ -55,22 +55,30 @@
     target.scrollIntoView({ block: "nearest" });
   }
 
-  function summaryText() {
+  // "2 files \u00B7 1 repo \u00B7 4.2k tok": files held, repositories vaulted, tokens the planner is given now.
+  function summary() {
     const vault = context.vault || { active_count: 0, count: 0, active_tokens: 0 };
     const files = context.files.length;
-    const parts = [];
-    if (files) parts.push(`${files} ${files === 1 ? "file" : "files"}`);
-    if (vault.active_count) parts.push(`${vault.active_count} bundled`);
-    const muted = vault.count - vault.active_count;
-    if (muted) parts.push(`${muted} muted`);
+    if (!files && !vault.count) return { text: "Empty", title: "No files or repositories" };
     const tokens = vault.active_tokens + (files ? context.tokens_used : 0);
-    if (tokens) parts.push(`${compact(tokens)} tok`);
-    return parts.join(" \u00B7 ") || "Empty";
+    const muted = vault.count - vault.active_count;
+    return {
+      text: `${files} ${files === 1 ? "file" : "files"} \u00B7 ${vault.count} ${vault.count === 1 ? "repo" : "repos"} \u00B7 ${(tokens / 1000).toFixed(1)}k tok`,
+      title: muted ? `${muted} of the repositories muted: not counted and not sent to the planner` : "All of it is available to the planner",
+    };
   }
 
   // ---- list --------------------------------------------------------------------------------------------
 
   function card(item) {
+    if (item.tampered || item.unsealed) {
+      const drop = button("link-btn vault-remove", "Remove", () => change(item, { remove: true }));
+      drop.setAttribute("aria-label", `Remove ${item.vault_id} from the vault`);
+      const broken = el("li", "vault-card tampered-card", el("div", "vault-line", el("span", "vault-name", item.vault_id)),
+        el("span", "vault-pill", item.unsealed ? "Stored by an earlier version. Remove it and bundle again." : "TAMPERED \u2014 seal mismatch. Not used by the planner."), el("div", "vault-actions", drop));
+      broken.dataset.vault = item.vault_id;
+      return broken;
+    }
     const name = el("span", "vault-name", item.owner_repo);
     name.title = item.repo_url;
     const sha = el("span", "badge mono", item.commit_sha.slice(0, 7));
@@ -95,7 +103,9 @@
 
   function render(next) {
     if (next) context = { files: [], tokens_used: 0, vault: null, ...next };
-    $("context-pill").textContent = summaryText();
+    const { text, title } = summary();
+    $("context-pill").textContent = text;
+    $("context-pill").title = title;
     const list = $("vault-list");
     list.textContent = "";
     for (const item of items()) list.append(card(item));
@@ -187,7 +197,7 @@
     try { open = localStorage.getItem(OPEN_KEY) !== "0"; } catch (error) { /* keep it open */ }
     setOpen(open);
     source("github");
-    $("context-toggle").addEventListener("click", () => setOpen($("context-panel").hidden));
+    $("context-toggle").addEventListener("click", () => setOpen($("context-body").hidden));
     for (const tab of $("context-tabs").children) tab.addEventListener("click", () => source(tab.dataset.source));
     $("github-form").addEventListener("submit", (event) => { event.preventDefault(); bundle().catch(deps.report); });
     $("vault-modal-close").addEventListener("click", () => $("vault-modal").close());

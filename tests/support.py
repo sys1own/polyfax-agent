@@ -36,7 +36,7 @@ class ScriptedTransport:
             found = re.search(r"^TARGET .*?(?:name|file)=([\w./-]+)", user, re.M)
             key = found.group(1) if found else "planner"
         self.seen.append((mode, key))
-        script = self.scripts[mode].get(key)
+        script = self.scripts.get(mode, {}).get(key)
         if isinstance(script, list):
             script = script.pop(0) if len(script) > 1 else script[0]
         if script is None:

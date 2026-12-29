@@ -51,6 +51,8 @@
           <option value="CHECKPOINTED">Checkpointed</option>
           <option value="RUNNING">Running</option>
           <option value="REFUSED">Refused</option>
+          <option value="SECURITY HALT">Security halt</option>
+          <option value="STALE CORE">Earlier core</option>
           <option value="AWAITING APPROVAL">Awaiting approval</option>
           <option value="DRAFT">Draft</option>
         </select>
@@ -65,12 +67,12 @@
       </section>
 
       <section class="rail-context open" id="context-box">
-        <button type="button" class="context-head" id="context-toggle" aria-expanded="true" aria-controls="context-panel" title="Show or hide workspace context and the Context Vault">
+        <button type="button" class="context-head" id="context-toggle" aria-expanded="true" aria-controls="context-body" title="Show or hide workspace context and the Context Vault">
           <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 6l3 3.5L11 6" /></svg>
           <span class="micro-label">Workspace Context &amp; Vault</span>
           <span class="context-pill num" id="context-pill">Empty</span>
         </button>
-        <div class="context-panel" id="context-panel">
+        <div class="context-panel" id="context-body">
           <div class="segmented tight context-tabs" id="context-tabs" role="tablist" aria-label="Add context">
             <button type="button" role="tab" data-source="github" aria-controls="ctx-github" aria-selected="true" class="active">GitHub Repo</button>
             <button type="button" role="tab" data-source="files" aria-controls="ctx-files" aria-selected="false">Upload Files</button>

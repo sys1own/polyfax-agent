@@ -101,8 +101,9 @@ def _kernel(ws: Workspace, unit: Unit, language: str) -> str:
 def _fsm(ws: Workspace, unit: Unit, language: str) -> str:
     """Input {state, event}; output {state}; unknown pairs raise the first declared error."""
     table = unit.emitter_spec["transitions"]
-    if [f for f, _ in ws.fields(unit.in_type)] != ["state", "event"] or \
-            [f for f, _ in ws.fields(unit.out_type)] != ["state"] or not unit.errors:
+    inputs, outputs = dict(ws.fields(unit.in_type)), dict(ws.fields(unit.out_type))
+    if set(inputs) != {"state", "event"} or set(outputs) != {"state"} or not unit.errors or \
+            any(r.kind not in ("string", "enum") or r.optional for r in (*inputs.values(), *outputs.values())):
         raise PreflightError("FSM units take {state, event}, return {state} and declare one error code")
     seen: set[tuple[str, str]] = set()
     for source, event, _ in table:

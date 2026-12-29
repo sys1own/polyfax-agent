@@ -14,10 +14,9 @@ from pathlib import Path
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
+from polyfax_agent.storage.manifest import MANIFEST_NAME, verify_manifest
 from polyfax_agent.storage.sealing import Tag, seal_file
 from polyfax_agent.verify_core import leak_scanner
-
-ARCHIVE_EXTRAS = ("BUILD_DOSSIER.md", "certificate.json")
 
 
 class NotCertified(PolyfaxError):
@@ -53,13 +52,12 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
 
 
 def export_archive(run_dir: Path, out: Path) -> dict[str, str]:
-    """Deterministic zip holding only the verified code, the certificate and the dossier."""
+    """Deterministic zip of the manifest and everything it seals, so the unzipped folder passes `audit` on its
+    own. Every file in it goes through the leak scan."""
     run_dir, out = Path(run_dir), Path(out)
     _require_certified(run_dir)
-    entries = {f"workspace/{name}": path for name, path in _files(run_dir / "workspace").items()}
-    entries.update({name: run_dir / name for name in ARCHIVE_EXTRAS})
-    _scan({name: path.read_bytes().decode("utf-8", "replace") for name, path in entries.items()
-           if name not in ARCHIVE_EXTRAS})
+    entries = {name: run_dir / name for name in (MANIFEST_NAME, *verify_manifest(run_dir)["sealed_files"])}
+    _scan({name: path.read_bytes().decode("utf-8", "replace") for name, path in entries.items()})
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in sorted(entries):
@@ -136,9 +134,10 @@ def merge_back(run_dir: Path, target: Path) -> list[str]:
         raise PreflightError("merge-back needs a brownfield run and an existing target directory")
     before, after = _digests(baseline), _digests(workspace)
     changed = sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
-    for name in changed:
+    # The patch was verified against the whole baseline, so a change to any file of it voids the merge.
+    for name in sorted(set(before) | set(after)):
         current = target / name
-        if not current.resolve().is_relative_to(target):
+        if name in changed and not current.resolve().is_relative_to(target):
             raise PreflightError(f"refusing to write outside the target: {name}")
         found = seal_file(Tag.POLYFAX_RAW_FILE_BYTES, current) if current.is_file() else None
         if found != before.get(name):

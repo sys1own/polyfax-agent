@@ -22,7 +22,7 @@ from polyfax_agent.control import service
 from polyfax_agent.control.deepseek_provider import Provider, Transport, estimate_tokens
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
 from polyfax_agent.planner import workspace_context
-from polyfax_agent.planner.action_card_service import PlannerService, assumption_ids
+from polyfax_agent.planner.action_card_service import PlannerService, _validate_directive, assumption_ids
 from polyfax_agent.planner.context_vault import ContextVault
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
@@ -220,11 +220,7 @@ class PlanService:
     def turn(self, project_id: str, message: str, *, session_id: str | None = None,
              direct: bool = False) -> dict[str, Any]:
         """One chat turn. It drafts or refines a card and never starts a build."""
-        message = (message or "").strip()
-        if not message:
-            raise ServiceError(400, "the message is empty")
-        if len(message) > 12_000:
-            raise ServiceError(400, "the message is longer than the planner accepts")
+        message = _validate_directive(message or "")
         if session_id:
             self.check_session(project_id, session_id)
         lock = self._lock(project_id)
@@ -370,7 +366,9 @@ class PlanService:
         self.check_session(project_id, session_id)
         if not (answer or "").strip():
             raise ServiceError(400, "a decision is required")
-        record = service.read_json(self.store.run_dir(project_id, run_id) / "certificate.json")
+        run_dir = self.store.run_dir(project_id, run_id)
+        self.store.require_intact(project_id, run_id)
+        record = service.read_json(run_dir / "certificate.json")
         if record["certificate_tag"] != 0x27:
             raise ServiceError(409, "that run is not waiting on a decision")
         self.broker.publish(project_id, session_id, "plan_initiated", {
@@ -386,6 +384,7 @@ class PlanService:
     def refresh_spec(self, project_id: str, run_id: str) -> dict[str, Any]:
         """Rewrite the unsealed ARCHITECTURE_SPEC.md with one metered Flash call."""
         run_dir = self.store.run_dir(project_id, run_id)
+        self.store.require_intact(project_id, run_id)
         design = service.read_json(run_dir / "design.json")
         record = service.read_json(run_dir / "run.json")
         workspace = run_dir / "workspace"

@@ -17,10 +17,10 @@ H = "a" * 64
 
 def test_tag_registry_matches_and_is_collision_free():
     engine = sealing.engine_tags()
-    assert len(engine) == len(Tag) == 39
+    assert len(engine) == len(Tag) == 40
     assert {(int(t), t.name) for t in Tag} == {(t, n) for t, n in engine}
-    assert len({t for t, _ in engine}) == 39
-    expected = [*range(0x01, 0x10), *range(0x10, 0x1C), *range(0x20, 0x28), *range(0x30, 0x34)]
+    assert len({t for t, _ in engine}) == 40
+    expected = [*range(0x01, 0x10), *range(0x10, 0x1D), *range(0x20, 0x28), *range(0x30, 0x34)]
     assert sorted(t for t, _ in engine) == expected
 
 

@@ -93,7 +93,8 @@ class Workspace:
     units: dict[str, Unit]
 
     def fields(self, type_name: str) -> list[tuple[str, TypeRef]]:
-        return [(f, parse_type(t, self.types)) for f, t in self.types[type_name].items()]
+        """In canonical (name) order, so a design read back from its sorted JSON generates the same code."""
+        return [(f, parse_type(t, self.types)) for f, t in sorted(self.types[type_name].items())]
 
     @property
     def languages(self) -> tuple[str, ...]:

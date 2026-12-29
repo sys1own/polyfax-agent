@@ -38,6 +38,12 @@ class ToolchainFault(PolyfaxError):
         self.argv = argv
 
 
+class CallCancelled(PolyfaxError):
+    """The operator stopped the run while a model call was in flight."""
+
+    exit_code = PolyfaxExitCode.STALLED_OR_ESCALATION_HALT
+
+
 class BudgetExhausted(PolyfaxError):
     exit_code = PolyfaxExitCode.BUDGET_EXHAUSTED_CHECKPOINTED
 

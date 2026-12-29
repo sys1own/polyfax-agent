@@ -7,16 +7,19 @@ run_manifest.json (0x15). Unsealed and freely editable: ARCHITECTURE_SPEC.md and
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from polyfax_agent.control.run_model import RunResult
+from polyfax_agent.docs_writer.audit import BILLING_SLICE
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
 from polyfax_agent.storage.manifest import write_manifest
-from polyfax_agent.storage.sealing import Tag, seal_file
+from polyfax_agent.storage.sealing import Tag, canonical_jcs_text, seal_file
 from polyfax_agent.storage.state_db import StateDB
 
 DOSSIER = "BUILD_DOSSIER.md"
+SUMMARY = "run_summary.json"
 SPEC = "ARCHITECTURE_SPEC.md"
 LOG = "PROGRESS_LOG.md"
 CONTRACT_FILES = ("design.json", "blueprint.json", "oracle_pack.json", "assumptions.json", "audit_receipt.json",
@@ -139,6 +142,16 @@ def progress_lines(result: RunResult) -> list[str]:
     return out
 
 
+def write_summary(run_dir: Path, result: RunResult) -> None:
+    """What the inspector shows about units and waves. Sealed with the run, so it cannot be restated later."""
+    value = asdict(result)
+    value["exit_code"] = int(result.exit_code)
+    value["waves"] = next((e["waves"] for e in reversed(result.events) if e["type"] == "plan"), [])
+    value.pop("events", None)
+    value.pop("certificates", None)
+    (run_dir / SUMMARY).write_text(json.dumps(value, default=str), encoding="utf-8")
+
+
 def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | None = None) -> str:
     """Write both documents and seal the run. Returns the manifest digest."""
     run_dir = Path(run_dir)
@@ -147,9 +160,17 @@ def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | No
     with (run_dir / LOG).open("a", encoding="utf-8") as handle:
         handle.write(f"\n## {result.verdict} (exit {int(result.exit_code)})\n\n"
                      + "\n".join(progress_lines(result)) + "\n")
-    sealed = [DOSSIER, *[n for n in CONTRACT_FILES if (run_dir / n).is_file()]]
+    write_summary(run_dir, result)
+    rows = db.query("SELECT * FROM billing_hash_chain WHERE run_id=? OR run_id=? ORDER BY seq",
+                    (result.run_id, session_id or result.run_id))
+    (run_dir / BILLING_SLICE).write_text(
+        canonical_jcs_text(json.dumps({"schema_version": "polyfax.billing_slice.v1", "entries": rows})),
+        encoding="utf-8")
+    checkpoint = db.load_checkpoint(result.run_id)
+    sealed = [DOSSIER, SUMMARY, BILLING_SLICE, *[n for n in CONTRACT_FILES if (run_dir / n).is_file()]]
     for tree in ("workspace", "baseline"):
         sealed += [p.relative_to(run_dir).as_posix() for p in sorted((run_dir / tree).rglob("*")) if p.is_file()]
     return write_manifest(run_dir, result.run_id, result.verdict, sealed,
                           {"exit_code": int(result.exit_code),
+                           **({"checkpoint_digest": checkpoint["checkpoint_digest"]} if checkpoint else {}),
                            "dossier_digest_0x16": seal_file(Tag.POLYFAX_SEALED_BUILD_DOSSIER, run_dir / DOSSIER)})

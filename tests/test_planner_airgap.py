@@ -86,7 +86,9 @@ def test_infeasible_card_cannot_be_approved(tmp_path):
     transport = ScriptedTransport(planner=replies)
     planner = service(tmp_path, transport)
     card = planner.draft("size at least 96 and at most 64")
-    assert card.card_state == "INFEASIBLE" and [m for m, _ in transport.seen] == ["CONTRACT"]
+    # A contradiction drawn from prose is confirmed once before it stands.
+    assert card.card_state == "INFEASIBLE"
+    assert [m for m, _ in transport.seen] == ["CONTRACT", "VERIFY_CONTRADICTION"]
     with pytest.raises(CardError) as found:
         planner.approve(card.plan_session_id, card.blueprint_digest, card.assumptions_digest, [], 1.0)
     assert found.value.http_status == 422

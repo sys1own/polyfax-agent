@@ -48,6 +48,7 @@ class Tag(IntEnum):
     POLYFAX_FROZEN_CORE_LOCK = 0x19
     POLYFAX_OVERLAY_DIFF_PATCH = 0x1A
     POLYFAX_ACTION_CARD = 0x1B
+    POLYFAX_RUN_CHECKPOINT = 0x1C
     CERT_TOOLCHAIN_FAULT = 0x20
     CERT_LOCAL_IMPL_BUG = 0x21
     CERT_BOUNDARY_MISMATCH = 0x22
@@ -72,13 +73,14 @@ def _source_build() -> Path | None:
     crate = _REPO_ROOT / "crates" / "polyfax-ir"
     if not (crate / "Cargo.toml").is_file():
         return None
-    binary = _REPO_ROOT / "target" / "release" / "polyfax-ir"
+    target = _REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+    binary = target / "release" / "polyfax-ir"
     sources = [crate / "Cargo.toml", *(crate / "src").glob("*.rs")]
     if not binary.is_file() or binary.stat().st_mtime < max(p.stat().st_mtime for p in sources):
         if shutil.which("cargo") is None:
             raise ToolchainFault("cargo is required to build polyfax-ir", argv=("cargo",))
         build = subprocess.run(
-            ["cargo", "build", "--release", "-p", "polyfax-ir", "--target-dir", str(_REPO_ROOT / "target")],
+            ["cargo", "build", "--release", "-p", "polyfax-ir", "--target-dir", str(target)],
             cwd=_REPO_ROOT, capture_output=True, text=True,
         )
         if build.returncode != 0:

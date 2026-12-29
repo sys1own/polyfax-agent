@@ -1,5 +1,6 @@
 """Compile the Rust `polyfax-ir` engine and ship it inside the wheel."""
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,7 +17,8 @@ class BuildWithEngine(build_py):
         super().run()
         if getattr(self, "editable_mode", False):
             return
-        target = ROOT / "target"
+        # An external CARGO_TARGET_DIR is honoured; a relative one is relative to the source tree, as cargo sees it.
+        target = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
         subprocess.run(["cargo", "build", "--release", "-p", "polyfax-ir", "--target-dir", str(target)],
                        cwd=ROOT, check=True)
         destination = Path(self.build_lib) / "polyfax_agent" / "_bin"

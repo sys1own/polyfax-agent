@@ -8,7 +8,7 @@
   const $ = (id) => document.getElementById(id);
 
   const MODE_NAMES = { SEED_SKELETON: "SEED", KAHN_WAVE_SYNTH: "KAHN SYNTH", LOCAL_REPAIR: "LOCAL REPAIR", PRIMAL_ARCH_PIVOT: "ARCH PIVOT", DUAL_AUDIT_AND_INFEASIBILITY: "DUAL AUDIT", TERMINATE: "TERMINATE" };
-  const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
+  const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "STALE CORE": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
   const STAGES = [["stage1_structural", "S1 Struct"], ["stage2_boundaries", "S2 Bounds"], ["stage3_z3_consistency", "S3 Z3 SAT"], ["stage4_oracle_adequacy", "S4 Oracles"], ["stage5_assumptions_pinned", "S5 Ledger"]];
   const COMMANDS = [
     ["/status", "Run state from disk"], ["/audit", "Re-check every seal"], ["/dossier", "Open the sealed dossier"],
@@ -24,6 +24,7 @@
     capabilities: null, projects: [], projectId: null, view: null, compose: "chat", link: "Auto",
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
+    budgetProject: null, cardEditEpoch: 0,
   };
 
   // ---- plumbing ------------------------------------------------------------------------------------------
@@ -96,6 +97,23 @@
     if (state.link === "Ask") {
       const view = await api(projectUrl("", id));
       const r = view.run;
+      let tampered = Boolean(r && r.tampered);
+      let stale = Boolean(r && r.stale_core);
+      if (r && r.sealed && !tampered && !stale) {
+        try { await api(projectUrl(`/runs/${r.run_id}/audit`, id)); } catch (error) {
+          if (error.status !== 422) throw error;
+          stale = F.staleCore(error);
+          tampered = !stale;
+        }
+      }
+      if (stale) {
+        note(`@project:${id} (${view.project.name}), run ${r.run_id}: certified by an earlier verifier core, so it cannot be re-verified and no summary is given.`);
+        return;
+      }
+      if (tampered) {
+        note(`TAMPERED \u2014 seal verification failed\n@project:${id} (${view.project.name}), run ${r.run_id}: nothing read from its files can be trusted, so no summary is given.`);
+        return;
+      }
       note(`@project:${id} (from disk, no model call)\n${view.project.name}: ${view.project.group}.${r ? ` Run ${r.run_id}: ${r.verdict}, ${F.usd(r.spent_usd)} spent.` : ""}`);
       return;
     }
@@ -111,6 +129,11 @@
       if (run() && run().resumable && run().certificate_tag !== 0x27) await resumeRun();
       else note(`@project:${id} has nothing to resume (${state.view.project.group}).`);
     }
+  }
+
+  async function openTagged(id) {
+    await api(projectUrl("", id)); // an unknown id stops here, before anything on screen changes
+    await pickProject(id);
   }
 
   // One project at a time: a file dropped or a message sent while one is being made joins it.
@@ -230,10 +253,19 @@
     Terminal.setWorkspace(state.projectId, state.view ? state.view.workspace_dir : "");
   }
 
+  // Two decimals when that is exact; a finer cap is shown in full so a resume never reads it as lowered.
+  const dollars = (value) => (Math.abs(value * 100 - Math.round(value * 100)) < 1e-7 ? value.toFixed(2) : String(value));
+
   function syncBudget() {
     const r = run();
     const persisted = (r && r.budget_cap_usd) || (state.view && state.view.project.budget_cap_usd);
-    if (persisted && document.activeElement !== $("budget")) $("budget").value = String(persisted);
+    if (persisted) {
+      if (document.activeElement !== $("budget")) $("budget").value = dollars(persisted);
+    } else if (state.budgetProject !== state.projectId && state.capabilities) {
+      // A project with no cap of its own starts from the default, not from the previous project's figure.
+      $("budget").value = dollars(state.capabilities.default_run_usd);
+    }
+    state.budgetProject = state.projectId;
   }
 
   // ---- live events ---------------------------------------------------------------------------------------
@@ -385,7 +417,7 @@
       await api(projectUrl(`/runs/${r.run_id}/audit`));
       if (run() && run().run_id === r.run_id) { pill.textContent = "AUDIT: VERIFIED \u00B7 0x16"; pill.classList.add(r.exit_code === 2 ? "proof" : "ok"); }
     } catch (error) {
-      pill.textContent = error.status === 422 ? "AUDIT: TAMPERED" : "AUDIT: FAILED";
+      pill.textContent = F.staleCore(error) ? "AUDIT: EARLIER CORE" : error.status === 422 ? "AUDIT: TAMPERED" : "AUDIT: FAILED";
       pill.classList.add("bad");
     }
   }
@@ -454,7 +486,7 @@
     const node = el("article", `card action-card ${frame}`);
     node.id = "action-card";
     node.dataset.state = c.card_state;
-    node.dataset.digest = c.blueprint_digest || "";
+    node.dataset.digest = (locked && run() && run().blueprint_digest_0x07) || c.blueprint_digest || "";
 
     const stateBadge = badge(stale ? "STALE_EDITED" : c.card_state.replace(/_/g, " "), stale || direct ? "warn" : c.card_state === "INFEASIBLE" ? "proof" : locked || c.card_state === "READY_FOR_APPROVAL" ? "ok" : "");
     node.append(el("div", "card-head",
@@ -467,18 +499,21 @@
     // A certified contradiction has no design to show; the proof card below carries the cores.
     if (c.card_state === "INFEASIBLE") return node;
 
+    // Once dispatched, the digest that matters is the one the run sealed (it includes the approval).
+    const lockDigest = (locked && run() && run().blueprint_digest_0x07) || c.blueprint_digest;
     node.append(el("div", "strip",
       el("span", "", "Mode ", el("b", "", shape.mode === "BROWNFIELD_PATCH" ? "BROWNFIELD_PATCH" : "GREENFIELD")),
       el("span", "", "Languages ", el("b", "", shape.languages.join(", ") || F.DASH)),
       el("span", "", "Kahn waves ", el("b", "num", String(shape.waves.length))),
       el("span", "", "Deterministic emitters ", el("b", "num", String(shape.emitted.length))),
       el("span", "", "LLM BLUs ", el("b", "num", String(shape.model_compiled.length))),
-      c.blueprint_digest ? el("span", "", "INIT_LOCK ", el("b", "mono digest", F.digest(c.blueprint_digest))) : el("span", "", "INIT_LOCK ", el("b", "", "void"))));
+      lockDigest ? el("span", "", "INIT_LOCK ", el("b", "mono digest", F.digest(lockDigest))) : el("span", "", "INIT_LOCK ", el("b", "", "void"))));
 
     const problems = [...(c.autospec_audit.findings || []), ...(c.open_questions || [])];
     if (problems.length && !stale) node.append(el("p", "notice warn", problems.slice(0, 5).join(" \u00B7 ")));
 
     const dirty = () => {
+      state.cardEditEpoch += 1;
       stateBadge.textContent = "STALE_EDITED";
       stateBadge.className = "badge warn";
       const approve = node.querySelector("#approve-run");
@@ -531,8 +566,11 @@
       if (stale) {
         const again = button("ghost-btn", "Re-Audit Blueprint", async () => {
           again.disabled = true;
+          const epoch = state.cardEditEpoch;
           try {
-            state.view.card = await api(`/api/v1/plan/${c.plan_session_id}/reaudit`, { method: "POST", body: { project_id: state.projectId } });
+            const audited = await api(`/api/v1/plan/${c.plan_session_id}/reaudit`, { method: "POST", body: { project_id: state.projectId } });
+            if (epoch !== state.cardEditEpoch) { again.disabled = false; return; }
+            state.view.card = audited;
             await refresh();
           } catch (error) { report(error); again.disabled = false; }
         });
@@ -566,7 +604,7 @@
 
   async function resumeRun() {
     try {
-      await api("/api/v1/runs", { method: "POST", body: { project_id: state.projectId, resume_run_id: run().run_id, budget_cap_usd: Math.max(Number($("budget").value), run().budget_cap_usd || 0) } });
+      await api("/api/v1/runs", { method: "POST", body: { project_id: state.projectId, resume_run_id: run().run_id, budget_cap_usd: Number($("budget").value) } });
       await refresh();
       await loadProjects();
     } catch (error) { report(error); }
@@ -597,19 +635,53 @@
       el("div", "sig", `competing: ${witness.competing_behaviors_jcs}`),
       el("p", "muted", `Waves before wave ${witness.origin_wave_id} are preserved (root 0x0E ${F.digest(witness.preserved_wave_root_0x0e)}).`));
     node.id = "escalation-card";
-    if (card() && card().card.card_state === "LOCKED_DISPATCHED") node.append(answer, el("div", "row end", send));
-    else node.append(el("p", "notice warn", "Approve the revision card above to resume."));
+    // Only a revision that can be approved replaces the answer box; a failed one stays answerable.
+    const current = card() && card().card;
+    const approvable = ["READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED"];
+    if (current && approvable.includes(current.card_state)) {
+      node.append(el("p", "notice warn", "Approve the revision card above to resume."));
+    } else {
+      if (current && ["NEEDS_CLARIFICATION", "REFUSED"].includes(current.card_state)) {
+        const findings = (current.autospec_audit.findings || []).slice(0, 5).join(" \u00B7 ");
+        node.append(el("p", "notice warn", `The revision did not pass the audit. Say more about the behaviour and draft it again. ${findings}`));
+      }
+      node.append(answer, el("div", "row end", send));
+    }
     return node;
+  }
+
+  // "C1: packet_len >= 128" for a numeric clause; other provers' clause ids stand alone.
+  function clauseText(r, id) {
+    const found = ((r.design && r.design.constraints) || []).find((c) => c.id === id);
+    if (!found) return id;
+    const sum = found.lhs.map((t) => (t.coeff === "1" ? t.var : `${t.coeff}*${t.var}`)).join(" + ");
+    return `${id}: ${sum} ${found.op} ${found.rhs}${found.statement ? ` (${found.statement})` : ""}`;
   }
 
   function runCard(r) {
     if (r.active) return null;
+    if (r.stale_core) {
+      const node = el("article", "card bad",
+        el("div", "card-head", el("h3", "card-title", "Certified by an earlier verifier core"), badge("exit 6", "fatal")),
+        el("p", "notice", "Its seals are intact, but the verifier has changed since, so the certificate no longer holds. Build again to certify it."),
+        el("p", "sig", r.message));
+      node.id = "run-card";
+      return node;
+    }
+    if (r.tampered) {
+      const node = el("article", "card bad",
+        el("div", "card-head", el("h3", "card-title", "TAMPERED \u2014 seal verification failed"), badge("exit 6", "fatal")),
+        el("p", "notice", "This run's files no longer match their seals. Its results are withheld; restore the run directory or build again."),
+        el("p", "sig", r.message));
+      node.id = "run-card";
+      return node;
+    }
     if (r.certificate_tag === 0x27) return escalationCard(r);
     if (r.exit_code === 2) {
       const node = el("article", "card proof",
         el("div", "card-head", el("h3", "card-title", "SPEC_INFEASIBILITY_CERTIFIED"), badge("exit 2 \u00B7 proof", "proof")),
         el("p", "notice", `These requirements cannot all hold. Builder spend ${F.usd(r.spent_usd)}. Each core below is a minimal set of clauses that contradict each other.`),
-        ...(r.certificates || []).map((c) => el("div", "", el("span", "micro-label", c.prover_backend), el("ul", "clauses", ...c.mus_clause_ids.map((id) => el("li", "", id))))));
+        ...(r.certificates || []).map((c) => el("div", "", el("span", "micro-label", c.prover_backend), el("ul", "clauses", ...c.mus_clause_ids.map((id) => el("li", "", clauseText(r, id)))))));
       node.id = "infeasible-card";
       return node;
     }
@@ -641,7 +713,7 @@
       if (view.card) stream.append(actionCard(view.card));
       if (view.run) { const result = runCard(view.run); if (result) stream.append(result); }
     }
-    for (const text of state.notes) stream.append(el("div", "msg note", text));
+    for (const text of state.notes) stream.append(el("div", text.startsWith("TAMPERED") ? "msg note refusal" : "msg note", text));
     if (state.pending) stream.append(message({ role: "user", text: state.pending, direct: state.compose === "direct" }));
     // Stay where the reader is unless something new arrived.
     if (key !== state.streamKey) {
@@ -729,13 +801,14 @@
         const result = await api(projectUrl(`/runs/${r.run_id}/verify`), { method: "POST" });
         note(`/verify: ${result.replay.ok ? "rebuild and locked checks passed" : "replay failed"}.`);
       }
-    } catch (error) { note(`${name}: ${error.status === 422 ? "TAMPERED. " : ""}${error.message}`); }
+    } catch (error) { note(`${name}: ${error.status === 422 && !F.staleCore(error) ? "TAMPERED. " : ""}${error.message}`); }
   }
 
   async function sendMessage(text) {
     if (state.planning) return;
-    const tagged = /^@project:(p_[0-9a-f]{10})$/.exec(text);
-    if (tagged) return pickProject(tagged[1]).catch(report);
+    // Anything written as a project tag is a lookup, never a planner prompt.
+    const tagged = /^@project:(\S+)$/.exec(text);
+    if (tagged) return openTagged(encodeURIComponent(tagged[1])).catch(report);
     if (text.startsWith("/")) return command(text);
     const direct = state.compose === "direct";
     state.planning = true;
@@ -837,7 +910,7 @@
     $("toolchain-dot").className = `dot ${missing.length ? "warn" : "ok"}`;
     $("toolchain-text").textContent = missing.length ? `Toolchain: ${missing[0]} missing` : "Toolchain ready";
     $("budget").max = String(caps.max_run_usd);
-    $("budget").value = String(caps.default_run_usd);
+    $("budget").value = dollars(caps.default_run_usd);
   }
 
   function bind() {
@@ -941,6 +1014,7 @@
       capabilities: () => state.capabilities,
       gates: () => (state.capabilities ? state.capabilities.gates : []),
       auditResult: () => updateAuditPill(),
+      refresh: () => refresh(),
     });
     Vault.init({
       api,

@@ -61,5 +61,8 @@
   }
   const digest = (value) => (typeof value === "string" && value ? value.slice(0, 12) : DASH);
 
-  root.PolyfaxFormat = Object.freeze({ DASH, count, usd, metric, prob: (v) => fixed(v, 2), percent, ms, clock, digest });
+  // An intact run whose verifier core has since changed is refused like a tampered one, but never called one.
+  const staleCore = (error) => String(error && error.message).startsWith("FROZEN_CORE_DRIFT");
+
+  root.PolyfaxFormat = Object.freeze({ DASH, staleCore, count, usd, metric, prob: (v) => fixed(v, 2), percent, ms, clock, digest });
 })(window);

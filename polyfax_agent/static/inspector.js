@@ -212,7 +212,7 @@
       }
     } catch (error) {
       tree.textContent = "";
-      placeholder(error.status === 422 ? `TAMPERED: ${error.message}` : error.message);
+      placeholder(error.status === 422 && !F.staleCore(error) ? `TAMPERED: ${error.message}` : error.message);
     }
   }
 
@@ -246,7 +246,7 @@
       markdown(doc, data.text);
     } catch (error) {
       banner.classList.add("bad");
-      banner.textContent = error.status === 422 ? `TAMPERED: ${error.message}` : error.message;
+      banner.textContent = error.status === 422 && !F.staleCore(error) ? `TAMPERED: ${error.message}` : error.message;
     }
   }
 
@@ -340,7 +340,7 @@
     } catch (error) {
       banner.textContent = "";
       banner.classList.add("bad");
-      banner.append(el("strong", "", error.status === 422 ? "polyfax audit: TAMPERED (exit 6)" : "audit failed"), el("span", "", error.message));
+      banner.append(el("strong", "", error.status === 422 && !F.staleCore(error) ? "polyfax audit: TAMPERED (exit 6)" : "audit failed"), el("span", "", error.message));
       state.ctx.auditResult(false);
     }
     if (announce) state.ctx.note(Array.from(banner.children, (part) => part.textContent).join("\n"));
@@ -410,7 +410,9 @@
     $("spec-refresh").addEventListener("click", async () => {
       $("spec-refresh").disabled = true;
       ctx.note("Requesting an architecture note from Flash (metered against the planner allowance).");
-      try { await ctx.api(`${ctx.runUrl()}/spec`, { method: "POST" }); render(); } catch (error) { ctx.note(error.message); }
+      try { await ctx.api(`${ctx.runUrl()}/spec`, { method: "POST" }); } catch (error) { ctx.note(error.message); }
+      // A full refresh either way: a call that returned no usable note was still metered.
+      try { await ctx.refresh(); render(); } catch (error) { ctx.note(error.message); }
       $("spec-refresh").disabled = false;
     });
   }

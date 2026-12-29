@@ -63,7 +63,7 @@ def request_numbers(text: str) -> set[str]:
     return {n for n in _NUMBER.findall(text) if len(n) >= 2}
 
 
-def _numbers_in(text: str) -> set[str]:
+def numbers_in(text: str) -> set[str]:
     return set(re.findall(r"\d+(?:\.\d+)?", text.replace("_", " ")))
 
 
@@ -100,7 +100,7 @@ def find_cycle(edges: dict[str, tuple[str, ...]]) -> list[str]:
 
 
 def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> None:
-    stated = _numbers_in(request)
+    stated = numbers_in(request)
 
     def certify(backend: str, ids: tuple[str, ...], sources: list[str], derivation: Any) -> None:
         if all(s == "USER_EXPLICIT" for s in sources):
@@ -282,7 +282,7 @@ def audit(design: BuildSpec, request: str = "") -> AuditOutcome:
 
     if request and not outcome.contradictions:
         body = canonical_jcs(design.model_dump(mode="json"))
-        missing = sorted(request_numbers(request) - _numbers_in(body))
+        missing = sorted(request_numbers(request) - numbers_in(body))
         if missing:
             outcome.fail(5, "SILENT_REQUIREMENT_DROPPED",
                          f"numbers from the request appear nowhere in the design: {missing}")

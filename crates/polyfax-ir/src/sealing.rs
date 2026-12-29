@@ -31,6 +31,7 @@ pub const TAGS: &[(u8, &str)] = &[
     (0x19, "POLYFAX_FROZEN_CORE_LOCK"),
     (0x1A, "POLYFAX_OVERLAY_DIFF_PATCH"),
     (0x1B, "POLYFAX_ACTION_CARD"),
+    (0x1C, "POLYFAX_RUN_CHECKPOINT"),
     (0x20, "CERT_TOOLCHAIN_FAULT"),
     (0x21, "CERT_LOCAL_IMPL_BUG"),
     (0x22, "CERT_BOUNDARY_MISMATCH"),
@@ -90,18 +91,18 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_39_distinct_tags_and_digests() {
-        assert_eq!(TAGS.len(), 39);
+    fn registry_has_40_distinct_tags_and_digests() {
+        assert_eq!(TAGS.len(), 40);
         let tags: HashSet<u8> = TAGS.iter().map(|t| t.0).collect();
         let names: HashSet<&str> = TAGS.iter().map(|t| t.1).collect();
-        assert_eq!((tags.len(), names.len()), (39, 39));
+        assert_eq!((tags.len(), names.len()), (40, 40));
         let digests: HashSet<String> = TAGS.iter().map(|t| seal_bytes(t.0, b"x").unwrap()).collect();
-        assert_eq!(digests.len(), 39);
+        assert_eq!(digests.len(), 40);
     }
 
     #[test]
     fn unregistered_tag_is_refused() {
-        assert!(seal_bytes(0x1C, b"x").is_err());
+        assert!(seal_bytes(0x1D, b"x").is_err());
         assert!(seal_bytes(0x34, b"x").is_err());
     }
 

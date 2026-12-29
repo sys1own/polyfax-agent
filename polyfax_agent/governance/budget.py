@@ -153,14 +153,18 @@ def _today() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d")
 
 
+def entry_digest(row: dict[str, Any]) -> str:
+    """The hash one ledger entry must carry, given the hash before it."""
+    return seal_jcs(Tag.POLYFAX_BILLING_CHAIN_ENTRY,
+                    {**{name: row[name] for name in _CHAIN_FIELDS}, "prev_hash": row["prev_hash"]})
+
+
 def verify_chain(db: StateDB) -> int:
     """Recompute every link. Returns the entry count."""
     previous = "0" * 64
     rows = db.query("SELECT * FROM billing_hash_chain ORDER BY seq")
     for row in rows:
-        body = {name: row[name] for name in _CHAIN_FIELDS}
-        if row["prev_hash"] != previous or \
-                seal_jcs(Tag.POLYFAX_BILLING_CHAIN_ENTRY, {**body, "prev_hash": previous}) != row["entry_hash"]:
+        if row["prev_hash"] != previous or entry_digest(row) != row["entry_hash"]:
             raise IntegrityError(f"billing chain broken at seq {row['seq']}")
         previous = row["entry_hash"]
     return len(rows)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,8 @@ def run_approved(project: service.Project, approval: Approval, *, run_id: str, s
                  repo: str | None, hidden: list[dict[str, Any]], budget: float, pricing: Pricing | None = None,
                  transport: Transport | None = None, on_event: EventHook | None = None,
                  observer: Callable[[str, dict[str, Any]], None] | None = None,
-                 halt_requested: Callable[[], str | None] | None = None) -> RunResult:
+                 halt_requested: Callable[[], str | None] | None = None,
+                 cancel_event: threading.Event | None = None) -> RunResult:
     run_dir = project.run_dir(run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run.json").write_text(json.dumps({
@@ -34,7 +36,7 @@ def run_approved(project: service.Project, approval: Approval, *, run_id: str, s
     result = service.execute(project, approval.design, locked, run_id=run_id, budget_usd=budget, pricing=pricing,
                              transport=transport, repo=Path(repo) if repo else None, request=approval.request,
                              config=RunConfig(hidden_cases=tuple(hidden)), on_event=on_event, observer=observer,
-                             halt_requested=halt_requested)
+                             halt_requested=halt_requested, cancel_event=cancel_event)
     finalize(run_dir, result, project.state_db(), session_id)
     return result
 
@@ -49,6 +51,9 @@ def certify_infeasible(project: service.Project, design: BuildSpec, request: str
         locked = lock_design(design, "0" * 64)
     result = service.execute(project, design, locked, run_id=service.new_run_id(), budget_usd=0.0,
                              pricing=pricing, request=request, model=False, on_event=on_event)
+    # The session is what the evidence view follows to the planner's billing entries for this proof.
+    (project.run_dir(result.run_id) / "run.json").write_text(json.dumps({
+        "run_id": result.run_id, "session_id": session_id, "repo": None, "hidden_cases": []}), encoding="utf-8")
     finalize(project.run_dir(result.run_id), result, project.state_db(), session_id)
     return result
 

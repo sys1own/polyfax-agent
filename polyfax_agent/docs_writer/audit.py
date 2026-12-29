@@ -6,16 +6,54 @@ import json
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.governance.budget import verify_chain
+from polyfax_agent.governance.budget import entry_digest, verify_chain
 from polyfax_agent.schemas.errors import IntegrityError
 from polyfax_agent.storage.manifest import verify_manifest
 from polyfax_agent.storage.sealing import Tag, canonical_jcs_text, seal_bytes, seal_file
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.verify_core import frozen
 
+BILLING_SLICE = "billing_slice.json"
+
+
+def _ledger_for(run_dir: Path, manifest: dict[str, Any]) -> Path | None:
+    """The project ledger of a run that sits in `<project>/.polyfax/runs/`. An unzipped archive has none."""
+    if run_dir.parent.name != "runs":
+        return None
+    home = run_dir.parents[1]
+    if (home / "state.sqlite").is_file():
+        return home / "state.sqlite"
+    if home.name == ".polyfax" and manifest.get("checkpoint_digest"):
+        raise IntegrityError("state.sqlite is missing from the project of this run")
+    return None
+
+
+def _check_ledger(run_dir: Path, manifest: dict[str, Any], state_db: Path | None) -> int:
+    """The billing chain, the sealed slice of it, and the checkpoint the manifest names."""
+    sealed_rows = []
+    if BILLING_SLICE in manifest["sealed_files"]:
+        sealed_rows = json.loads((run_dir / BILLING_SLICE).read_text(encoding="utf-8"))["entries"]
+        for row in sealed_rows:
+            if entry_digest(row) != row["entry_hash"]:
+                raise IntegrityError(f"sealed billing entry {row['seq']} does not match its hash")
+    if state_db is None:
+        return 0
+    db = StateDB(state_db)
+    entries = verify_chain(db)
+    stored = {r["seq"]: r["entry_hash"] for r in db.query("SELECT seq, entry_hash FROM billing_hash_chain")}
+    for row in sealed_rows:
+        if stored.get(row["seq"]) != row["entry_hash"]:
+            raise IntegrityError(f"billing chain no longer holds sealed entry {row['seq']}")
+    expected = manifest.get("checkpoint_digest")
+    if expected:
+        found = db.load_checkpoint(manifest["run_id"])
+        if found is None or found["checkpoint_digest"] != expected:
+            raise IntegrityError("run checkpoint does not match the one this run was sealed with")
+    return entries
+
 
 def audit_run(run_dir: Path, state_db: Path | None = None) -> dict[str, Any]:
-    run_dir = Path(run_dir)
+    run_dir = Path(run_dir).resolve()
     manifest = verify_manifest(run_dir)
     listed = manifest["sealed_files"]
     for required in ("BUILD_DOSSIER.md", "blueprint.json", "oracle_pack.json", "certificate.json",
@@ -40,6 +78,7 @@ def audit_run(run_dir: Path, state_db: Path | None = None) -> dict[str, Any]:
     if seal_bytes(Tag.POLYFAX_LOCKED_ORACLE_PACK, oracle_raw) != blueprint["locked_oracle_blake3"]:
         raise IntegrityError("oracle pack does not match the blueprint lock")
     core = frozen.verify_lock()
+    drifted = False
     for certificate in record["certificates"]:
         claimed = certificate.get("blueprint_digest_0x07")
         if claimed is not None and claimed != blueprint_digest:
@@ -47,9 +86,14 @@ def audit_run(run_dir: Path, state_db: Path | None = None) -> dict[str, Any]:
         if record["certificate_tag"] == 0x0C:
             if certificate["oracle_digest_0x0b"] != blueprint["locked_oracle_blake3"]:
                 raise IntegrityError("certificate names a different oracle pack")
-            if certificate["frozen_core_root_0x19"] != core:
-                raise IntegrityError("FROZEN_CORE_DRIFT: this build was certified by a different core")
-    entries = verify_chain(StateDB(state_db)) if state_db and Path(state_db).is_file() else 0
+            drifted = drifted or certificate["frozen_core_root_0x19"] != core
+    if state_db is None:
+        state_db = _ledger_for(run_dir, manifest)
+    elif not Path(state_db).is_file():
+        state_db = None
+    entries = _check_ledger(run_dir, manifest, state_db)
+    if drifted:
+        raise IntegrityError("FROZEN_CORE_DRIFT: this build was certified by a different core")
     return {"run_id": manifest["run_id"], "verdict": manifest["verdict"], "build_exit_code": manifest["exit_code"],
             "sealed_files": len(listed), "billing_entries_verified": entries,
             "manifest_digest_0x15": manifest["manifest_digest_0x15"]}

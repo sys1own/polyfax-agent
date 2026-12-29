@@ -34,6 +34,7 @@ class Studio:
         self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport)
         self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
                                max_run_usd=self.max_run_usd)
+        self.store.is_active = self.runs.is_active
         self.vault = VaultService(self.store, self.broker, self.plans)
         self.terminals = TerminalManager(self.store.root)
 

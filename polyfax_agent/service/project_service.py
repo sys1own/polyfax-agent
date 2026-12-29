@@ -13,6 +13,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from polyfax_agent.control import service
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
+from polyfax_agent.schemas.errors import IntegrityError, PolyfaxError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.storage.manifest import verify_manifest
@@ -62,12 +64,35 @@ def verdict_group(exit_code: int | None, verdict: str, certificate_tag: int = 0)
     return "UNVERIFIED"
 
 
+def _stale_core(problem: str) -> bool:
+    """`audit_run` raises this only after every seal of the run has verified."""
+    return problem.startswith("FROZEN_CORE_DRIFT")
+
+
+def _tampered_view(run_id: str, problem: str) -> dict[str, Any]:
+    """A run that cannot be verified: none of its stored figures, verdicts or design are passed on. An intact run
+    certified by another verifier core is told apart from a tampered one, and trusted no more than it."""
+    stale = _stale_core(problem)
+    return {
+        "run_id": run_id, "tampered": not stale, "stale_core": stale, "audit_ok": False, "exit_code": 6,
+        "verdict": "FROZEN_CORE_DRIFT" if stale else "TAMPERED_SEAL_MISMATCH",
+        "sealed": True, "group": "STALE CORE" if stale else "SECURITY HALT", "certificate_tag": 0, "certificates": [],
+        "certificate_digest_0x0c": None, "calls": [], "tcb_tier": None, "gate_results": {}, "budget_cap_usd": None,
+        "completed_waves": [], "wave_root_0x0e": "", "blueprint_digest_0x07": "", "committed_units": 0,
+        "resumable": False,
+        "design": dict.fromkeys(("title", "mode", "summary", "units", "assumptions", "constraints")),
+        "units": [], "waves": [], "mutation": {}, "message": problem[:600], "spent_usd": 0.0,
+    }
+
+
 class ProjectStore:
     def __init__(self, root: Path | str):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.trash_root = self.root / ".trash"
         self._lock = threading.RLock()
+        # Set by the run manager: a run being built is unsealed by design.
+        self.is_active: Callable[[str], bool] = lambda run_id: False
 
     # ---- metadata --------------------------------------------------------------------------------------
 
@@ -106,7 +131,7 @@ class ProjectStore:
         project_id = "p_" + uuid.uuid4().hex[:10]
         directory = self.root / project_id
         directory.mkdir()
-        meta = {"project_id": project_id, "name": (name or "Untitled project").strip()[:120],
+        meta = {"project_id": project_id, "name": (name or "").strip()[:120] or "Untitled project",
                 "created": time.time(), "updated": time.time(), "parent_id": parent_id, "repo": None,
                 "budget_cap_usd": None, "session_id": None, "runs": []}
         self._write(directory, meta)
@@ -127,6 +152,11 @@ class ProjectStore:
     def card(self, project_id: str) -> dict[str, Any]:
         meta = self.meta(project_id)
         run_id = meta["runs"][-1] if meta["runs"] else None
+        problem = self.seal_problem(project_id, run_id) if run_id else None
+        if problem:
+            stale = _stale_core(problem)
+            return {**meta, "latest_run": run_id, "group": "STALE CORE" if stale else "SECURITY HALT",
+                    "tampered": not stale, "audit_ok": False}
         record = self._certificate(project_id, run_id) if run_id else None
         group = verdict_group(record["exit_code"], record["verdict"], record["certificate_tag"]) if record \
             else "DRAFT"
@@ -135,7 +165,7 @@ class ProjectStore:
             state = stored[0] if stored else ""
             group = {"REFUSED": "REFUSED", "NEEDS_CLARIFICATION": "AWAITING ANSWER"}.get(
                 state, "AWAITING APPROVAL" if state else "DRAFT")
-        return {**meta, "latest_run": run_id, "group": group}
+        return {**meta, "latest_run": run_id, "group": group, "tampered": False}
 
     def trash(self, project_id: str) -> None:
         with self._lock:
@@ -171,12 +201,36 @@ class ProjectStore:
         except (ValueError, UnicodeDecodeError):
             return {"exit_code": 6, "verdict": "UNREADABLE_CERTIFICATE", "certificate_tag": 0, "certificates": []}
 
+    def seal_problem(self, project_id: str, run_id: str) -> str | None:
+        """Why the stored results of a run must not be believed, or None."""
+        project = self.project(project_id)
+        run_dir = project.run_dir(run_id)
+        if self.is_active(run_id):
+            return None
+        try:
+            if (run_dir / "run_manifest.json").is_file():
+                audit_run(run_dir)
+                return None
+            project.state_db().load_checkpoint(run_id, legacy_ok=True)
+        except (PolyfaxError, OSError, ValueError, KeyError, TypeError) as exc:
+            return str(exc) or type(exc).__name__
+        record = self._certificate(project_id, run_id)
+        if record and record.get("exit_code") in (0, 2, 6):
+            return "the run claims a final verdict but carries no seal"
+        return None
+
+    def require_intact(self, project_id: str, run_id: str) -> None:
+        problem = self.seal_problem(project_id, run_id)
+        if problem:
+            raise IntegrityError(problem)
+
     def audit(self, project_id: str, run_id: str) -> dict[str, Any]:
         """Re-check every seal. Tampering raises IntegrityError, which the web layer answers with 422."""
         run_dir = self.run_dir(project_id, run_id)
         if not (run_dir / "run_manifest.json").is_file():
+            self.require_intact(project_id, run_id)
             raise ServiceError(409, "this run has not been sealed yet")
-        return audit_run(run_dir, self.project(project_id).home / "state.sqlite")
+        return audit_run(run_dir)
 
     def verify(self, project_id: str, run_id: str) -> dict[str, Any]:
         """Audit, then rebuild the sealed code and run its locked checks again. No model is used."""
@@ -187,34 +241,41 @@ class ProjectStore:
         """Everything the telemetry deck and inspector need, rebuilt from disk so a reload loses nothing."""
         project = self.project(project_id)
         run_dir = self.run_dir(project_id, run_id)
+        problem = self.seal_problem(project_id, run_id)
+        if problem:
+            return _tampered_view(run_id, problem)
         record = self._certificate(project_id, run_id)
         state = project.state_db()
-        checkpoint = state.load_checkpoint(run_id) or {}
+        checkpoint = state.load_checkpoint(run_id, legacy_ok=True) or {}
         design = service.read_json(run_dir / "design.json") if (run_dir / "design.json").is_file() else {}
-        summary = service.read_json(run_dir / "run_summary.json") if (run_dir / "run_summary.json").is_file() \
-            else {}
+        sealed = (run_dir / "run_manifest.json").is_file()
+        # Of a sealed run, only files its manifest lists are shown.
+        listed = verify_manifest(run_dir)["sealed_files"] if sealed else {"run_summary.json": ""}
+        summary = service.read_json(run_dir / "run_summary.json") \
+            if "run_summary.json" in listed and (run_dir / "run_summary.json").is_file() else {}
         certificates = (record or {}).get("certificates", [])
         tag = (record or {}).get("certificate_tag", 0)
         build = certificates[0] if tag == 0x0C and certificates else {}
         rows = state.query("SELECT wave_id, uid FROM wave_states WHERE run_id=? ORDER BY wave_id", (run_id,))
         exit_code = record["exit_code"] if record else None
         verdict = record["verdict"] if record else "RUNNING"
-        sealed = (run_dir / "run_manifest.json").is_file()
         return {
-            "run_id": run_id, "exit_code": exit_code, "verdict": verdict, "sealed": sealed,
+            "run_id": run_id, "tampered": False, "exit_code": exit_code, "verdict": verdict, "sealed": sealed,
             "group": verdict_group(exit_code, verdict, tag) if record else "RUNNING",
             "certificate_tag": tag, "certificates": certificates,
             "certificate_digest_0x0c": seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build) if build else None,
             "calls": summary.get("calls", []),
-            "tcb_tier": build.get("tcb_tier") or summary.get("tcb_tier"),
+            "tcb_tier": build.get("tcb_tier"),
             "gate_results": json.loads(build["gate_results_jcs"]) if build.get("gate_results_jcs") else {},
             "budget_cap_usd": checkpoint.get("budget_cap_usd"),
             "completed_waves": checkpoint.get("completed_wave_ids", []),
             "wave_root_0x0e": checkpoint.get("wave_root_0x0e", ""),
             "blueprint_digest_0x07": checkpoint.get("blueprint_digest", ""),
             "committed_units": len(rows),
-            "resumable": bool(record) and exit_code not in (0, 2, 6) and verdict != "OPERATOR_STOPPED",
-            "design": {key: design.get(key) for key in ("title", "mode", "summary", "units", "assumptions")},
+            "resumable": bool(record) and exit_code not in (0, 2, 6) and verdict != "OPERATOR_STOPPED"
+            and checkpoint.get("checkpoint_digest", "") is not None,
+            "design": {key: design.get(key)
+                       for key in ("title", "mode", "summary", "units", "assumptions", "constraints")},
             "units": summary.get("units", []), "waves": summary.get("waves", []),
             "mutation": summary.get("mutation", {}), "message": summary.get("message", ""),
             "spent_usd": self.spent(project_id, run_id),
@@ -291,6 +352,7 @@ class ProjectStore:
         """Locked oracles, counterexamples, exclusions, niches and the billing chain."""
         project = self.project(project_id)
         run_dir = self.run_dir(project_id, run_id)
+        self.require_intact(project_id, run_id)
         state = project.state_db()
         verify_chain(state)
         pack = service.read_json(run_dir / "oracle_pack.json") if (run_dir / "oracle_pack.json").is_file() else {}

@@ -22,7 +22,7 @@ from polyfax_agent.control.deepseek_provider import estimate_tokens
 from polyfax_agent.planner import github_source, workspace_context
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError, ToolchainFault, VaultError
-from polyfax_agent.storage.sealing import Tag, seal_bytes
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_bytes
 from polyfax_agent.toolchain.discovery import upstream_binary
 from polyfax_agent.verify_core import leak_scanner
 
@@ -57,6 +57,23 @@ def sanitize(text: str, roots: tuple[str, ...] = ()) -> tuple[str, int]:
     return text, masked
 
 
+_META_SEAL = "meta_blake3_digest"
+
+
+def _meta_digest(meta: dict[str, Any]) -> str:
+    body = {k: value for k, value in meta.items() if k != _META_SEAL}
+    return seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, canonical_jcs(body).encode("utf-8"))
+
+
+def _never_sealed(path: Path) -> bool:
+    """A record from a version that did not seal records. It is refused like a tampered one, but not called one."""
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(meta, dict) and _META_SEAL not in meta
+
+
 class ContextVault:
     def __init__(self, project: Path):
         self.root = Path(project) / "planner_store" / "vault"
@@ -69,15 +86,36 @@ class ContextVault:
             raise VaultError(404, "VAULT_ITEM_NOT_FOUND", "that repository is not in the Context Vault")
         return directory
 
+    def _meta(self, directory: Path) -> dict[str, Any]:
+        """The stored record, only if it still carries its own seal."""
+        try:
+            meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+            intact = meta[_META_SEAL] == _meta_digest(meta) and meta["vault_id"] == directory.name
+        except (OSError, ValueError, KeyError, TypeError):
+            intact = False
+        if not intact:
+            raise IntegrityError(f"the vault record {directory.name} no longer matches its seal; "
+                                 "remove it and bundle the repository again")
+        return meta
+
     def items(self) -> list[dict[str, Any]]:
+        """A record that fails its seal is listed only so it can be removed: none of it is passed on."""
         if not self.root.is_dir():
             return []
-        found = [json.loads(p.read_text(encoding="utf-8")) for p in self.root.glob("v_*/meta.json")]
+        found = []
+        for path in self.root.glob("v_*/meta.json"):
+            try:
+                found.append(self._meta(path.parent))
+            except IntegrityError:
+                unsealed = _never_sealed(path)
+                found.append({"vault_id": path.parent.name, "owner_repo": path.parent.name, "ref": None,
+                              "tampered": not unsealed, "unsealed": unsealed, "active_in_planner": False,
+                              "actual_bundled_tokens": 0, "created_at_utc": ""})
         return sorted(found, key=lambda m: (m["created_at_utc"], m["vault_id"]))
 
     def spec(self, vault_id: str) -> str:
         directory = self._dir(vault_id)
-        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        meta = self._meta(directory)
         data = (directory / "spec.md").read_bytes()
         if seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, data) != meta["spec_blake3_digest"]:
             raise IntegrityError(f"the vaulted map of {meta['owner_repo']} no longer matches its digest")
@@ -85,8 +123,7 @@ class ContextVault:
 
     def get(self, vault_id: str) -> dict[str, Any]:
         spec = self.spec(vault_id)
-        meta = json.loads((self._dir(vault_id) / "meta.json").read_text(encoding="utf-8"))
-        return {**meta, "spec": spec}
+        return {**self._meta(self._dir(vault_id)), "spec": spec}
 
     def summary(self) -> dict[str, Any]:
         items = self.items()
@@ -107,13 +144,14 @@ class ContextVault:
     # ---- writing ----------------------------------------------------------------------------------------
 
     def _write_meta(self, directory: Path, meta: dict[str, Any]) -> None:
+        meta[_META_SEAL] = _meta_digest(meta)
         staged = directory / "meta.json.tmp"
         staged.write_text(json.dumps(meta, indent=2), encoding="utf-8")
         staged.replace(directory / "meta.json")
 
     def set_active(self, vault_id: str, active: bool) -> dict[str, Any]:
         directory = self._dir(vault_id)
-        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        meta = self._meta(directory)
         meta["active_in_planner"] = bool(active)
         self._write_meta(directory, meta)
         return meta
@@ -173,7 +211,7 @@ class ContextVault:
         self.root.mkdir(parents=True, exist_ok=True)
         staged = Path(tempfile.mkdtemp(prefix=".staged_", dir=self.root))
         (staged / "spec.md").write_bytes(data)
-        self._write_meta(staged, meta)
+        self._write_meta(staged, meta)  # sealed under its vault id, which the directory takes next
         staged.replace(self.root / meta["vault_id"])
         for old in same:  # the same repository and branch again replaces its earlier map
             shutil.rmtree(self.root / old, ignore_errors=True)

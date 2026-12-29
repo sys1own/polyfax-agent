@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -13,7 +15,7 @@ import httpx
 
 from polyfax_agent.control.json_recovery import JsonRecoveryError, decode_json_4tier
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing
-from polyfax_agent.schemas.errors import PreflightError, ProviderError
+from polyfax_agent.schemas.errors import CallCancelled, PreflightError, ProviderError
 
 FLASH = "deepseek-flash"
 PRO = "deepseek-v4-pro"
@@ -58,27 +60,77 @@ class DeepSeekTransport:
         self._client = httpx.Client(base_url=base_url, timeout=timeout,
                                     headers={"Authorization": f"Bearer {key}"})
 
-    def complete(self, payload: dict[str, Any]) -> Completion:
+    supports_cancel = True
+
+    def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None) -> Completion:
+        """With a `cancel_event` the reply is streamed, so a cancel closes the connection mid-generation."""
         problem = "no attempt"
         for attempt in range(3):
             if attempt:
-                time.sleep(2.0 * attempt)
+                if cancel_event is None:
+                    time.sleep(2.0 * attempt)
+                else:
+                    cancel_event.wait(2.0 * attempt)
+            _raise_if_cancelled(cancel_event)
             try:
-                response = self._client.post("/chat/completions", json=payload)
-            except httpx.HTTPError as exc:
+                if cancel_event is None:
+                    response = self._client.post("/chat/completions", json=payload)
+                    if response.status_code == 200:
+                        return _completion(response.json())
+                    status, text = response.status_code, response.text
+                else:
+                    streamed = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+                    with self._client.stream("POST", "/chat/completions", json=streamed) as response:
+                        if response.status_code == 200:
+                            done = _streamed_completion(response, cancel_event)
+                            if done is not None:
+                                return done
+                            problem = "incomplete stream"
+                            continue
+                        response.read()
+                        status, text = response.status_code, response.text
+            except (httpx.HTTPError, ValueError) as exc:
                 problem = type(exc).__name__
                 continue
-            if response.status_code == 429 or response.status_code >= 500:
-                problem = f"HTTP {response.status_code}"
+            if status == 429 or status >= 500:
+                problem = f"HTTP {status}"
                 continue
-            if response.status_code != 200:
-                raise ProviderError(f"DeepSeek HTTP {response.status_code}: {response.text[:300]}")
-            body = response.json()
-            choice = body["choices"][0]
-            prompt, cached, completion = parse_usage(body)
-            return Completion(choice["message"].get("content") or "", prompt, cached, completion,
-                              choice.get("finish_reason") or "stop")
+            raise ProviderError(f"DeepSeek HTTP {status}: {text[:300]}")
         raise ProviderError(f"DeepSeek unreachable after retries: {problem}")
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CallCancelled("the operator stopped the run during a model call")
+
+
+def _completion(body: dict[str, Any]) -> Completion:
+    choice = body["choices"][0]
+    prompt, cached, completion = parse_usage(body)
+    return Completion(choice["message"].get("content") or "", prompt, cached, completion,
+                      choice.get("finish_reason") or "stop")
+
+
+def _streamed_completion(response: httpx.Response, cancel_event: threading.Event) -> Completion | None:
+    """Assemble server-sent chunks. None when the stream ended before the reply and its usage arrived."""
+    parts: list[str] = []
+    usage, finish = None, ""
+    for line in response.iter_lines():
+        _raise_if_cancelled(cancel_event)
+        if not line.startswith("data:"):
+            continue  # keep-alive comments
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        usage = chunk if chunk.get("usage") else usage
+        for choice in chunk.get("choices") or []:
+            parts.append((choice.get("delta") or {}).get("content") or "")
+            finish = choice.get("finish_reason") or finish
+    if usage is None or not finish:
+        return None
+    prompt, cached, completion = parse_usage(usage)
+    return Completion("".join(parts), prompt, cached, completion, finish)
 
 
 @dataclass(frozen=True)
@@ -103,6 +155,34 @@ class Provider:
                                                         else governor.pricing.base_url)
         self.calls: list[CallRecord] = []
         self.observer: Callable[[str, dict[str, Any]], None] | None = None
+        self.cancel_event: threading.Event | None = None
+
+    def _complete(self, payload: dict[str, Any]) -> Completion:
+        """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
+        cancel = self.cancel_event
+        if cancel is None:
+            return self.transport.complete(payload)
+        outcome: list[tuple[bool, Any]] = []
+        finished = threading.Event()
+
+        def work() -> None:
+            try:
+                if getattr(self.transport, "supports_cancel", False):
+                    outcome.append((True, self.transport.complete(payload, cancel)))
+                else:
+                    outcome.append((True, self.transport.complete(payload)))
+            except BaseException as exc:  # handed to the calling thread
+                outcome.append((False, exc))
+            finally:
+                finished.set()
+
+        threading.Thread(target=work, name="polyfax-model-call", daemon=True).start()
+        while not finished.wait(0.05):
+            _raise_if_cancelled(cancel)
+        ok, value = outcome[0]
+        if not ok:
+            raise value
+        return value
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
              prefix_digest: str = "") -> dict[str, Any] | None:
@@ -120,10 +200,11 @@ class Provider:
             payload["thinking"] = {"type": "disabled"}
             payload["temperature"] = 0.0
         payload["max_tokens"] = max_tokens
+        _raise_if_cancelled(self.cancel_event)
         hold = self.governor.reserve(role, model, estimate_tokens(system + user) + 64, max_tokens)
         self._observe("start", role=role, model=model, label=label)
         try:
-            done = self.transport.complete(payload)
+            done = self._complete(payload)
         except BaseException:
             self.governor.release(hold)
             raise

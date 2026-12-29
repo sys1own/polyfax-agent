@@ -169,8 +169,7 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         host = request.headers.get("host", "")
         if not host_ok(host):
             return _problem(403, "FOREIGN_HOST", "this server answers only to localhost")
-        if request.method not in ("GET", "HEAD", "OPTIONS") and \
-                not origin_ok(request.headers.get("origin"), host):
+        if not origin_ok(request.headers.get("origin"), host):
             return _problem(403, "FOREIGN_ORIGIN", "cross-origin requests are refused")
         if request.url.path.startswith("/api/") and \
                 not token_ok(request.cookies, request.headers, request.url.port):

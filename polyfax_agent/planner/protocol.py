@@ -39,8 +39,13 @@ Reply:
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
 CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
 or list: a function of one integer takes a record such as {"value": "int"} and returns one. Error codes look like E_NAME. A unit is a pure function of its input. Keep at most 3 units per
-module. Put every numeric limit, bound or ceiling that the request states into "constraints" as well, one
-entry per bound, using the same variable name for bounds on the same quantity (for example retry_count). A field that one side
+module.
+"constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
+once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
+variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
+mutually exclusive cases that give different results or errors for different inputs are not requirements on one
+value: never put their edges in "constraints". State them, with their numbers, in the unit's "spec" and as
+implies(...) postconditions. A field that one side
 writes and another side reads is one quantity: name it after the field, not after the side that uses it. A variable is a plain
 snake_case quantity name without dots, never input.x or output.x. State
 requirements that look contradictory exactly as given: a solver decides, not you. Record stated schemas of a
@@ -52,6 +57,16 @@ is nothing to add, leave the list empty. "a == x if c else y" means "(a == x) if
 conditional value write "a == (x if c else y)".
 For a brownfield patch, "units" are the functions or methods to change or add: "name" is the symbol
 ("Type::method" allowed), "signature" is the exact native header line, "path" the file, "types" is {}.
+
+== MODE: VERIFY_CONTRADICTION ==
+A solver found that the listed constraints cannot all hold at once. Decide from the request alone whether it
+really demands them of the same value at the same time, or whether some are edges of alternative input cases
+that were wrongly recorded as simultaneous constraints. Reply:
+{"disjoint_clause_ids": [ids that only describe alternative cases], "units": [{"name": name,
+ "spec": "<the full spec, stating every case and its numbers>", "postconditions": [implies(...) per case]}]}
+Reply with an empty "disjoint_clause_ids" whenever the request requires the listed bounds of one value at once,
+even if that makes it impossible: reporting a real contradiction is correct. Never remove or weaken a
+requirement to make the specification satisfiable.
 
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
@@ -71,4 +86,6 @@ The builder stopped on an undecided behaviour and the user has answered. Reply:
 {"units": [{"name": name, "spec": "<the full new spec with the decision, without any wording that it is
 undecided>", "postconditions": [..]}], "cases": [new CASES entries for those units, covering the decision],
  "assumptions": [{"category": .., "statement": ..}]}
+An existing case of a revised unit that the decision makes wrong must be corrected: return a case with the same
+unit and the same input, and it replaces the old one. Leave cases the decision does not affect alone.
 """

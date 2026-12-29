@@ -13,7 +13,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit
+from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit, numbers_in
 from polyfax_agent.consistency.blueprint_builder import Locked, lock_design
 from polyfax_agent.control.deepseek_provider import FLASH, Provider, estimate_tokens
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
@@ -148,6 +148,20 @@ REFERENCE_NOTE = ("Background only. These maps were generated from other reposit
                   "so write every behaviour a unit needs into its spec.")
 
 
+MAX_DIRECTIVE_CHARS = 12_000
+
+
+def _validate_directive(text: str) -> str:
+    """One rule for every entry point: a request or answer is real text of bounded size."""
+    if not (text or "").strip():
+        raise PreflightError("the request is empty")
+    if len(text) > MAX_DIRECTIVE_CHARS:
+        raise PreflightError(f"the request is longer than the planner accepts ({MAX_DIRECTIVE_CHARS} characters)")
+    if any(ord(c) < 32 and c not in "\t\n\r" for c in text):
+        raise PreflightError("the request contains NUL or other control characters")
+    return text.strip()
+
+
 class PlannerService:
     def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None):
         """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed."""
@@ -233,6 +247,10 @@ class PlannerService:
             contract_notes = ""
             early = audit(design, request)
             if early.infeasible:
+                confirmed = self._confirm_contradiction(payload, design, early)
+                if confirmed is not design:
+                    design, early, cases = confirmed, audit(confirmed, request), []
+            if early.infeasible:
                 return design, early
             llm_units = [u.name for u in design.units if not u.emitter_kind]
             if mode == "GREENFIELD":
@@ -264,6 +282,46 @@ class PlannerService:
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
         return design, outcome or audit(design, request)
+
+    def _confirm_contradiction(self, payload: dict[str, Any], design: BuildSpec,
+                               outcome: AuditOutcome) -> BuildSpec:
+        """One bounded check of a contradiction the planner itself encoded from prose.
+
+        Returns the same design when the bounds are simultaneous requirements (or the reply is unclear), so the
+        solver's verdict stands. Only clauses the solver flagged can move, and only into unit specs and
+        postconditions; the audit then runs again in full, including the check that no stated number was lost."""
+        flagged = {i for c in outcome.contradictions if c.backend == "Z3_MARCO_MUS" for i in c.clause_ids}
+        if not flagged:
+            return design
+        clauses = [c.model_dump(mode="json") for c in design.constraints if c.id in flagged]
+        reply = self._call(payload, "VERIFY_CONTRADICTION", {
+            "REQUEST": payload["request"], "FLAGGED CONSTRAINTS": canonical_jcs(clauses),
+            "DESIGN": self._contract_json(design)})
+        named = reply.get("disjoint_clause_ids")
+        moved = flagged & {str(i) for i in named} if isinstance(named, list) else set()
+        updates = {str(u.get("name")): u for u in reply.get("units") or [] if isinstance(u, dict)}
+        data = design.model_dump(mode="json")
+        changed = [u for u in data["units"] if u["name"] in updates]
+        if not moved or not changed:
+            return design
+        data["constraints"] = [c for c in data["constraints"] if c["id"] not in moved]
+        for unit in changed:
+            self._apply_revision(data, unit, updates[unit["name"]])
+        # Every bound that stops being a constraint must still be written down where the builder reads it.
+        restated = numbers_in(" ".join(f"{u['spec']} {' '.join(u['postconditions'])}" for u in changed))
+        if any(not numbers_in(str(c["rhs"])) <= restated for c in clauses if c["id"] in moved):
+            return design
+        try:
+            return BuildSpec.model_validate(data)
+        except ValidationError:
+            return design
+
+    @staticmethod
+    def _apply_revision(data: dict[str, Any], unit: dict[str, Any], change: dict[str, Any]) -> None:
+        unit["spec"] = str(change.get("spec") or unit["spec"])
+        if change.get("postconditions") is not None:
+            unit["postconditions"], notes = checkable(unit["name"], change["postconditions"])
+            data["assumptions"] += notes
 
     # ---- cards ------------------------------------------------------------------------------------------
 
@@ -331,9 +389,8 @@ class PlannerService:
               files: list[Path] | None = None, repo: Path | None = None, examples: list[dict] | None = None,
               acceptance: list[dict] | None = None, reference: str = "",
               reference_report: dict[str, Any] | None = None) -> ActionCard:
-        if not request.strip():
-            raise PreflightError("the request is empty")
-        payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request.strip(),
+        request = _validate_directive(request)
+        payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request,
                    "entry_flow": entry_flow, "rounds": 0}
         artifacts = context.ingest(self.project, files or [])
         slice_report: dict[str, Any] = {}
@@ -354,6 +411,8 @@ class PlannerService:
     def import_design(self, design: BuildSpec, request: str = "",
                       entry_flow: EntryFlow = "DIRECT_TO_BUILDER") -> ActionCard:
         """A structured design supplied by the user: audited, no model involved."""
+        if request:
+            _validate_directive(request)
         payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request, "entry_flow": entry_flow,
                    "rounds": 0, "mode": design.mode}
         return self._settle(payload, design, audit(design, request))
@@ -368,11 +427,12 @@ class PlannerService:
         state, payload = self._load(session_id)
         if state == "LOCKED_DISPATCHED":
             raise CardError(409, "this card was already dispatched")
+        answer = _validate_directive(answer)
         context._screen("answer", answer)
         if reference is not None:
             payload.update(reference=reference, reference_report=reference_report or {})
         payload["rounds"] = payload.get("rounds", 0) + 1
-        payload["request"] += f"\nClarification: {answer.strip()}"
+        payload["request"] += f"\nClarification: {answer}"
         self._save("STALE_EDITED", payload)
         design, outcome = self._draft_design(payload, payload.get("workspace", ""), payload["mode"],
                                              payload.get("examples", []), payload.get("acceptance", []))
@@ -425,41 +485,65 @@ class PlannerService:
         return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval)
 
     def revise(self, session_id: str, witness: dict[str, Any], answer: str) -> ActionCard:
-        """A revision card for a mid-build escalation, chained to the dispatched blueprint."""
+        """A revision card for a mid-build escalation, chained to the dispatched blueprint.
+
+        Audit findings go back to the model for a bounded number of rounds. A revision that still fails can be
+        answered again: each attempt starts from the dispatched design, not from the failed draft."""
         state, payload = self._load(session_id)
-        if state != "LOCKED_DISPATCHED":
+        if state == "LOCKED_DISPATCHED":
+            payload["dispatched"] = payload["design"]
+        elif state not in ("NEEDS_CLARIFICATION", "REFUSED") or not payload.get("dispatched"):
             raise CardError(409, "only a dispatched card can be revised")
+        answer = _validate_directive(answer)
         context._screen("answer", answer)
-        design = BuildSpec.model_validate(payload["design"])
+        design = BuildSpec.model_validate(payload["dispatched"])
         parent = witness.get("blueprint_digest_0x07")
         question = {k: witness.get(k) for k in (
             "ambiguous_contract_or_uid", "competing_behaviors_jcs", "minimal_repro_trace")}
-        reply = self._call(payload, "REVISE", {
-            "REQUEST": payload["request"], "DESIGN": canonical_jcs(design.model_dump(mode="json")),
-            "BUILDER QUESTION": json.dumps(question), "USER ANSWER": answer})
+        payload["request"] += f"\nDecision: {answer}"
+        payload.update(entry_flow="ESCALATION_REVISION", parent=parent)
+        notes = previous = ""
+        revised: BuildSpec | None = None
+        outcome: AuditOutcome | None = None
+        for _ in range(MAX_DRAFT_ROUNDS):
+            reply = self._call(payload, "REVISE", {
+                "REQUEST": payload["request"], "DESIGN": canonical_jcs(design.model_dump(mode="json")),
+                "BUILDER QUESTION": json.dumps(question), "USER ANSWER": answer,
+                "PREVIOUS REVISION": previous, "PROBLEMS TO FIX": notes})
+            previous = canonical_jcs(reply)[:6000]
+            try:
+                revised = self._revised(design, reply)
+            except PreflightError as exc:
+                notes, revised = str(exc), None
+                continue
+            outcome = audit(revised, "")
+            if outcome.passed or outcome.infeasible:
+                break
+            notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings)[:1500]
+        if revised is None or outcome is None:
+            raise PreflightError(f"the planner could not produce a usable revision: {notes[:400]}")
+        return self._settle(payload, revised, outcome)
+
+    def _revised(self, design: BuildSpec, reply: dict[str, Any]) -> BuildSpec:
         updates = {str(u.get("name")): u for u in reply.get("units") or [] if isinstance(u, dict)}
         updates = {name: u for name, u in updates.items() if name in {x.name for x in design.units}}
         if not updates:
             raise PreflightError("the revision names no existing unit")
         data = design.model_dump(mode="json")
         for unit in data["units"]:
-            change = updates.get(unit["name"])
-            if change:
-                unit["spec"] = str(change.get("spec") or unit["spec"])
-                if change.get("postconditions") is not None:
-                    unit["postconditions"], notes = checkable(unit["name"], change["postconditions"])
-                    data["assumptions"] += notes
-        new_cases = cases_from_reply(reply, set(updates), 100)
-        data["cases"] = [c for c in data["cases"]] + new_cases
+            if unit["name"] in updates:
+                self._apply_revision(data, unit, updates[unit["name"]])
+        # A case written before the decision may now be wrong: a new case on the same input takes its place.
+        added = cases_from_reply(reply, set(updates), 100)
+        replaced = {(c["unit"], c["input_jcs"]) for c in added}
+        data["cases"] = [c for c in data["cases"] if (c["unit"], canonical_jcs(json.loads(c["input_jcs"])))
+                         not in replaced] + added
         data["open_questions"] = []
         data["assumptions"] += [
             {"category": a.get("category"), "statement": a.get("statement"), "value_jcs": "null",
              "provenance": "PLANNER_INFERRED_APPROVED"}
             for a in reply.get("assumptions") or [] if isinstance(a, dict)]
-        payload["request"] += f"\nDecision: {answer.strip()}"
-        payload.update(entry_flow="ESCALATION_REVISION", parent=parent)
         try:
-            revised = BuildSpec.model_validate(data)
+            return BuildSpec.model_validate(data)
         except ValidationError as exc:
             raise PreflightError(f"the revision does not fit the schema: {exc.errors()[0]['msg']}") from exc
-        return self._settle(payload, revised, audit(revised, ""))
