@@ -289,7 +289,7 @@
     flush();
   }
 
-  const view = { screen: null, socket: null, projectId: "", workspace: "", history: null, port: null, rows: [], queued: false };
+  const view = { screen: null, socket: null, projectId: "", workspace: "", history: null, port: null, rows: [], queued: false, ticket: "" };
 
   function measure() {
     const probe = $("term-measure").getBoundingClientRect();
@@ -353,6 +353,7 @@
     view.screen = new Screen(cols, rows, scrolled, input);
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const query = new URLSearchParams({ project_id: view.projectId, cols: String(cols), rows: String(rows) });
+    if (view.ticket) query.set("ticket", view.ticket);
     const socket = new WebSocket(`${scheme}://${location.host}/api/v1/terminal/ws?${query}`);
     view.socket = socket;
     view.connectedTo = view.workspace;
@@ -476,6 +477,8 @@
     init,
     toggle,
     run,
+    // A server behind a preview or proxy address asks for this on the socket.
+    setTicket(ticket) { view.ticket = ticket || ""; },
     setWorkspace(projectId, path) {
       view.projectId = projectId || "";
       view.workspace = path || "";

@@ -11,6 +11,92 @@ Start the workspace with `polyfax serve` (section 7), or drive the same engine f
 
 ---
 
+## Quick Start
+
+You need Linux or another POSIX system, Python 3.11 or newer and a Rust toolchain (`cargo`). Section 5 lists the rest.
+
+### On your own computer
+
+```bash
+git clone https://github.com/sys1own/polyfax-agent.git
+cd polyfax-agent
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
+
+Give it a DeepSeek key, either in the shell:
+
+```bash
+export DEEPSEEK_API_KEY=your-key
+```
+
+or as the line `DEEPSEEK_API_KEY=your-key` in a file named `.env` in the directory you start it from (git ignores that file here). Then:
+
+```bash
+polyfax serve
+```
+
+Open the exact `http://127.0.0.1:8000/?token=...` link it prints.
+
+### Running in Google Cloud Shell
+
+Start from your home directory, so that a re-clone never happens inside the old checkout:
+
+```bash
+cd "$HOME"
+```
+
+If `~/polyfax-agent` is left from an earlier attempt, remove it. This deletes anything you changed in it, including a `.env` kept there.
+
+```bash
+rm -rf "$HOME/polyfax-agent"
+```
+
+If `cargo --version` fails, install Rust:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+```
+
+Clone and install:
+
+```bash
+git clone https://github.com/sys1own/polyfax-agent.git
+cd polyfax-agent
+python3 -m venv "$HOME/polyfax-venv"
+source "$HOME/polyfax-venv/bin/activate"
+pip install -e .
+```
+
+Set the key and start the server:
+
+```bash
+export DEEPSEEK_API_KEY=your-key
+polyfax serve --projects-dir "$HOME/polyfax-projects" --host 0.0.0.0 --port 8000 --allow-cloud-preview
+```
+
+A warning about binding to `0.0.0.0` is expected: Cloud Shell's preview ports are reached through Google's proxy, signed in as you.
+
+Open **Web Preview** on port `8000`. The preview tab does not carry the access token by itself, so open the `Cloud Shell preview:` link that the server printed, or change the end of the preview tab's address to `/?token=...` with the token from the printed `http://127.0.0.1:8000/?token=...` link. Without it the page loads and then asks you to open the printed link.
+
+### Verifying your API key
+
+1. `polyfax serve` prints one of these as it starts, never any part of the key:
+
+   ```text
+   DeepSeek API key: configured (source: env)
+   DeepSeek API key: configured (source: .env)
+   DeepSeek API key: NOT SET (deterministic --design runs work; set DEEPSEEK_API_KEY or configure in UI for prose planning)
+   ```
+
+   The top bar of the page shows `Key: Ready` or `Key: Missing`. Click it to enter a key without restarting: **Save for Session** keeps it in the server's memory only, never on disk, and **Clear Key** forgets it. A key entered there is used ahead of the shell's and the `.env` one until it is cleared or the server stops. `Ready` means a key is present; a wrong one shows up at the first model call as `the API key was refused`.
+
+2. The built-in terminal (`/terminal`) removes `DEEPSEEK_API_KEY` and `POLYFAX_WEB_TOKEN` from its shell on purpose. `echo $DEEPSEEK_API_KEY` there always prints an empty line, even when the server has the key. Use the startup line or the pill instead.
+
+---
+
 ## 1. What it is, in plain English
 
 You describe what you want, or hand over a structured design. Polyfax turns it into a card that lists the functions, their signatures, the example cases that will judge them and the assumptions it had to make. You approve the card by its digest. The build then works from that approved card alone and ends in one of a small set of honest verdicts.
@@ -151,6 +237,8 @@ Prose planning and model-written units use the DeepSeek API. Set `DEEPSEEK_API_K
 export DEEPSEEK_API_KEY=your-key
 ```
 
+When neither variable is exported, `polyfax` reads them from a `.env` file in the current directory; `polyfax serve` also looks in the parent of `--projects-dir`. An exported variable is never overridden, and a `.env` key is not put into the environment of child processes. The workspace can also take a key for the running session (see Verifying your API key).
+
 Prices live in `polyfax_agent/pricing.json` and can be replaced with `--pricing FILE`.
 
 ### Optional: context-bundler and context-builder
@@ -217,7 +305,7 @@ polyfax verify RUN_ID
 polyfax serve --projects-dir polyfax-projects
 ```
 
-The command prints a link of the form `http://127.0.0.1:8000/?token=...`. Open that exact link; `--open` does it for you, and `--port`, `--pricing` and `--host` are available. The page is served entirely from the installed package: no build step, no external scripts or fonts, and no network request leaves your machine from the browser.
+The command prints a link of the form `http://127.0.0.1:8000/?token=...`, followed by the projects directory and whether a DeepSeek key is configured. Open that exact link; `--open` does it for you, and `--port`, `--pricing` and `--host` are available. The page is served entirely from the installed package: no build step, no external scripts or fonts, and no network request leaves your machine from the browser.
 
 ### Planning chat first
 
@@ -282,7 +370,7 @@ A sealed file that has been altered by one byte makes audit, evidence, diff, ver
 
 ### Terminal (``Ctrl+` ``)
 
-A real shell in a drawer at the bottom, opened in the current project directory, with shortcuts for `polyfax audit`, `git status` and changing directory when you switch projects. Variables whose names look like credentials, including the DeepSeek key, are removed from its environment.
+A real shell in a drawer at the bottom, opened in the current project directory, with shortcuts for `polyfax audit`, `git status` and changing directory when you switch projects. Variables whose names look like credentials, including the DeepSeek key and the access token, are removed from its environment. That does not hide files: the shell can read a `.env` like any other file of yours.
 
 ### Slash commands
 
@@ -299,6 +387,15 @@ These read local state only and cost nothing.
 ### Who can reach it
 
 The workspace includes a shell, so treat the printed link like a password. Every API call and the terminal socket require the per-launch token, the server answers only to a localhost `Host` header, and any request carrying a foreign `Origin` is refused, reads included. Set `POLYFAX_WEB_TOKEN` to choose the token yourself. The terminal runs as the same user as the server: removing credential variables is hygiene, not isolation, and that shell can read any file the user can. Do not expose the port to a network.
+
+Two options, both off by default, widen the address check for hosted environments. The token stays required.
+
+| Option | Also answers to |
+|---|---|
+| `--allow-cloud-preview` | Subdomains of `cloudshell.dev`, `colab.googleusercontent.com` and `colab.dev`. |
+| `--allow-origin URL` | One reverse proxy origin, `http(s)://host[:port]`. Repeat it for more. |
+
+With either one, the server also refuses API calls that the browser marks as coming from another site, asks the terminal socket for a ticket that only its own page can read, and lets the page open `wss:` connections to those addresses only. Use them only behind a proxy that authenticates you.
 
 Spending limits: the planner has its own daily allowance of 0.50 USD, each run has the cap you approve (kept across reloads and resumes), and `POLYFAX_WEB_MAX_RUN_USD` sets the largest cap the server accepts (2.00 USD by default).
 
@@ -317,7 +414,7 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
-| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`. |
+| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`. |
 | `polyfax capabilities` | Report languages, emitters, detected tools, sandbox backend and exit codes as JSON. |
 
 A prose request goes through approval:
@@ -346,7 +443,7 @@ The build cap is stored with the run and survives resume. A closing reserve (the
 
 ## 9. Sandbox and fallbacks
 
-Build and test commands run with an allowlisted program set, argument vectors with no shell, and resource limits. Secret-named environment variables are dropped, and `.git` is not copied into the work tree.
+Build and test commands run with an allowlisted program set, argument vectors with no shell, and resource limits. Secret-named environment variables are dropped, and neither `.git` nor any file named `.env` is copied into the work tree.
 
 | Backend | When used | What it isolates |
 |---|---|---|

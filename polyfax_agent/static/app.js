@@ -933,6 +933,79 @@
     scan.disabled = false;
   }
 
+  // ---- model key -----------------------------------------------------------------------------------------
+
+  const KEY_SOURCES = { env: "the shell environment", dotenv: "a .env file", session: "this session (server memory)" };
+  const KEY_URL = "/api/v1/session/api-key";
+
+  function renderKey() {
+    const caps = state.capabilities;
+    if (!caps) return;
+    const ready = caps.api_key_configured;
+    const from = KEY_SOURCES[caps.key_source];
+    const pill = $("key-pill");
+    pill.textContent = ready ? "Key: Ready" : "Key: Missing";
+    pill.className = `pill ${ready ? "ok" : "warn"}`;
+    pill.title = ready ? `DeepSeek API key from ${from}` : "No DeepSeek API key. Add one for this session.";
+    $("key-banner").hidden = caps.provider.ready;
+    $("key-state").textContent = !ready ? "No key is configured."
+      : caps.key_source === "session" ? `In use: the key from ${from}. Clear Key forgets it.`
+        : `In use: the key from ${from}. A key saved here takes its place until it is cleared.`;
+    $("key-clear").disabled = caps.key_source !== "session";
+  }
+
+  function applyKey(status) {
+    const caps = state.capabilities;
+    caps.api_key_configured = status.configured;
+    caps.deepseek_configured = status.configured;
+    caps.key_source = status.source;
+    caps.provider.ready = status.configured;
+    renderKey();
+  }
+
+  function keyError(text) {
+    $("key-error").textContent = text;
+    $("key-error").hidden = !text;
+  }
+
+  function openKeyModal() {
+    if (!state.capabilities) return;
+    keyError("");
+    renderKey();
+    $("key-modal").showModal();
+    $("key-input").focus();
+  }
+
+  async function saveKey() {
+    const value = $("key-input").value.trim();
+    if (!value) { keyError("Paste a key first."); return; }
+    $("key-input").value = "";
+    try {
+      applyKey(await api(KEY_URL, { method: "POST", body: { provider: "deepseek", api_key: value } }));
+      $("key-modal").close();
+    } catch (error) { keyError(error.message); }
+  }
+
+  async function clearKey() {
+    $("key-input").value = "";
+    try {
+      applyKey(await api(KEY_URL, { method: "DELETE" }));
+      keyError("");
+    } catch (error) { keyError(error.message); }
+  }
+
+  function bindKey() {
+    $("key-pill").addEventListener("click", openKeyModal);
+    $("key-banner-open").addEventListener("click", openKeyModal);
+    $("key-close").addEventListener("click", () => $("key-modal").close());
+    $("key-modal").addEventListener("close", () => { $("key-input").value = ""; });
+    $("key-save").addEventListener("click", saveKey);
+    $("key-clear").addEventListener("click", clearKey);
+    $("key-input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); saveKey(); }
+    });
+  }
+
   // ---- shell ---------------------------------------------------------------------------------------------
 
   const shell = () => $("shell");
@@ -943,11 +1016,12 @@
   function renderCapabilities() {
     const caps = state.capabilities;
     const missing = Object.entries(caps.ready).filter(([, ok]) => !ok).map(([name]) => name.replace("_", "-"));
-    if (!caps.provider.ready) missing.push("DEEPSEEK_API_KEY");
     $("toolchain-dot").className = `dot ${missing.length ? "warn" : "ok"}`;
     $("toolchain-text").textContent = missing.length ? `Toolchain: ${missing[0]} missing` : "Toolchain ready";
     $("budget").max = String(caps.max_run_usd);
     $("budget").value = dollars(caps.default_run_usd);
+    Terminal.setTicket(caps.socket_ticket);
+    renderKey();
   }
 
   function bind() {
@@ -1062,6 +1136,7 @@
       onVault: (vault) => { if (state.view) { state.view.context = { ...state.view.context, vault }; renderContext(); } },
     });
     bind();
+    bindKey();
     keepChatPinned();
     resetDeck();
     if (window.innerWidth < 1100) shell().classList.add("insp-collapsed");

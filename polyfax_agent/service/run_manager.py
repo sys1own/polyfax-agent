@@ -198,7 +198,7 @@ class RunManager:
         try:
             result = builds.run_approved(
                 project, approval, run_id=active.run_id, session_id=session_id, repo=repo, hidden=hidden,
-                budget=active.cap, pricing=self.pricing, transport=self.transport,
+                budget=active.cap, pricing=self.pricing, transport=self.transport or self.plans.model_transport(),
                 on_event=lambda e: self._on_event(active, e),
                 observer=lambda p, r: self._on_model(active, p, r), halt_requested=lambda: active.halt,
                 cancel_event=active.cancel)

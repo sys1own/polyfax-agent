@@ -97,6 +97,7 @@ button:disabled { cursor: default; opacity: 0.45; }
 .pill.ok { color: var(--ok); border-color: var(--ok-line); background: var(--ok-bg); }
 .pill.proof { color: var(--proof); border-color: var(--proof-line); background: var(--proof-bg); }
 .pill.bad { color: var(--crimson); border-color: var(--crimson); background: var(--rose-bg); }
+.pill.warn { color: var(--warn); border-color: var(--warn-line); background: var(--warn-bg); }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); }
 .dot.ok { background: var(--turquoise); }
 .dot.warn { background: var(--warn); }
@@ -172,6 +173,8 @@ button:disabled { cursor: default; opacity: 0.45; }
 .modal-head h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
 .modal-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr); gap: 2px 10px; margin: 0; align-items: baseline; }
 .modal-facts dd { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
+.key-modal { width: min(440px, calc(100vw - 48px)); padding: 0; border: 1px solid var(--border-purple); border-radius: 12px; background: var(--bg-chrome); color: var(--text); box-shadow: var(--glow-poly-ambient); }
+.key-modal::backdrop { background: rgba(7, 9, 17, 0.78); }
 .modal-spec.code { flex: 1; min-height: 0; max-height: none; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dropzone { border: 1px dashed var(--border-strong); border-radius: 8px; padding: 8px; text-align: center; font-size: 11.5px; color: var(--text-muted); background: var(--bg-well); display: flex; flex-direction: column; gap: 2px; align-items: center; }
 .dropzone.over { border-color: var(--turquoise); color: var(--text); }
@@ -286,6 +289,7 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 /* ---------- composer ---------- */
 .composer { position: relative; flex: none; background: var(--bg-chrome); border-top: 1px solid var(--border-subtle); padding: 8px 14px 9px; display: flex; flex-direction: column; gap: 6px; }
 .composer-top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.key-banner { display: flex; justify-content: space-between; align-items: center; gap: 10px; border: 1px solid var(--warn-line); background: var(--warn-bg); color: var(--warn); border-radius: 7px; padding: 4px 9px; font-size: 12px; }
 .budget { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 .budget input { width: 76px; padding: 2px 7px; }
 #prompt { resize: none; min-height: 46px; max-height: 140px; }

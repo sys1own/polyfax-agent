@@ -13,3 +13,4 @@ polyfax_agent/_bin/
 *.db-wal
 *.db-shm
 .env
+.venv/

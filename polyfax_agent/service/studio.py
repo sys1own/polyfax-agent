@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.control import service
+from polyfax_agent.control import credentials, service
 from polyfax_agent.control.deepseek_provider import Transport
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
+from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.service.plan_service import PlanService
 from polyfax_agent.service.project_service import GATES, ProjectStore
 from polyfax_agent.service.run_manager import RunManager
@@ -31,7 +32,8 @@ class Studio:
         self.max_run_usd = float(os.environ.get("POLYFAX_WEB_MAX_RUN_USD") or MAX_RUN_USD)
         self.store = ProjectStore(projects_dir)
         self.broker = EventBroker(self.store.root / ".events.sqlite")
-        self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport)
+        self.keys = credentials.KeyRing()
+        self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport, keys=self.keys)
         self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
                                max_run_usd=self.max_run_usd)
         self.store.is_active = self.runs.is_active
@@ -48,11 +50,27 @@ class Studio:
             "context_builder": "context-builder" in toolchain["tools"],
             "context_bundler": "context-bundler" in toolchain["tools"],
         }
-        has_key = bool(os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API"))
+        key = self.keys.status()
         return {**found, "ready": ready, "provider": {
-            "name": self.provider_name, "ready": has_key or self.transport is not None},
+            "name": self.provider_name, "ready": key["configured"] or self.transport is not None},
+            "deepseek_configured": key["configured"], "api_key_configured": key["configured"],
+            "key_source": key["source"],
             "max_run_usd": self.max_run_usd, "default_run_usd": min(DEFAULT_RUN_USD, self.max_run_usd),
             "planner_daily_usd": PLANNER_DAILY_USD, "gates": list(GATES), "projects_dir": str(self.store.root)}
+
+    def set_api_key(self, api_key: str) -> dict[str, Any]:
+        """Keep a key in this process's memory for as long as the server runs. It is never stored or returned."""
+        key = credentials.usable(api_key)
+        if not key:
+            raise ServiceError(400, "that is not an API key: it needs printable characters, no spaces, and at most "
+                                    f"{credentials.MAX_KEY_CHARS} of them")
+        self.keys.session = key
+        return self.keys.status()
+
+    def clear_api_key(self) -> dict[str, Any]:
+        """Forget the session key. A key from the shell or a .env file applies again."""
+        self.keys.session = ""
+        return self.keys.status()
 
     def _overlay(self, card: dict[str, Any]) -> dict[str, Any]:
         active = self.runs.active_run(card["project_id"])
@@ -86,8 +104,6 @@ class Studio:
                 "planner_spent_today": self.plans.planner_spent_today(project_id)}
 
     def trash(self, project_id: str) -> None:
-        from polyfax_agent.service.errors import ServiceError
-
         if self.runs.active_run(project_id):
             raise ServiceError(409, "stop the running build before moving the project to the trash")
         self.store.trash(project_id)

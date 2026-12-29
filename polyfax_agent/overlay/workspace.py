@@ -40,7 +40,8 @@ def clone_tree(source: Path, destination: Path) -> None:
         (destination / relative).mkdir(exist_ok=True)
         for name in files:
             path = Path(current) / name
-            if not path.is_symlink():
+            # A .env file holds credentials, so it is never copied into a run directory.
+            if name != ".env" and not path.is_symlink():
                 clone_file(str(path), str(destination / relative / name))
 
 

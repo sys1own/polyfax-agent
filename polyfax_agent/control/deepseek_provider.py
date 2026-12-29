@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -13,6 +13,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from polyfax_agent.control import credentials
 from polyfax_agent.control.json_recovery import JsonRecoveryError, decode_json_4tier
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing
 from polyfax_agent.schemas.errors import CallCancelled, PreflightError, ProviderError
@@ -60,11 +61,15 @@ def parse_usage(body: dict[str, Any]) -> tuple[int, int, int]:
 
 class DeepSeekTransport:
     def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 240.0):
-        key = api_key or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API")
+        key = api_key or credentials.process_key()[0]
         if not key:
-            raise PreflightError("set DEEPSEEK_API_KEY (or DEEPSEEK_API) to call the model")
+            raise PreflightError("set DEEPSEEK_API_KEY (or DEEPSEEK_API) to call the model: in the shell, in a "
+                                 ".env file, or with the Key pill in the workspace")
+        if not credentials.usable(key):
+            raise PreflightError("the DeepSeek API key holds spaces or characters an HTTP header cannot carry")
+        self._key = credentials.usable(key)
         self._client = httpx.Client(base_url=base_url, timeout=timeout,
-                                    headers={"Authorization": f"Bearer {key}"})
+                                    headers={"Authorization": f"Bearer {self._key}"})
 
     supports_cancel = True
 
@@ -101,8 +106,15 @@ class DeepSeekTransport:
             if status == 429 or status >= 500:
                 problem = f"HTTP {status}"
                 continue
-            raise ProviderError(f"DeepSeek HTTP {status}: {text[:300]}")
+            if status in (401, 403):  # the body of a refusal quotes part of the key
+                raise ProviderError(f"DeepSeek HTTP {status}: the API key was refused")
+            raise ProviderError(f"DeepSeek HTTP {status}: {_redact(text, self._key)[:300]}")
         raise ProviderError(f"DeepSeek unreachable after retries: {problem}")
+
+
+def _redact(text: str, key: str) -> str:
+    """Error text reaches the chat, the event log and the planner database, so no key material may stay in it."""
+    return re.sub(r"(?:sk-|\*{3,})[A-Za-z0-9_*-]+", "[redacted]", text.replace(key, "[redacted]"))
 
 
 def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:

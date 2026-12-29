@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import threading
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from support import QUOTA_RUST, ScriptedTransport, body
 from test_planner_airgap import CANARY, ESCALATE, REPORT, escalation_replies, planner_replies
 
-from polyfax_agent.control.deepseek_provider import Completion
+from polyfax_agent import cli
+from polyfax_agent.control import credentials
+from polyfax_agent.control.deepseek_provider import Completion, DeepSeekTransport
+from polyfax_agent.overlay.workspace import clone_tree
 from polyfax_agent.service.studio import Studio
 from polyfax_agent.web.app import create_app
 
@@ -343,7 +348,8 @@ def test_terminal_runs_commands_with_credentials_removed(tmp_path, monkeypatch):
 def test_serve_command_is_wired():
     shown = subprocess.run([sys.executable, "-m", "polyfax_agent.cli", "serve", "--help"],
                            capture_output=True, text=True, check=True).stdout
-    for option in ("--projects-dir", "--provider", "--pricing", "--host", "--port", "--open"):
+    for option in ("--projects-dir", "--provider", "--pricing", "--host", "--port", "--open",
+                   "--allow-cloud-preview", "--allow-origin"):
         assert option in shown
 
 
@@ -358,3 +364,281 @@ def test_the_vault_routes_are_not_taken_for_a_plan_session(tmp_path):
     assert client.get("/static/vault.js").status_code == 200
     extra = client.post("/api/v1/plan/vault/bundle-github", json={"repo_url": "x", "shell": "sh"})
     assert extra.status_code == 400 and extra.json()["error"]["code"] == "MALFORMED_REQUEST"
+
+
+# ---- the DeepSeek key -------------------------------------------------------------------------------------
+
+SESSION_KEY = "sk-session-0123456789abcdefWXYZ"
+KEY_URL = "/api/v1/session/api-key"
+
+
+@pytest.fixture
+def no_key(monkeypatch):
+    """No key in the shell and none remembered from a .env; both are restored afterwards."""
+    for name in credentials.KEY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(credentials, "_dotenv_key", "")
+
+
+def key_state(client) -> tuple:
+    caps = client.get("/api/v1/capabilities").json()
+    assert caps["deepseek_configured"] == caps["api_key_configured"]
+    return caps["api_key_configured"], caps["key_source"]
+
+
+def files_holding(root, secret: str) -> list:
+    return [p for p in root.rglob("*") if p.is_file() and secret.encode() in p.read_bytes()]
+
+
+@pytest.mark.parametrize("text, key", [
+    ("DEEPSEEK_API_KEY=sk-plain", "sk-plain"),
+    ('# note\nOTHER=1\nexport DEEPSEEK_API_KEY="sk-quoted"  # mine\n', "sk-quoted"),
+    ("DEEPSEEK_API = 'sk-short-name' \r\n", "sk-short-name"),
+    ("DEEPSEEK_API=sk-second\nDEEPSEEK_API_KEY=sk-first # comment", "sk-first"),
+    ("DEEPSEEK_API_KEY=\nDEEPSEEK_API_KEY=two words\nPOLYFAX_WEB_TOKEN=x", ""),
+])
+def test_dotenv_parsing(text, key):
+    assert credentials.parse_dotenv(text) == key
+
+
+def test_dotenv_is_a_fallback_that_never_overrides_the_shell(tmp_path, monkeypatch, no_key):
+    credentials.load_dotenv([tmp_path / "absent", tmp_path])
+    assert credentials.process_key() == ("", "none")
+    (tmp_path / "parent").mkdir()
+    (tmp_path / "parent" / ".env").write_text("DEEPSEEK_API_KEY=sk-from-file\n", encoding="utf-8")
+    (tmp_path / "binary").mkdir()
+    (tmp_path / "binary" / ".env").write_bytes(b"\xff\xfe\x00")
+    credentials.load_dotenv([tmp_path / "binary", tmp_path, tmp_path / "parent"])
+    assert credentials.process_key() == ("sk-from-file", "dotenv")
+    assert not set(credentials.KEY_NAMES) & set(os.environ), "a .env key is not exported to child processes"
+    _, client = make(tmp_path, ScriptedTransport())
+    assert key_state(client) == (True, "dotenv")
+    monkeypatch.setenv("DEEPSEEK_API", "sk-from-shell")
+    assert credentials.process_key() == ("sk-from-shell", "env") and key_state(client) == (True, "env")
+
+
+@pytest.mark.parametrize("where", ["working directory", "projects parent", "shell", "nowhere"])
+def test_serve_reports_the_key_at_startup_without_printing_it(tmp_path, monkeypatch, capsys, no_key, where):
+    started = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: started.update(kwargs))
+    monkeypatch.delenv("WEB_HOST", raising=False)
+    cwd = tmp_path / "cwd"
+    (tmp_path / "data").mkdir()
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    secret = "sk-startup-0123456789abcdef"
+    if where == "shell":
+        monkeypatch.setenv("DEEPSEEK_API_KEY", secret)
+    elif where != "nowhere":
+        target = cwd if where == "working directory" else tmp_path / "data"
+        (target / ".env").write_text(f"DEEPSEEK_API_KEY='{secret}'\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["serve", "--projects-dir", str(tmp_path / "data" / "projects")])
+    out = capsys.readouterr().out
+    assert stopped.value.code == 0 and started["host"] == "127.0.0.1"
+    expected = {"working directory": "configured (source: .env)", "projects parent": "configured (source: .env)",
+                "shell": "configured (source: env)", "nowhere": "NOT SET (deterministic --design runs work"}[where]
+    assert f"DeepSeek API key: {expected}" in out
+    assert secret not in out and secret[-6:] not in out and "Cloud preview" not in out
+
+
+def test_serve_announces_cloud_preview_and_refuses_a_bad_origin(tmp_path, monkeypatch, capsys, no_key):
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: None)
+    monkeypatch.setenv("WEB_HOST", "cs-1-default.cs-us-east1.cloudshell.dev")
+    monkeypatch.setenv("POLYFAX_WEB_TOKEN", TOKEN)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--port", "8000", "--allow-cloud-preview", "--allow-origin", "https://dev.example.com"])
+    out = capsys.readouterr().out
+    assert "Cloud preview mode:" in out and "access token is still required" in out
+    assert f"https://8000-cs-1-default.cs-us-east1.cloudshell.dev/?token={TOKEN}" in out
+    assert "Also answering to: https://dev.example.com" in out
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["serve", "--allow-origin", "dev.example.com/path"])
+    assert refused.value.code == 5
+
+
+def test_session_key_is_token_gated_held_in_memory_and_never_echoed(tmp_path, no_key):
+    studio, client = make(tmp_path, ScriptedTransport())
+    body_ = {"provider": "deepseek", "api_key": SESSION_KEY}
+    bare = TestClient(client.app, base_url=BASE)
+    for headers in ({}, {"x-polyfax-token": "wrong"}):
+        assert bare.post(KEY_URL, json=body_, headers=headers).status_code == 401
+        assert bare.delete(KEY_URL, headers=headers).status_code == 401
+    assert client.post(KEY_URL, json=body_, headers={"origin": "http://evil.example"}).status_code == 403
+    assert key_state(client) == (False, "none")
+
+    saved = client.post(KEY_URL, json={**body_, "api_key": f"  {SESSION_KEY}\n"})
+    assert saved.status_code == 200 and saved.json() == {"configured": True, "source": "session"}
+    assert key_state(client) == (True, "session") and studio.keys.resolve() == (SESSION_KEY, "session")
+    assert SESSION_KEY not in client.get("/api/v1/capabilities").text
+    assert SESSION_KEY not in os.environ.values() and not files_holding(tmp_path, SESSION_KEY)
+
+    for wrong in ({"provider": "other", "api_key": SESSION_KEY}, {"api_key": SESSION_KEY},
+                  {"provider": "deepseek", "api_key": [SESSION_KEY]}, {"provider": "deepseek", SESSION_KEY: "x"},
+                  {"provider": "deepseek", "api_key": "two words " + SESSION_KEY},
+                  {"provider": "deepseek", "api_key": SESSION_KEY + "\u00e9"},
+                  {"provider": "deepseek", "api_key": SESSION_KEY * 40}):
+        refused = client.post(KEY_URL, json=wrong)
+        assert refused.status_code == 400 and SESSION_KEY not in refused.text, wrong
+    assert studio.keys.session == SESSION_KEY, "a refused key leaves the working one"
+
+    cleared = client.delete(KEY_URL)
+    assert cleared.json() == {"configured": False, "source": "none"} and key_state(client) == (False, "none")
+
+
+def test_the_session_key_reaches_the_model_and_a_refusal_keeps_it_out_of_the_records(tmp_path, monkeypatch, no_key):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-from-shell-000000")
+    sent = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["authorization"])
+        return httpx.Response(int(status), json={"error": {"message": f"api key: ****{SESSION_KEY[-4:]} or "
+                                                                      f"{SESSION_KEY} is invalid"}})
+
+    opened = DeepSeekTransport.__init__
+
+    def offline(self, *args, **kwargs):
+        opened(self, *args, **kwargs)
+        self._client = httpx.Client(base_url="https://model.invalid", headers=self._client.headers,
+                                    transport=httpx.MockTransport(refuse))
+
+    monkeypatch.setattr(DeepSeekTransport, "__init__", offline)
+    studio, client = make(tmp_path, None)
+    project = new_project(client)
+    assert client.post(KEY_URL, json={"provider": "deepseek", "api_key": SESSION_KEY}).status_code == 200
+    for status in ("401", "400"):
+        refused = client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Check a quota."})
+        assert refused.status_code == 502 and f"DeepSeek HTTP {status}" in refused.text
+        seen = refused.text + client.get(f"/api/v1/projects/{project}").text + json.dumps(events(client, project))
+        assert SESSION_KEY not in seen and SESSION_KEY[-4:] not in seen
+    assert sent == [f"Bearer {SESSION_KEY}"] * 2, "a session key takes the place of the shell's"
+    assert not files_holding(tmp_path, SESSION_KEY) and not files_holding(tmp_path, SESSION_KEY[-4:])
+    client.delete(KEY_URL)
+    client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Check a quota."})
+    assert sent[-1] == "Bearer sk-from-shell-000000"
+    studio.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="needs a POSIX shell")
+def test_terminal_never_sees_a_session_or_dotenv_key(tmp_path, monkeypatch, no_key):
+    (tmp_path / ".env").write_text("DEEPSEEK_API_KEY=sk-dotenv-must-not-appear\n", encoding="utf-8")
+    credentials.load_dotenv([tmp_path])
+    studio, client = make(tmp_path, ScriptedTransport())
+    client.post(KEY_URL, json={"provider": "deepseek", "api_key": SESSION_KEY})
+    with client.websocket_connect(f"{WS}?cols=200&rows=50") as socket:
+        socket.send_json({"type": "input", "data": 'env; echo "KEY=[$DEEPSEEK_API_KEY$DEEPSEEK_API]"; '
+                                                   "echo done-$((1+1))\r"})
+        seen = read_until(socket, "done-2\r\n")
+    assert "KEY=[]" in seen and SESSION_KEY not in seen and "sk-dotenv" not in seen
+    studio.close()
+
+
+def test_a_dotenv_file_is_not_copied_into_a_run(tmp_path):
+    (tmp_path / "repo" / "sub").mkdir(parents=True)
+    for name in (".env", "sub/.env", "sub/kept.py"):
+        (tmp_path / "repo" / name).write_text("x", encoding="utf-8")
+    clone_tree(tmp_path / "repo", tmp_path / "copy")
+    assert [p.name for p in (tmp_path / "copy").rglob("*") if p.is_file()] == ["kept.py"]
+
+
+# ---- preview and proxy addresses ----------------------------------------------------------------------------
+
+PREVIEW = "8000-cs-123-default.cs-us-east1.cloudshell.dev"
+UNTRUSTED = ("https://evil.example", "https://cloudshell.dev.evil.example", "https://evilcloudshell.dev", "null")
+
+
+def test_default_server_refuses_preview_and_foreign_addresses(tmp_path):
+    _, client = make(tmp_path, ScriptedTransport())
+    for host in (PREVIEW, "x.colab.dev", "evil.example"):
+        assert client.get("/api/v1/capabilities", headers={"host": host}).status_code == 403
+        assert client.get("/api/v1/capabilities", headers={"origin": f"https://{host}"}).status_code == 403
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(WS, headers={"origin": f"https://{host}"}):
+            pass
+    page = client.get("/api/v1/capabilities")
+    assert "wss:" not in page.headers["content-security-policy"] and "socket_ticket" not in page.json()
+
+
+def test_cloud_preview_is_opt_in_and_still_needs_the_token(tmp_path):
+    studio = Studio(tmp_path / "projects", transport=ScriptedTransport())
+    with pytest.raises(ValueError):
+        create_app(studio, cloud_preview=True)
+    app = create_app(studio, token=TOKEN, cloud_preview=True)
+    token = {"x-polyfax-token": TOKEN}
+    for host in (PREVIEW, "8000-abc-colab.googleusercontent.com", "8000-x.colab.googleusercontent.com",
+                 "8000-m.prod.colab.dev", "127.0.0.1:8000", "localhost:8000"):
+        hosted = TestClient(app, base_url=f"https://{host}")
+        expected = 403 if host == "8000-abc-colab.googleusercontent.com" else 200
+        assert hosted.get("/api/v1/capabilities", headers=token).status_code == expected, host
+    hosted = TestClient(app, base_url=f"https://{PREVIEW}")
+    assert hosted.get("/api/v1/capabilities").status_code == 401
+    assert hosted.get("/api/v1/capabilities", headers={"x-polyfax-token": "wrong"}).status_code == 401
+    assert hosted.post(KEY_URL, json={"provider": "deepseek", "api_key": SESSION_KEY}).status_code == 401
+
+    same = {**token, "origin": f"https://{PREVIEW}", "sec-fetch-site": "same-origin"}
+    assert hosted.post("/api/v1/projects", json={}, headers=same).status_code == 200
+    for origin in (*UNTRUSTED, "https://other-cs-9.cloudshell.dev"):
+        assert hosted.post("/api/v1/projects", json={}, headers={**token, "origin": origin}).status_code == 403, origin
+    for host in ("evil.example", "cloudshell.dev.evil.example", "evilcloudshell.dev"):
+        assert hosted.get("/api/v1/capabilities", headers={**token, "host": host}).status_code == 403, host
+
+    # A proxy that rewrites Host to localhost leaves the preview address in Origin.
+    local = TestClient(app, base_url=BASE, headers=token)
+    assert local.post("/api/v1/projects", json={}, headers={"origin": f"https://{PREVIEW}"}).status_code == 200
+    for origin in (*UNTRUSTED, f"http://{PREVIEW}"):
+        assert local.post("/api/v1/projects", json={}, headers={"origin": origin}).status_code == 403, origin
+    for site in ("same-site", "cross-site"):
+        refused = local.get("/api/v1/capabilities", headers={"sec-fetch-site": site})
+        assert refused.status_code == 403, site
+    assert hosted.get("/", headers={"sec-fetch-site": "cross-site"}).status_code == 200  # a followed link
+
+    policy = hosted.get("/").headers["content-security-policy"]
+    assert "wss://*.cloudshell.dev" in policy and "unsafe" not in policy and " wss: " not in policy
+    studio.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"), reason="needs a POSIX shell")
+def test_preview_terminal_needs_the_token_and_the_page_ticket(tmp_path):
+    studio = Studio(tmp_path / "projects", transport=ScriptedTransport())
+    app = create_app(studio, token=TOKEN, cloud_preview=True)
+    origin = {"origin": f"https://{PREVIEW}"}
+    preview_ws = f"wss://{PREVIEW}/api/v1/terminal/ws"
+
+    def refused(client, url, headers):
+        with pytest.raises(WebSocketDisconnect) as closed, client.websocket_connect(url, headers=headers) as socket:
+            socket.receive_text()
+        assert closed.value.code == 4403, (url, headers)
+
+    browser = TestClient(app, base_url=f"https://{PREVIEW}")
+    refused(browser, preview_ws, origin)
+    assert browser.get(f"/?token={TOKEN}", follow_redirects=False).status_code == 303
+    ticket = browser.get("/api/v1/capabilities").json()["socket_ticket"]
+    assert ticket and ticket != TOKEN
+    refused(browser, preview_ws, origin)  # the cookie alone, as another preview page would have it
+    refused(browser, f"{preview_ws}?ticket=wrong", origin)
+    refused(browser, f"{preview_ws}?ticket={ticket}", {"origin": "https://evil.example"})
+    refused(browser, f"{preview_ws}?ticket={ticket}", {**origin, "sec-fetch-site": "same-site"})
+    refused(TestClient(app, base_url=f"https://{PREVIEW}"), f"{preview_ws}?ticket={ticket}", origin)  # no token
+    with browser.websocket_connect(f"{preview_ws}?ticket={ticket}", headers=origin) as socket:
+        socket.send_json({"type": "input", "data": "echo up-$((2+3))\r"})
+        assert "up-5" in read_until(socket, "up-5\r\n")
+    studio.close()
+
+
+def test_a_named_proxy_origin_is_allowed_exactly(tmp_path):
+    studio = Studio(tmp_path / "projects", transport=ScriptedTransport())
+    for bad in ("dev.example.com", "ftp://dev.example.com", "https://*.example.com", "https://a.example.com/x",
+                "https://u@dev.example.com", "https://dev.example.com:port"):
+        with pytest.raises(ValueError):
+            create_app(studio, token=TOKEN, allow_origins=(bad,))
+    app = create_app(studio, token=TOKEN, allow_origins=("https://dev.example.com:8443/",))
+    token = {"x-polyfax-token": TOKEN}
+    proxied = TestClient(app, base_url="https://dev.example.com:8443", headers=token)
+    assert proxied.get("/api/v1/capabilities").status_code == 200
+    assert TestClient(app, base_url=f"https://{PREVIEW}", headers=token).get("/").status_code == 403
+    local = TestClient(app, base_url=BASE, headers=token)
+    for origin, expected in (("https://dev.example.com:8443", 200), ("https://dev.example.com", 403),
+                             ("http://dev.example.com:8443", 403), (f"https://{PREVIEW}", 403)):
+        assert local.get("/api/v1/capabilities", headers={"origin": origin}).status_code == expected, origin
+    assert "wss://dev.example.com:8443" in proxied.get("/").headers["content-security-policy"]
+    studio.close()

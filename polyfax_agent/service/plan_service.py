@@ -19,7 +19,8 @@ from pydantic import ValidationError
 
 from polyfax_agent.contracts.cbir_bridge import CbirBridge
 from polyfax_agent.control import service
-from polyfax_agent.control.deepseek_provider import Provider, Transport, estimate_tokens
+from polyfax_agent.control.credentials import KeyRing
+from polyfax_agent.control.deepseek_provider import DeepSeekTransport, Provider, Transport, estimate_tokens
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
 from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import PlannerService, _validate_directive, assumption_ids
@@ -47,8 +48,9 @@ proved or verified. Use plain Markdown without emoji."""
 
 class PlanService:
     def __init__(self, store: ProjectStore, broker: EventBroker, *, pricing: Pricing | None = None,
-                 transport: Transport | None = None):
+                 transport: Transport | None = None, keys: KeyRing | None = None):
         self.store, self.broker, self.pricing, self.transport = store, broker, pricing, transport
+        self.keys = keys or KeyRing()
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
 
@@ -58,10 +60,16 @@ class PlanService:
 
     # ---- plumbing ---------------------------------------------------------------------------------------
 
+    def model_transport(self) -> Transport | None:
+        """The injected transport, else one bound to the session key. None leaves the shell or .env key in charge."""
+        if self.transport is not None or not self.keys.session:
+            return self.transport
+        return DeepSeekTransport((self.pricing or Pricing.load()).base_url, api_key=self.keys.session)
+
     def provider(self, project_id: str, session_id: str) -> Provider:
         project = self.store.project(project_id)
         governor = BudgetGovernor(project.state_db(), session_id, "planner", PLANNER_DAILY_USD, self.pricing)
-        provider = Provider(governor, self.transport)
+        provider = Provider(governor, self.model_transport())
 
         def observe(phase: str, record: dict[str, Any]) -> None:
             text = f"Planner model call started ({record.get('label', '')})" if phase == "start" else (

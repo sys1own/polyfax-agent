@@ -2,6 +2,11 @@
 
 It listens on localhost, sends a strict Content-Security-Policy, refuses foreign Host and Origin headers, and
 asks for the per-launch access token on every API call, because one of those calls opens a shell.
+
+A hosted port preview (`cloud_preview`) or a named reverse proxy (`allow_origins`) widens the Host and Origin
+checks, only when the operator asks. The token stays required, and because the wider set includes addresses that
+other people can hold, such a server also refuses requests the browser marks as coming from another site and asks
+the terminal socket for a ticket that only this server's own page can read.
 """
 
 from __future__ import annotations
@@ -11,14 +16,14 @@ import codecs
 import json
 import secrets
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from polyfax_agent.schemas.errors import (
     BudgetExhausted,
@@ -39,12 +44,32 @@ STATIC = Path(__file__).resolve().parents[1] / "static"
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
        "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; "
        "frame-ancestors 'none'; form-action 'self'")
+# Hosted port previews that `--allow-cloud-preview` trusts: subdomains of these, never a look-alike suffix.
+PREVIEW_DOMAINS = ("cloudshell.dev", "colab.googleusercontent.com", "colab.dev")
 SECURITY_HEADERS = {
     "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin",
 }
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_UPLOAD = 2 * 1024 * 1024
+_KEY_PATH = "/api/v1/session/api-key"
+
+
+def _is_preview(hostname: str | None) -> bool:
+    return bool(hostname) and hostname.endswith(tuple(f".{domain}" for domain in PREVIEW_DOMAINS))
+
+
+def parse_origin(url: str) -> tuple[str, str]:
+    """(origin, hostname) of an `--allow-origin` value such as https://polyfax.example.com:8443."""
+    try:
+        parsed = urlsplit(url.strip())
+        _ = parsed.port  # raises on a port that is not a number
+    except ValueError as exc:
+        raise ValueError(f"not an origin: {url}") from exc
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or "*" in parsed.netloc or "@" in parsed.netloc \
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError(f"an allowed origin is http(s)://host[:port] with nothing after it, not {url}")
+    return f"{parsed.scheme}://{parsed.netloc.lower()}", parsed.hostname
 
 
 class _Body(BaseModel):
@@ -123,6 +148,11 @@ class ExportBody(_Body):
     mode: str
 
 
+class ApiKeyBody(_Body):
+    provider: Literal["deepseek"]
+    api_key: SecretStr
+
+
 def _status(exc: PolyfaxError) -> int:
     if isinstance(exc, (CardError, ServiceError, VaultError)):
         return exc.http_status
@@ -142,7 +172,22 @@ def _problem(status: int, code: str, message: str) -> JSONResponse:
                         headers=SECURITY_HEADERS)
 
 
-def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str] = LOCAL_HOSTS) -> FastAPI:
+def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str] = LOCAL_HOSTS,
+               cloud_preview: bool = False, allow_origins: tuple[str, ...] = ()) -> FastAPI:
+    named = [parse_origin(url) for url in allow_origins]
+    widened = cloud_preview or bool(named)
+    if widened and token is None:
+        raise ValueError("a preview or proxy address needs an access token")
+    origins = {origin for origin, _ in named}
+    trusted_hosts = hosts | {hostname for _, hostname in named}
+    socket_ticket = secrets.token_urlsafe(24) if widened else ""
+    wss = [f"wss://*.{domain}" for domain in PREVIEW_DOMAINS] if cloud_preview else []
+    wss += [f"wss://{origin.partition('://')[2]}" for origin in sorted(origins) if origin.startswith("https://")]
+    security_headers = dict(SECURITY_HEADERS)
+    if wss:
+        local = "ws://localhost:*"
+        security_headers["Content-Security-Policy"] = CSP.replace(local, " ".join([local, *wss]))
+
     app = FastAPI(title="Polyfax workspace", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.studio = studio
 
@@ -151,12 +196,27 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     def host_ok(header: str) -> bool:
         try:
-            return urlsplit("//" + header).hostname in hosts
+            name = urlsplit("//" + header).hostname
+        except ValueError:
+            return False
+        return name in trusted_hosts or (cloud_preview and _is_preview(name))
+
+    def origin_ok(origin: str | None, host: str) -> bool:
+        if origin is None:
+            return True
+        try:
+            parsed = urlsplit(origin)
+            if parsed.netloc == host or f"{parsed.scheme}://{parsed.netloc.lower()}" in origins:
+                return True
+            # A preview proxy may pass the request on under a local Host while Origin is the preview address.
+            return cloud_preview and parsed.scheme == "https" and _is_preview(parsed.hostname) \
+                and urlsplit("//" + host).hostname in LOCAL_HOSTS
         except ValueError:
             return False
 
-    def origin_ok(origin: str | None, host: str) -> bool:
-        return origin is None or urlsplit(origin).netloc == host
+    def same_site_ok(headers) -> bool:
+        """Another preview subdomain can be same-site, so cookies alone do not show which page is asking."""
+        return not widened or headers.get("sec-fetch-site", "same-origin") in ("same-origin", "none")
 
     def token_ok(cookies: dict[str, str], headers, port: int | None) -> bool:
         if token is None:
@@ -168,17 +228,19 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     async def guard(request: Request, call_next):
         host = request.headers.get("host", "")
         if not host_ok(host):
-            return _problem(403, "FOREIGN_HOST", "this server answers only to localhost")
-        if not origin_ok(request.headers.get("origin"), host):
+            return _problem(403, "FOREIGN_HOST", "this server answers only to localhost"
+                            if not widened else "this server does not answer to that address")
+        api = request.url.path.startswith("/api/")
+        if not origin_ok(request.headers.get("origin"), host) or (api and not same_site_ok(request.headers)):
             return _problem(403, "FOREIGN_ORIGIN", "cross-origin requests are refused")
-        if request.url.path.startswith("/api/") and \
+        if api and \
                 not token_ok(request.cookies, request.headers, request.url.port):
             return _problem(401, "TOKEN_REQUIRED", "open the link that `polyfax serve` printed")
         try:
             response = await call_next(request)
         except Exception as exc:  # never a bare traceback to the browser
             return _problem(500, "INTERNAL_ERROR", f"{type(exc).__name__}: {exc}"[:400])
-        for name, value in SECURITY_HEADERS.items():
+        for name, value in security_headers.items():
             response.headers[name] = value
         if request.url.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
@@ -189,7 +251,9 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         return _problem(_status(exc), getattr(exc, "code", type(exc).__name__), str(exc)[:1200])
 
     @app.exception_handler(RequestValidationError)
-    async def malformed(_: Request, exc: RequestValidationError):
+    async def malformed(request: Request, exc: RequestValidationError):
+        if request.url.path == _KEY_PATH:  # a validation message could repeat what was sent
+            return _problem(400, "MALFORMED_REQUEST", 'send {"provider": "deepseek", "api_key": "..."}')
         first = exc.errors()[0]
         return _problem(400, "MALFORMED_REQUEST", f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}")
 
@@ -216,7 +280,16 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.get("/api/v1/capabilities")
     def capabilities():
-        return studio.capabilities()
+        found = studio.capabilities()
+        return {**found, "socket_ticket": socket_ticket} if widened else found
+
+    @app.post(_KEY_PATH)
+    def set_api_key(body: ApiKeyBody):
+        return studio.set_api_key(body.api_key.get_secret_value())
+
+    @app.delete(_KEY_PATH)
+    def clear_api_key():
+        return studio.clear_api_key()
 
     @app.get("/api/v1/projects")
     def projects():
@@ -383,10 +456,15 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     # ---- terminal ---------------------------------------------------------------------------------------
 
     @app.websocket("/api/v1/terminal/ws")
-    async def terminal(socket: WebSocket, project_id: str = "", cols: int = 100, rows: int = 12) -> None:
+    async def terminal(socket: WebSocket, project_id: str = "", cols: int = 100, rows: int = 12,
+                       ticket: str = "") -> None:
         host = socket.headers.get("host", "")
-        if not (host_ok(host) and origin_ok(socket.headers.get("origin"), host)
-                and token_ok(socket.cookies, socket.headers, socket.url.port)):
+        # Browsers send no Sec-Fetch-Site on a socket. Only this page holds the ticket, and no page can set a
+        # header on a socket, so a client that sends the token header already knows the token.
+        ticket_ok = not widened or "x-polyfax-token" in socket.headers \
+            or secrets.compare_digest(ticket.encode(), socket_ticket.encode())
+        if not (host_ok(host) and origin_ok(socket.headers.get("origin"), host) and same_site_ok(socket.headers)
+                and ticket_ok and token_ok(socket.cookies, socket.headers, socket.url.port)):
             await socket.close(code=4403)
             return
         try:

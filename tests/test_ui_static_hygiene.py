@@ -157,3 +157,16 @@ def test_palette_rules():
 def test_scripts_parse():
     for script in SCRIPTS:
         subprocess.run(["node", "--check", str(script)], check=True, capture_output=True)
+
+
+def test_the_key_modal_is_masked_and_nothing_keeps_the_key_in_the_browser(page):
+    fields = {attrs["id"]: (tag, attrs) for tag, attrs in page.tags if attrs.get("id", "").startswith("key-")}
+    assert {"key-pill", "key-banner", "key-modal", "key-input", "key-save", "key-clear"} <= set(fields)
+    assert fields["key-modal"][0] == "dialog"
+    tag, attrs = fields["key-input"]
+    assert tag == "input" and attrs["type"] == "password" and attrs["autocomplete"] == "off" and "value" not in attrs
+    source = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert "Stored in server RAM for this session only; never written to disk." in source
+    script = (STATIC / "app.js").read_text(encoding="utf-8")
+    for sink in ("localStorage", "sessionStorage", "document.cookie", "indexedDB", "console."):
+        assert sink not in script, sink

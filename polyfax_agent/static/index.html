@@ -23,6 +23,7 @@
       <span class="airgap-pill" title="Chat and uploads stay in Plane 1. The builder in Plane 2 receives only the locked design.">Plane 1 Workspace <b>&#8869;</b> Plane 2 Clean-Room</span>
     </div>
     <div class="top-right">
+      <button type="button" id="key-pill" class="pill" title="DeepSeek API key" aria-haspopup="dialog">Key: &#8230;</button>
       <button type="button" id="toolchain-pill" class="pill" title="Open toolchain detail"><span class="dot" id="toolchain-dot"></span><span id="toolchain-text">Toolchain</span></button>
       <span class="spend num" id="spend-readout">Planner $0.0000 / $0.50 &#183; Run $0.0000</span>
       <button type="button" id="audit-pill" class="pill" title="Re-check the seals of the latest run">AUDIT: NO RUN</button>
@@ -158,6 +159,10 @@
 
       <form class="composer" id="composer" autocomplete="off">
         <div class="slash-menu" id="slash-menu" role="listbox" hidden></div>
+        <div class="key-banner" id="key-banner" role="status" hidden>
+          <span>No DeepSeek API key: prose planning and model-written units are unavailable.</span>
+          <button type="button" id="key-banner-open" class="link-btn" aria-haspopup="dialog">Add key</button>
+        </div>
         <div class="composer-top">
           <div class="segmented" id="composer-mode" role="radiogroup" aria-label="Composer mode">
             <button type="button" role="radio" aria-checked="true" data-compose="chat" class="active">Plan with Flash</button>
@@ -263,6 +268,23 @@
       </header>
       <dl id="vault-modal-facts" class="modal-facts"></dl>
       <pre class="code modal-spec" id="vault-modal-spec" tabindex="0"></pre>
+    </div>
+  </dialog>
+
+  <dialog id="key-modal" class="key-modal" aria-labelledby="key-modal-title">
+    <div class="modal-body">
+      <header class="modal-head">
+        <div><span class="micro-label">Model access</span><h2 id="key-modal-title">DeepSeek API key</h2></div>
+        <button type="button" id="key-close" class="ghost-btn">Close</button>
+      </header>
+      <p class="notice" id="key-state"></p>
+      <input type="password" id="key-input" class="well mono" autocomplete="off" spellcheck="false" aria-label="DeepSeek API key" aria-describedby="key-note" placeholder="Paste a DeepSeek API key">
+      <p class="notice" id="key-note">Stored in server RAM for this session only; never written to disk.</p>
+      <p class="notice warn" id="key-error" role="alert" hidden></p>
+      <div class="row end">
+        <button type="button" id="key-clear" class="ghost-btn">Clear Key</button>
+        <button type="button" id="key-save" class="primary-btn">Save for Session</button>
+      </div>
     </div>
   </dialog>
 

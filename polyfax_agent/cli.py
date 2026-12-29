@@ -13,7 +13,7 @@ from typing import Any
 import click
 from pydantic import ValidationError
 
-from polyfax_agent.control import service
+from polyfax_agent.control import credentials, service
 from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
@@ -203,6 +203,7 @@ def _approve(context: Context, session_id: str, blueprint: str | None, assumptio
 @click.pass_context
 def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
     """Plan with a fast model, build in an isolated plane, certify with deterministic gates."""
+    credentials.load_dotenv([Path.cwd()])
     ctx.obj = Context(project, pricing, ctx.obj)
 
 
@@ -419,19 +420,28 @@ def capabilities() -> None:
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8000, show_default=True, type=int)
 @click.option("--open", "open_browser", is_flag=True, help="Open the workspace in a browser.")
+@click.option("--allow-cloud-preview", is_flag=True,
+              help="Also answer to Cloud Shell and Colab port preview addresses. The token stays required.")
+@click.option("--allow-origin", "allow_origins", multiple=True, metavar="URL",
+              help="Also answer to this reverse proxy origin, such as https://dev.example.com (repeatable).")
 @click.pass_context
 def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | None, host: str, port: int,
-          open_browser: bool) -> None:
+          open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...]) -> None:
     """Run the local web workspace."""
     try:
         import uvicorn
 
         from polyfax_agent.service.studio import Studio
-        from polyfax_agent.web.app import LOCAL_HOSTS, create_app
+        from polyfax_agent.web.app import LOCAL_HOSTS, PREVIEW_DOMAINS, create_app, parse_origin
     except ImportError as exc:
         raise PreflightError(f"the web workspace needs its dependencies installed: {exc}") from exc
     if host not in LOCAL_HOSTS:
         click.echo(f"warning: binding to {host} exposes a shell to the network; use 127.0.0.1", err=True)
+    try:
+        proxies = [parse_origin(url)[0] for url in allow_origins]
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--allow-origin") from exc
+    credentials.load_dotenv([Path.cwd(), Path(projects_dir).resolve().parent])
     context = ctx.parent.obj
     studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
                     transport=context.transport)
@@ -440,11 +450,27 @@ def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | N
     url = f"http://{shown}:{port}/?token={token}"
     click.echo(f"Polyfax workspace: {url}")
     click.echo(f"Projects: {studio.store.root}")
+    key = studio.keys.status()
+    if key["configured"]:
+        click.echo(f"DeepSeek API key: configured (source: {'.env' if key['source'] == 'dotenv' else key['source']})")
+    else:
+        click.echo("DeepSeek API key: NOT SET (deterministic --design runs work; set DEEPSEEK_API_KEY or configure "
+                   "in UI for prose planning)")
+    if allow_cloud_preview:
+        names = ", ".join(f"*.{domain}" for domain in PREVIEW_DOMAINS)
+        click.echo(f"Cloud preview mode: also answering to {names}; the access token is still required")
+        preview = os.environ.get("WEB_HOST")  # Cloud Shell's preview address is https://PORT-WEB_HOST
+        if preview:
+            click.echo(f"Cloud Shell preview: https://{port}-{preview}/?token={token}")
+    if proxies:
+        click.echo(f"Also answering to: {', '.join(proxies)}")
     if open_browser:
         webbrowser.open(url)
     hosts = LOCAL_HOSTS | ({host} - {"0.0.0.0", "::"})
     try:
-        uvicorn.run(create_app(studio, token=token, hosts=hosts), host=host, port=port, log_level="warning")
+        app = create_app(studio, token=token, hosts=hosts, cloud_preview=allow_cloud_preview,
+                         allow_origins=allow_origins)
+        uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
         studio.close()
 
