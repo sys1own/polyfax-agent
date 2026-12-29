@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.resources
 import json
+import os
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,7 +20,8 @@ from polyfax_agent.schemas.errors import BudgetExhausted, IntegrityError, Prefli
 from polyfax_agent.storage.sealing import Tag, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
 
-PLANNER_DAILY_USD = 0.50
+PLANNER_DAILY_USD = 1.50
+PLANNER_CAP_ENV = "POLYFAX_PLANNER_DAILY_CAP_USD"
 RESERVE_FLOOR_USD = 0.04
 RESERVE_FRACTION = 0.10
 CLOSING_ROLES = frozenset({"role4_dual_critic"})
@@ -49,6 +51,21 @@ class Pricing:
         fresh = max(prompt_tokens - cached_tokens, 0)
         return (fresh * rate["input_usd_per_mtok"] + cached_tokens * rate["cached_input_usd_per_mtok"]
                 + completion_tokens * rate["output_usd_per_mtok"]) / 1_000_000
+
+
+def planner_daily_cap(explicit: float | None = None) -> float:
+    """The planner's allowance per UTC day: an explicit value, else POLYFAX_PLANNER_DAILY_CAP_USD, else the
+    default."""
+    raw = explicit if explicit is not None else os.environ.get(PLANNER_CAP_ENV)
+    if raw is None or raw == "":
+        return PLANNER_DAILY_USD
+    try:
+        cap = float(raw)
+    except ValueError as exc:
+        raise PreflightError(f"the planner daily cap must be a number of USD, not {raw!r}") from exc
+    if not 0 < cap <= 1000:
+        raise PreflightError(f"the planner daily cap must be above 0 and at most 1000 USD, not {raw}")
+    return cap
 
 
 def closing_reserve(cap_usd: float) -> float:
@@ -105,7 +122,7 @@ class BudgetGovernor:
 
     def _ceiling(self, role: str) -> float:
         if self.plane == "planner":
-            return min(PLANNER_DAILY_USD, self.cap_usd) if self.cap_usd else PLANNER_DAILY_USD
+            return self.cap_usd or PLANNER_DAILY_USD
         return self.cap_usd if role in CLOSING_ROLES else self.cap_usd - closing_reserve(self.cap_usd)
 
     def affordable_output(self, role: str, model: str, prompt_tokens: int, wanted: int) -> int:

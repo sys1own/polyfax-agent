@@ -20,8 +20,15 @@ from pydantic import ValidationError
 from polyfax_agent.contracts.cbir_bridge import CbirBridge
 from polyfax_agent.control import service
 from polyfax_agent.control.credentials import KeyRing
-from polyfax_agent.control.deepseek_provider import DeepSeekTransport, Provider, Transport, estimate_tokens
-from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
+from polyfax_agent.control.deepseek_provider import (
+    DeepSeekTransport,
+    Provider,
+    Transport,
+    estimate_tokens,
+    planner_model,
+    pulse_text,
+)
+from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import (
     PlannerService,
@@ -53,8 +60,12 @@ proved or verified. Use plain Markdown without emoji."""
 
 class PlanService:
     def __init__(self, store: ProjectStore, broker: EventBroker, *, pricing: Pricing | None = None,
-                 transport: Transport | None = None, keys: KeyRing | None = None):
+                 transport: Transport | None = None, keys: KeyRing | None = None, model: str | None = None,
+                 daily_cap_usd: float | None = None):
         self.store, self.broker, self.pricing, self.transport = store, broker, pricing, transport
+        self.model, self.daily_cap_usd = planner_model(model), planner_daily_cap(daily_cap_usd)
+        (pricing or Pricing.load()).cost(self.model, 0, 0, 0)  # an unpriced model is refused before any work
+        self.closing = threading.Event()  # set when the server stops: running planner calls are abandoned
         self.keys = keys or KeyRing()
         self._locks: dict[str, threading.Lock] = {}
         self._guard = threading.Lock()
@@ -73,29 +84,37 @@ class PlanService:
 
     def provider(self, project_id: str, session_id: str) -> Provider:
         project = self.store.project(project_id)
-        governor = BudgetGovernor(project.state_db(), session_id, "planner", PLANNER_DAILY_USD, self.pricing)
-        provider = Provider(governor, self.model_transport())
+        governor = BudgetGovernor(project.state_db(), session_id, "planner", self.daily_cap_usd, self.pricing)
+        provider = Provider(governor, self.model_transport(), planner=self.model)
+        provider.cancel_event = self.closing
 
         def observe(phase: str, record: dict[str, Any]) -> None:
-            text = f"Planner model call started ({record.get('label', '')})" if phase == "start" else (
-                f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
-                f"cached, {record['completion_tokens']} completion tokens, {record['usd']:.6f} USD")
+            text = f"Planner model call started ({record.get('label', '')}, {record.get('model', '')})" \
+                if phase == "start" else (
+                    f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
+                    f"cached, {record['completion_tokens']} completion tokens "
+                    f"({record['reasoning_tokens']} reasoning), {record['usd']:.6f} USD")
             if record.get("diagnostic"):
                 text += f". {record['diagnostic']}: cut off at the {record['max_tokens']} token output ceiling"
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})
 
-        provider.observer = observe
+        def pulse(label: str, stage: str, seconds: float) -> None:
+            # "heartbeat" rows replace one another in the log, and keep the event stream from going quiet.
+            self.broker.publish(project_id, session_id, "heartbeat", {"text": pulse_text(label, stage, seconds)})
+
+        provider.observer, provider.pulse = observe, pulse
         return provider
 
     def planner(self, project_id: str) -> PlannerService:
         project = self.store.project(project_id)
         return PlannerService(project.home, project.planner_db(),
-                              lambda session_id: self.provider(project_id, session_id), self.pricing)
+                              lambda session_id: self.provider(project_id, session_id), self.pricing,
+                              model=self.model, daily_cap_usd=self.daily_cap_usd)
 
     def planner_spent_today(self, project_id: str) -> float:
-        governor = BudgetGovernor(self.store.project(project_id).state_db(), "web", "planner", PLANNER_DAILY_USD,
+        governor = BudgetGovernor(self.store.project(project_id).state_db(), "web", "planner", self.daily_cap_usd,
                                   self.pricing)
-        return round(PLANNER_DAILY_USD - governor.available("planner"), 8)
+        return round(self.daily_cap_usd - governor.available("planner"), 8)
 
     def _say(self, project_id: str, role: str, session_id: str, payload: dict[str, Any]) -> None:
         db = self.store.project(project_id).planner_db()
@@ -254,14 +273,14 @@ class PlanService:
                 "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
                 "vault": used["vault_repos"], "direct": direct})
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
-                "text": "Planner request received; Flash is drafting the contract. Nothing is being built."})
+                "text": "Planner is drafting the contract. Nothing is being built."})
             try:
                 if refine:
                     card = planner.clarify(session_id, message, reference=reference, reference_report=used)
                 else:
                     repo = meta.get("repo")
                     card = planner.draft(
-                        message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_FLASH_PLANNER",
+                        message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER",
                         files=self._uploads(project_id), repo=Path(repo) if repo else None,
                         reference=reference, reference_report=used)
             except Exception as exc:
@@ -306,7 +325,7 @@ class PlanService:
                       direct: bool = False) -> dict[str, Any]:
         """A structured design supplied by the user: audited, no model involved."""
         card = self.planner(project_id).import_design(
-            self._validate(design), request, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_FLASH_PLANNER")
+            self._validate(design), request, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER")
         view = self.view(project_id, card)
         self.store.update(project_id, session_id=card.plan_session_id)
         self._say(project_id, "user", "", {"text": request or "Imported a structured design.", "files": [],
@@ -444,7 +463,7 @@ class PlanService:
     # ---- exploratory architecture note ------------------------------------------------------------------
 
     def refresh_spec(self, project_id: str, run_id: str) -> dict[str, Any]:
-        """Rewrite the unsealed ARCHITECTURE_SPEC.md with one metered Flash call."""
+        """Rewrite the unsealed ARCHITECTURE_SPEC.md with one metered call on the fast model."""
         run_dir = self.store.run_dir(project_id, run_id)
         self.store.require_intact(project_id, run_id)
         design = service.read_json(run_dir / "design.json")
@@ -455,7 +474,7 @@ class PlanService:
         user = (f"DESIGN\n{json.dumps({k: design[k] for k in ('title', 'summary', 'units', 'types')})[:9000]}\n"
                 f"CODE\n{code[:12000]}")
         provider = self.provider(project_id, record["session_id"])
-        reply = provider.call_json("planner", SPEC_PROTOCOL, user, label="plan:spec")
+        reply = provider.call_json("planner_note", SPEC_PROTOCOL, user, label="plan:spec")
         if not reply or not str(reply.get("markdown", "")).strip():
             raise PreflightError("the model returned no note; the file was left unchanged")
         banner = "> Unsealed and exploratory. Written by a model after the build; it certifies nothing.\n\n"

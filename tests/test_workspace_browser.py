@@ -427,7 +427,7 @@ const { base, token, project } = JSON.parse(process.argv[1]);
   await page.click('#approve-run');
   await page.waitForSelector('#run-card', { timeout: 120000 });
   out.weak = await read();
-  await page.locator('#run-card button', { hasText: 'Enrich Oracles with Flash' }).click();
+  await page.locator('#run-card button', { hasText: 'Enrich Oracles' }).click();
   const approve = page.locator('#approve-run', { hasText: 'Approve & Re-Verify' });
   await approve.waitFor({ timeout: 60000 });
   await page.waitForFunction(() => document.querySelector('#run-card').innerText.includes('Check the new cases'));
@@ -511,12 +511,12 @@ def test_a_weak_pack_offers_enrichment_instead_of_a_resume_that_keeps_nothing(tm
     with _listening(studio) as base:
         out = _browse(ENRICH, {"base": base, "token": TOKEN, "project": _planned(base, "Take from a count.")})
     weak = out["weak"]
-    assert weak["primary"] == ["Enrich Oracles with Flash"], weak
+    assert weak["primary"] == ["Enrich Oracles"], weak
     assert "Retry Build" in weak["buttons"] and weak["deck"] == "Retry"
     assert not any("Re-Buy" in label for label in weak["buttons"])
     assert "did not cover enough boundary/branch conditions for mutation gating" in weak["text"]
     enriched = out["enriched"]
     assert enriched["buttons"] == ["Open code", "Open dossier"] and enriched["deck"] is None, enriched
     assert "Oracle enrichment:" in out["chat"] and "new" in out["chat"]
-    assert "Enrich Oracles with Flash" not in out["done"]["buttons"]
+    assert "Enrich Oracles" not in out["done"]["buttons"]
     assert not out["errors"]

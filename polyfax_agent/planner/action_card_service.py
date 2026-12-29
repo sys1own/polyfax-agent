@@ -18,8 +18,15 @@ from pydantic import ValidationError
 from polyfax_agent.consistency.autospec_gate import COVERAGE_GAP, AuditOutcome, audit, numbers_in
 from polyfax_agent.consistency.blueprint_builder import Locked, lock_design, oracle_cases, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_gaps
-from polyfax_agent.control.deepseek_provider import FLASH, Provider, estimate_tokens
-from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
+from polyfax_agent.control.deepseek_provider import (
+    PLANNER_PRO_TOKENS,
+    PRO,
+    ROLE_MODEL,
+    Provider,
+    estimate_tokens,
+    planner_model,
+)
+from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
@@ -362,10 +369,13 @@ def _validate_directive(text: str) -> str:
 
 
 class PlannerService:
-    def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None):
+    def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None, *,
+                 model: str | None = None, daily_cap_usd: float | None = None):
         """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed."""
         self.project, self.db, self.provider_for = Path(project), db, provider_for
         self.pricing = pricing or Pricing.load()
+        self.planner_model = planner_model(model)
+        self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
 
     # ---- session state ----------------------------------------------------------------------------------
 
@@ -388,15 +398,26 @@ class PlannerService:
 
     # ---- model calls ------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _prefix(payload: dict[str, Any]) -> str:
+        """The session's documents, the same bytes in front of every call so the provider's cache can reuse them.
+
+        Nothing that varies from one call to the next belongs here: no time, no identifier, no stage."""
+        reference = payload.get("reference", "")
+        sections = {"WORKSPACE": payload.get("workspace", ""),
+                    REFERENCES: f"{REFERENCE_NOTE}\n{reference}" if reference else ""}
+        return "".join(f"## {k}\n{v.rstrip()}\n\n" for k, v in sections.items() if v)
+
     def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str]) -> dict[str, Any]:
         if self.provider_for is None:
             raise PreflightError("planning from prose needs a model provider")
         provider: Provider = self.provider_for(payload["session_id"])
-        user = f"MODE: {mode}\n" + "".join(f"\n## {k}\n{v}\n" for k, v in sections.items() if v)
-        allowed = context.INPUT_CAP_TOKENS + estimate_tokens(sections.get(REFERENCES, ""))
-        if estimate_tokens(PLANNER_PROTOCOL + user) > allowed:
+        prefix = self._prefix(payload)
+        asked = f"MODE: {mode}\n" + "".join(f"\n## {k}\n{v}\n" for k, v in sections.items() if v)
+        # The documents have pools of their own; what a call asks is bounded here.
+        if estimate_tokens(PLANNER_PROTOCOL + asked) > context.INPUT_CAP_TOKENS:
             raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
-        reply = provider.call_json("planner", PLANNER_PROTOCOL, user, label=f"plan:{mode.lower()}")
+        reply = provider.call_json("planner", PLANNER_PROTOCOL, prefix + asked, label=f"plan:{mode.lower()}")
         if reply is None:
             raise ProviderError("the planner did not return JSON")
         return reply
@@ -420,11 +441,9 @@ class PlannerService:
             cases += cases_from_reply(reply, set(batch), len(cases))
         return cases
 
-    def _draft_design(self, payload: dict[str, Any], workspace: str, mode: str, supplied_cases: list[dict],
+    def _draft_design(self, payload: dict[str, Any], mode: str, supplied_cases: list[dict],
                       supplied_tests: list[dict]) -> tuple[BuildSpec, AuditOutcome]:
         request = payload["request"]
-        reference = payload.get("reference", "")
-        reference = f"{REFERENCE_NOTE}\n{reference}" if reference else ""
         design: BuildSpec | None = None
         outcome: AuditOutcome | None = None
         contract_notes = case_notes = ""
@@ -436,7 +455,6 @@ class PlannerService:
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
                     "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
-                    "WORKSPACE": workspace, REFERENCES: reference,
                     "PREVIOUS DRAFT": self._contract_json(design) if design else "",
                     "PROBLEMS TO FIX": contract_notes})
                 try:
@@ -489,8 +507,7 @@ class PlannerService:
                     cases = kept + drawn if (redo or wanted) else []
             elif not supplied_tests:
                 reply = self._call(payload, "TESTS", {
-                    "REQUEST": request, "DESIGN": self._contract_json(design), "WORKSPACE": workspace,
-                    REFERENCES: reference,
+                    "REQUEST": request, "DESIGN": self._contract_json(design),
                     "PROBLEMS WITH THE PREVIOUS TESTS": case_notes})
                 tests = [{"path": str(t.get("path", "")), "content": str(t.get("content", "")),
                           "authority": "SPEC_DERIVED_PRE_IMPL"}
@@ -562,14 +579,20 @@ class PlannerService:
     # ---- cards ------------------------------------------------------------------------------------------
 
     def _projection(self, design: BuildSpec) -> dict[str, Any]:
+        """What building this card is projected to cost, at the builder's price, and what one more planner call
+        could cost at most, at the planner's."""
         llm = sum(not u.emitter_kind for u in design.units)
+        builder, planner = ROLE_MODEL["role3_compiler"], self.planner_model
 
-        def cost(calls: int, prompt: int, output: int) -> float:
-            return round(calls * self.pricing.cost(FLASH, prompt, 0, output), 5)
+        def cost(model: str, calls: int, prompt: int, output: int) -> float:
+            return round(calls * self.pricing.cost(model, prompt, 0, output), 5)
 
+        ceiling = PLANNER_PRO_TOKENS if planner == PRO else 4096
         return {"llm_units": llm, "deterministic_units": len(design.units) - llm,
-                "expected_usd": cost(2 * llm, 4000, 500), "worst_case_usd": cost(8 * llm, 9600, 4096),
-                "planner_daily_allowance_usd": PLANNER_DAILY_USD}
+                "builder_model": builder, "expected_usd": cost(builder, 2 * llm, 4000, 500),
+                "worst_case_usd": cost(builder, 8 * llm, 9600, 4096), "planner_model": planner,
+                "planner_call_worst_case_usd": cost(planner, 1, context.INPUT_CAP_TOKENS, ceiling),
+                "planner_daily_allowance_usd": self.daily_cap_usd}
 
     def _card(self, payload: dict[str, Any], state: str) -> ActionCard:
         design = BuildSpec.model_validate(payload["design"])
@@ -626,7 +649,7 @@ class PlannerService:
 
     # ---- public API -------------------------------------------------------------------------------------
 
-    def draft(self, request: str, entry_flow: EntryFlow = "INTERACTIVE_FLASH_PLANNER", *,
+    def draft(self, request: str, entry_flow: EntryFlow = "INTERACTIVE_PLANNER", *,
               files: list[Path] | None = None, repo: Path | None = None, examples: list[dict] | None = None,
               acceptance: list[dict] | None = None, reference: str = "",
               reference_report: dict[str, Any] | None = None) -> ActionCard:
@@ -645,8 +668,7 @@ class PlannerService:
                        ingest={"selected": selected, **slice_report}, examples=examples or [],
                        reference=reference, reference_report=reference_report or {},
                        acceptance=acceptance or [])
-        design, outcome = self._draft_design(payload, workspace, payload["mode"], payload["examples"],
-                                             payload["acceptance"])
+        design, outcome = self._draft_design(payload, payload["mode"], payload["examples"], payload["acceptance"])
         return self._settle(payload, design, outcome)
 
     def import_design(self, design: BuildSpec, request: str = "",
@@ -675,8 +697,8 @@ class PlannerService:
         payload["rounds"] = payload.get("rounds", 0) + 1
         payload["request"] += f"\nClarification: {answer}"
         self._save("STALE_EDITED", payload)
-        design, outcome = self._draft_design(payload, payload.get("workspace", ""), payload["mode"],
-                                             payload.get("examples", []), payload.get("acceptance", []))
+        design, outcome = self._draft_design(payload, payload["mode"], payload.get("examples", []),
+                                             payload.get("acceptance", []))
         return self._settle(payload, design, outcome)
 
     def edit(self, session_id: str, design: BuildSpec) -> ActionCard:

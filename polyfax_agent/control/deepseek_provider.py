@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -20,12 +21,22 @@ from polyfax_agent.schemas.errors import CallCancelled, PreflightError, Provider
 
 FLASH = "deepseek-flash"
 PRO = "deepseek-v4-pro"
+# "planner" is Plane 1 and can be chosen (see `planner_model`). The architecture note is read by a person, not
+# locked into a card, so it stays on the fast model.
 ROLE_MODEL = {
-    "planner": FLASH, "role1_architect": PRO, "role2_translator": FLASH, "role3_compiler": FLASH,
-    "role4_dual_critic": FLASH,
+    "planner": PRO, "planner_note": FLASH, "role1_architect": PRO, "role2_translator": FLASH,
+    "role3_compiler": FLASH, "role4_dual_critic": FLASH,
 }
+PLANNER_MODEL_ENV = "POLYFAX_PLANNER_MODEL"
 # A reply cut off at its output ceiling is asked for once more, with this much room if the budget covers it.
 TRUNCATION_RETRY_TOKENS = 8192
+# A reasoning planner spends output tokens on thought before it writes, so it gets far more room. It is given
+# less when the budget left cannot reserve that much, but never less than the floor: below it the call is refused.
+PLANNER_PRO_TOKENS = 16384
+PLANNER_PRO_RETRY_TOKENS = 24576
+PLANNER_PRO_FLOOR_TOKENS = 6144
+# How often a caller that asked for it hears that a model call is still running.
+PULSE_SECONDS = 10.0
 UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more concise."
 TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply again with one complete JSON "
                   "object and be compact: keep text short and case inputs small, and give only the distinct cases "
@@ -34,9 +45,20 @@ TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. R
 # comments reset it while a request is queued, hence the separate limit on one whole attempt.
 CONNECT_TIMEOUT_SECONDS = 15.0
 IDLE_READ_TIMEOUT_SECONDS = 120.0
-ATTEMPT_DEADLINE_SECONDS = 600.0
+ATTEMPT_DEADLINE_SECONDS = 900.0
 ATTEMPTS = 3
 log = logging.getLogger(__name__)
+
+
+def planner_model(explicit: str | None = None) -> str:
+    """The Plane 1 model: an explicit choice, else POLYFAX_PLANNER_MODEL, else the Pro model."""
+    return (explicit or os.environ.get(PLANNER_MODEL_ENV) or "").strip() or ROLE_MODEL["planner"]
+
+
+def pulse_text(label: str, stage: str, seconds: float) -> str:
+    """The line shown while a planner call is still running."""
+    what = "drafting locked oracles" if label in ("plan:cases", "plan:enrich") else stage
+    return f"Planner {what} ({label}, {seconds:.0f}s)..."
 
 
 def estimate_tokens(text: str) -> int:
@@ -51,6 +73,7 @@ class Completion:
     cached_tokens: int
     completion_tokens: int
     finish_reason: str = "stop"
+    reasoning_tokens: int = 0  # part of completion_tokens
 
 
 class Transport(Protocol):
@@ -81,8 +104,10 @@ class DeepSeekTransport:
                                     headers={"Authorization": f"Bearer {self._key}"})
 
     supports_cancel = True
+    supports_progress = True
 
-    def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None) -> Completion:
+    def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None,
+                 progress: Callable[[str], None] | None = None) -> Completion:
         """A streamed call, so a cancel closes the connection mid-generation and silence is noticed. Timeouts,
         disconnects, unreadable replies, 429 and 5xx are tried `ATTEMPTS` times; then it is a ProviderError."""
         cancel = cancel_event or threading.Event()
@@ -97,7 +122,7 @@ class DeepSeekTransport:
             try:
                 with self._client.stream("POST", "/chat/completions", json=streamed) as response:
                     if response.status_code == 200:
-                        done = _streamed_completion(response, cancel, deadline)
+                        done = _streamed_completion(response, cancel, deadline, progress)
                         if done is not None:
                             return done
                         problem = "incomplete stream" if time.monotonic() < deadline else \
@@ -122,10 +147,13 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
         raise CallCancelled("the operator stopped the run during a model call")
 
 
-def _streamed_completion(response: httpx.Response, cancel_event: threading.Event,
-                         deadline: float) -> Completion | None:
+def _streamed_completion(response: httpx.Response, cancel_event: threading.Event, deadline: float,
+                         progress: Callable[[str], None] | None = None) -> Completion | None:
     """Assemble server-sent chunks. None when the stream ended, or ran past `deadline`, before the reply and its
-    usage arrived."""
+    usage arrived.
+
+    Only `content` is the reply. A reasoning model streams `reasoning_content` first; it is never parsed, kept or
+    shown, and only tells the caller which of the two is under way."""
     parts: list[str] = []
     usage, finish = None, ""
     for line in response.iter_lines():
@@ -140,12 +168,16 @@ def _streamed_completion(response: httpx.Response, cancel_event: threading.Event
         chunk = json.loads(data)
         usage = chunk if chunk.get("usage") else usage
         for choice in chunk.get("choices") or []:
-            parts.append((choice.get("delta") or {}).get("content") or "")
+            delta = choice.get("delta") or {}
+            parts.append(delta.get("content") or "")
+            if progress and (delta.get("content") or delta.get("reasoning_content")):
+                progress("writing" if delta.get("content") else "reasoning")
             finish = choice.get("finish_reason") or finish
     if usage is None or not finish:
         return None
     prompt, cached, completion = parse_usage(usage)
-    return Completion("".join(parts), prompt, cached, completion, finish)
+    thought = (usage["usage"].get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+    return Completion("".join(parts), prompt, cached, completion, finish, int(thought))
 
 
 @dataclass(frozen=True)
@@ -162,41 +194,62 @@ class CallRecord:
     finish_reason: str = "stop"
     max_tokens: int = 0
     diagnostic: str = ""  # TRUNCATED_JSON: cut off at max_tokens, so it did not decode
+    reasoning_tokens: int = 0
 
 
 class Provider:
     """Budgeted JSON calls. The transport is the only part that touches the network."""
 
-    def __init__(self, governor: BudgetGovernor, transport: Transport | None = None):
+    def __init__(self, governor: BudgetGovernor, transport: Transport | None = None, *,
+                 planner: str | None = None):
         self.governor = governor
+        self.planner = planner_model(planner)
         self.transport = transport or DeepSeekTransport(Pricing.load().base_url if governor.pricing is None
                                                         else governor.pricing.base_url)
         self.calls: list[CallRecord] = []
         self.observer: Callable[[str, dict[str, Any]], None] | None = None
         self.cancel_event: threading.Event | None = None
+        # Called every `pulse_seconds` of a running call with (its label, "reasoning" | "writing", seconds so far).
+        self.pulse: Callable[[str, str, float], None] | None = None
+        self.pulse_seconds = PULSE_SECONDS
 
-    def _complete(self, payload: dict[str, Any]) -> Completion:
+    def model(self, role: str) -> str:
+        return self.planner if role == "planner" else ROLE_MODEL[role]
+
+    def _complete(self, payload: dict[str, Any], label: str = "") -> Completion:
         """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
         cancel = self.cancel_event
-        if cancel is None:
+        if cancel is None and self.pulse is None:
             return self.transport.complete(payload)
         outcome: list[tuple[bool, Any]] = []
         finished = threading.Event()
+        stage = ["reasoning" if payload["model"] == PRO else "writing"]
 
         def work() -> None:
             try:
-                if getattr(self.transport, "supports_cancel", False):
-                    outcome.append((True, self.transport.complete(payload, cancel)))
+                if getattr(self.transport, "supports_progress", False):
+                    done = self.transport.complete(payload, cancel, progress=lambda now: stage.__setitem__(0, now))
+                elif cancel is not None and getattr(self.transport, "supports_cancel", False):
+                    done = self.transport.complete(payload, cancel)
                 else:
-                    outcome.append((True, self.transport.complete(payload)))
+                    done = self.transport.complete(payload)
+                outcome.append((True, done))
             except BaseException as exc:  # handed to the calling thread
                 outcome.append((False, exc))
             finally:
                 finished.set()
 
+        started = time.monotonic()
+        due = started + self.pulse_seconds
         threading.Thread(target=work, name="polyfax-model-call", daemon=True).start()
         while not finished.wait(0.05):
             _raise_if_cancelled(cancel)
+            if self.pulse and time.monotonic() >= due:
+                due += self.pulse_seconds
+                try:
+                    self.pulse(label, stage[0], time.monotonic() - started)
+                except Exception:  # a progress line that cannot be written must not lose a paid call
+                    log.exception("could not report that a model call is still running")
         ok, value = outcome[0]
         if not ok:
             raise value
@@ -205,13 +258,20 @@ class Provider:
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
              prefix_digest: str = "") -> dict[str, Any] | None:
         """One JSON call. Returns None when the reply does not decode (costed, no credit)."""
-        model = ROLE_MODEL[role]
+        model = self.model(role)
         payload: dict[str, Any] = {
             "model": model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "response_format": {"type": "json_object"},
         }
-        if model == PRO:
+        estimated = estimate_tokens(system + user) + 64
+        if model == PRO and role == "planner":
+            # Full reasoning. The endpoint ignores a temperature while it thinks, so none is sent.
+            payload["thinking"] = {"type": "enabled"}
+            wanted = max(max_tokens, PLANNER_PRO_TOKENS)
+            room = self.governor.affordable_output(role, model, estimated, wanted)
+            max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it
+        elif model == PRO:
             max_tokens = max(max_tokens, 6144)
             payload["reasoning_effort"] = "low"
         else:
@@ -219,10 +279,10 @@ class Provider:
             payload["temperature"] = 0.0
         payload["max_tokens"] = max_tokens
         _raise_if_cancelled(self.cancel_event)
-        hold = self.governor.reserve(role, model, estimate_tokens(system + user) + 64, max_tokens)
-        self._observe("start", role=role, model=model, label=label)
+        hold = self.governor.reserve(role, model, estimated, max_tokens)
         try:
-            done = self._complete(payload)
+            self._observe("start", role=role, model=model, label=label)
+            done = self._complete(payload, label)
         except BaseException:
             self.governor.release(hold)
             raise
@@ -234,7 +294,7 @@ class Provider:
         cut_off = value is None and done.finish_reason == "length"
         self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, value is not None, label, prefix_digest, done.finish_reason, max_tokens,
-                                     "TRUNCATED_JSON" if cut_off else ""))
+                                     "TRUNCATED_JSON" if cut_off else "", done.reasoning_tokens))
         self._observe("done", **asdict(self.calls[-1]))
         return value
 
@@ -250,13 +310,16 @@ class Provider:
             if value is not None:
                 return value
             if self.calls[-1].diagnostic == "TRUNCATED_JSON":
-                cut = f"TRUNCATED_JSON: the {label or role} reply was cut off at {ceiling} output tokens"
+                used = self.calls[-1].max_tokens
+                cut = f"TRUNCATED_JSON: the {label or role} reply was cut off at {used} output tokens"
                 if raised:
                     raise ProviderError(f"{cut}, even when asked to be compact; ask for fewer or smaller units")
                 prompt = user + TRUNCATED_NOTE
+                larger = PLANNER_PRO_RETRY_TOKENS if role == "planner" and self.model(role) == PRO \
+                    else TRUNCATION_RETRY_TOKENS
                 ceiling = self.governor.affordable_output(
-                    role, ROLE_MODEL[role], estimate_tokens(system + prompt) + 64, TRUNCATION_RETRY_TOKENS)
-                if ceiling <= max_tokens:
+                    role, self.model(role), estimate_tokens(system + prompt) + 64, larger)
+                if ceiling <= used:
                     raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
                                         "reply; ask for fewer or smaller units")
                 raised = True

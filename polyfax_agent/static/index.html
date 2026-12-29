@@ -23,9 +23,10 @@
       <span class="airgap-pill" title="Chat and uploads stay in Plane 1. The builder in Plane 2 receives only the locked design.">Plane 1 Workspace <b>&#8869;</b> Plane 2 Clean-Room</span>
     </div>
     <div class="top-right">
+      <span class="pill model num" id="planner-model" title="Planner model">&#8230;</span>
       <button type="button" id="key-pill" class="pill" title="DeepSeek API key" aria-haspopup="dialog">Key: &#8230;</button>
       <button type="button" id="toolchain-pill" class="pill" title="Open toolchain detail"><span class="dot" id="toolchain-dot"></span><span id="toolchain-text">Toolchain</span></button>
-      <span class="spend num" id="spend-readout">Planner $0.0000 / $0.50 &#183; Run $0.0000</span>
+      <span class="spend num" id="spend-readout">Planner $0.0000 / $1.50 &#183; Run $0.0000</span>
       <button type="button" id="audit-pill" class="pill" title="Re-check the seals of the latest run">AUDIT: NO RUN</button>
       <button type="button" id="inspector-toggle" class="icon-btn" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM10 3v10" /></svg>
@@ -166,7 +167,7 @@
         </div>
         <div class="composer-top">
           <div class="segmented" id="composer-mode" role="radiogroup" aria-label="Composer mode">
-            <button type="button" role="radio" aria-checked="true" data-compose="chat" class="active">Plan with Flash</button>
+            <button type="button" role="radio" aria-checked="true" data-compose="chat" class="active">Planner</button>
             <button type="button" role="radio" aria-checked="false" data-compose="direct">Direct Builder</button>
             <button type="button" role="radio" aria-checked="false" data-compose="command">/Command</button>
           </div>
@@ -214,7 +215,7 @@
       <div class="tab-body" id="tab-spec" role="tabpanel" hidden>
         <div class="trust-wall">
           <div class="trust-banner"><strong>[UNSEALED &#183; EXPLORATORY]</strong> ARCHITECTURE_SPEC.md is a working note. It is not part of the certificate and may be edited freely.</div>
-          <button type="button" id="spec-refresh" class="ghost-btn" title="One metered Flash call">Generate / Refresh Spec (metered)</button>
+          <button type="button" id="spec-refresh" class="ghost-btn" title="One metered call on the fast model">Generate / Refresh Spec (metered)</button>
           <div class="doc" id="spec-doc"></div>
         </div>
       </div>

@@ -131,7 +131,7 @@ The problems it is built to reduce:
  ------------------                             --------------------------
  your request, files, repository                approved card only
         |                                              |
- Flash planner drafts a design                  cycle 0: skeleton with trap stubs
+ Planner drafts a design                        cycle 0: skeleton with trap stubs
         |                                              |
  five-stage audit (no model)        ==>         dependency waves, bottom-up
         |                          digest       each unit: compile, run, mutate, fuzz
@@ -142,6 +142,15 @@ The problems it is built to reduce:
 **Plane 1** reads your prose and files. Its output is an Action Card. Editing a card voids its digests, and there is no option that approves and runs in one step for a prose request.
 
 **Plane 2** receives only the approved design, the locked cases and the assumption list. Nothing from the planning chat reaches a build prompt. If the builder finds that the specification does not decide a behaviour, it stops with a checkpoint (exit 4). Your answer goes back through Plane 1 as a revised card, and `polyfax resume` continues without paying again for verified waves.
+
+The two planes use different model tiers:
+
+| Plane | Work | Default model |
+|---|---|---|
+| Plane 1, the planner | Contracts, locked cases, clarification, the contradiction check, revision cards and oracle enrichment | `deepseek-v4-pro`, with reasoning |
+| Plane 2, the builder | One function body at a time (`role3_compiler`) and its repairs | `deepseek-flash` |
+
+Contracts and locked cases decide what a build can certify, so the planner gets the stronger model; unit bodies are narrow and numerous, so the builder gets the fast one. Choose another planner model with `--planner-model` (on `serve`, `plan`, `run` and `resume`) or `POLYFAX_PLANNER_MODEL`, for example `deepseek-flash` to spend less. It must have a price in `pricing.json`. The workspace shows the active planner model in its top bar, and `GET /api/v1/capabilities` reports it as `planner_model`. The exploratory architecture note is always written by `deepseek-flash`.
 
 Each unit is produced by the cheapest reliable route:
 
@@ -266,7 +275,11 @@ export DEEPSEEK_API_KEY=your-key
 
 When neither variable is exported, `polyfax` reads them from a `.env` file in the current directory; `polyfax serve` also looks in the parent of `--projects-dir`. An exported variable is never overridden, and a `.env` key is not put into the environment of child processes. The workspace can also take a key for the running session (see Verifying your API key).
 
-Every request is streamed. It gives up on a connection after 15 seconds, on a silent reply after 120 seconds and on one attempt after 10 minutes, and tries three times before the build ends with a provider error. An attempt that fails after the model started writing may still be billed by the provider, and is not in Polyfax's ledger.
+Every request is streamed. It gives up on a connection after 15 seconds, on a silent reply after 120 seconds and on one attempt after 15 minutes, and tries three times before the build ends with a provider error. An attempt that fails after the model started writing may still be billed by the provider, and is not in Polyfax's ledger.
+
+A planner call on `deepseek-v4-pro` reasons before it answers, which can take minutes. The reasoning is not shown, stored or parsed; only the answer is. Its output ceiling is 16,384 tokens including the reasoning, raised once to 24,576 if the reply is cut off, and lowered (to no less than 6,144) when the daily allowance left cannot reserve that much. Every 10 seconds of a running call the log and the command line say so.
+
+Each planner request opens with the attached files and active repository maps, byte for byte the same in every call of a session, so the provider's prompt cache can bill the repeated part at the cached rate.
 
 Prices live in `polyfax_agent/pricing.json` and can be replaced with `--pricing FILE`.
 
@@ -342,13 +355,13 @@ The centre of the window is the planning chat. The composer has three modes.
 
 | Mode | What happens |
 |---|---|
-| Plan with Flash | A conversation that drafts an Action Card. It never builds. Up to three clarification chips appear when the request leaves something open. |
+| Planner | A conversation that drafts an Action Card. It never builds. Up to three clarification chips appear when the request leaves something open. |
 | Direct Builder | One planning pass. When defaults had to be inferred it stops at an amber assumptions card, before any build money is spent. |
 | /Command | Zero-token commands, listed below. |
 
 The **Action Card** sits inside the chat. It shows five audit badges (structure, bounds, solver, test cases, assumption list), the mode, languages and waves, the boundary contracts, the locked accepting and rejecting cases, an editable assumption list, a cost projection and a budget cap. Editing anything voids the card's digests and marks it `STALE_EDITED` until you press **Re-Audit Blueprint**. A build starts only when you press **Approve & Launch Builder**. A contradictory request shows a violet proof card with each conflicting set of clauses and no build. When the contradiction was read out of prose, one further model call first checks that the clauses are meant to hold together, so that ranges such as "cold up to 0, hot above 25" are not mistaken for one. When the planner drafts two sides of a language boundary that no value can satisfy, the difference goes back to it within the same bounded drafting rounds; the contradiction is dropped only if it answers that your request never stated those schemas and every name or value you did state is still there.
 
-If a run ends because the code passed every locked case and still did so after deliberate changes (`ORACLE_INADEQUACY`, `LOW_EFF_MUTATION_SCORE`), the cases are too weak, not the code. The run card then offers **Enrich Oracles with Flash**. The planner is told which units were weak and which kinds of change survived (for example `'<' -> '<='`), never the code, and drafts further cases. Locked cases are only added to: none is altered or removed, and the contract does not change. The enriched pack goes through the full audit on a new card with a new digest, and nothing is built until you press **Approve & Re-Verify**. Code already built is then checked against the new pack first, and a model is called again only for a unit that fails. Waves whose cases did not change are kept. The same step is `POST /api/v1/projects/{project_id}/enrich-oracles` (token required; optional body `{"run_id": "..."}`); the command line has no equivalent. Retrying without enriching is still possible and pays for the weak units again.
+If a run ends because the code passed every locked case and still did so after deliberate changes (`ORACLE_INADEQUACY`, `LOW_EFF_MUTATION_SCORE`), the cases are too weak, not the code. The run card then offers **Enrich Oracles**. The planner is told which units were weak and which kinds of change survived (for example `'<' -> '<='`), never the code, and drafts further cases. Locked cases are only added to: none is altered or removed, and the contract does not change. The enriched pack goes through the full audit on a new card with a new digest, and nothing is built until you press **Approve & Re-Verify**. Code already built is then checked against the new pack first, and a model is called again only for a unit that fails. Waves whose cases did not change are kept. The same step is `POST /api/v1/projects/{project_id}/enrich-oracles` (token required; optional body `{"run_id": "..."}`); the command line has no equivalent. Retrying without enriching is still possible and pays for the weak units again.
 
 The resume button reads **Resume (0 Re-Buy)** only when at least one wave was committed, and **Retry Build** otherwise.
 
@@ -357,7 +370,7 @@ If the builder stops on a behaviour the specification does not decide, an **Esca
 ### Around the chat
 
 - **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. The ID may be shortened to its first six or more characters, as the list shows it; a prefix that two projects share is refused. A message that starts with such a tag is looked up on disk first, and the tag itself is never sent to the planner. Text after it is sent only in Iterate mode, to the child project. Below it, the collapsible Workspace Context and Vault panel, described next.
-- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows. During a long model call or compile, one log row says how long it has been waiting. If the live stream stalls without closing, the page notices that the server has newer rows and fetches them with an ordinary request.
+- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows. A planner request is run beside the HTTP request that asked for it and collected with short requests, so a reverse proxy does not have to hold one open for the minutes it can take (`Prefer: respond-async` on the `/api/v1/plan/*` and enrichment endpoints; without it they answer in the same request). During a long model call or compile, one log row says how long it has been waiting. If the live stream stalls without closing, the page notices that the server has newer rows and fetches them with an ordinary request.
 - **A run that ends is shown as ended.** If a proxy drops the event stream, the page reconnects on its own, and while a build is running it also asks for the run's status every 8 seconds. Pause or Stop on a run that has already finished reloads it and says how it ended. A build that dies on an unexpected error is logged with its traceback in the server's terminal, recorded as `RUN_FAILED` and can be resumed if the builder had got as far as storing its design.
 
 ### Workspace context and the Context Vault
@@ -386,7 +399,7 @@ Budgets rise in a straight line inside each tier, so a bigger repository never g
 
 Each vault card shows the repository, commit, tier, compacted tokens against budget and compression ratio. **In Planner** mutes or restores it, **Preview** shows the stored map with its BLAKE3 digest, and **Remove** deletes it. The record beside each map is sealed too: an altered entry is shown as tampered, is not given to the planner, and can only be removed. An entry stored by a version that did not seal records is treated the same way but labelled as such; bundle the repository again. Bundling the same repository and branch again replaces its map. A vault holds up to 12 repositories.
 
-**What the planner sees.** Active maps go into Flash's prompt as background reference, sharing a pool of about 24,000 tokens; when they do not fit, longer maps are cut from the end. The builder never reads the vault: only the design on a card you approve crosses to it.
+**What the planner sees.** Active maps open the planner's prompt as background reference, sharing a pool of about 24,000 tokens; when they do not fit, longer maps are cut from the end. The builder never reads the vault: only the design on a card you approve crosses to it.
 
 **What is accepted.** Only public `https://github.com` addresses. Other hosts and schemes, embedded credentials, query strings and option-like names are refused. git runs without a shell, without your git configuration or credentials and without prompts, is stopped after 60 seconds, and a repository over 250 MB is refused. The map is screened before it is stored: temporary paths are removed, and strings shaped like secrets or home directory paths are masked. The clone needs network access from the computer running `polyfax serve`; the browser itself still talks only to that server.
 
@@ -431,7 +444,7 @@ Two options, both off by default, widen the address check for hosted environment
 
 With either one, the server also refuses API calls that the browser marks as coming from another site, asks the terminal socket for a ticket that only its own page can read, and lets the page open `wss:` connections to those addresses only. Use them only behind a proxy that authenticates you.
 
-Spending limits: the planner has its own daily allowance of 0.50 USD, each run has the cap you approve (kept across reloads and resumes), and `POLYFAX_WEB_MAX_RUN_USD` sets the largest cap the server accepts (2.00 USD by default).
+Spending limits: the planner has its own daily allowance of 1.50 USD, each run has the cap you approve (kept across reloads and resumes), and `POLYFAX_WEB_MAX_RUN_USD` sets the largest cap the server accepts (2.00 USD by default).
 
 ---
 
@@ -441,14 +454,14 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 
 | Command | What it does |
 |---|---|
-| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--json`. |
-| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (default 0.5 USD), `--hidden-cases`, `--json`. |
-| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (keeps or raises the cap; a lower value is refused), `--json`. |
+| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--planner-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (default 0.5 USD), `--hidden-cases`, `--planner-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (keeps or raises the cap; a lower value is refused), `--planner-model`, `--planner-daily-cap`, `--json`. |
 | `polyfax audit TARGET` | Check every seal of a run (id or directory). Exit 0 or 6. |
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
-| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`. |
+| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`, `--planner-model`, `--planner-daily-cap`. |
 | `polyfax setup-tools` | Find the build tools and install the missing ones. Options: `--check-only`, `--no-system`. Exit 0 or 7. |
 | `polyfax capabilities` | Report languages, emitters, detected tools, sandbox backend and exit codes as JSON. |
 
@@ -472,7 +485,7 @@ polyfax run --session SESSION --approve-blueprint DIGEST --approve-assumptions D
 
 ### Cost control
 
-The build cap is stored with the run and survives resume. A closing reserve (the larger of 0.04 USD and 10%) is held back for the final checks. Planning has its own allowance of 0.50 USD per UTC day.
+The build cap is stored with the run and survives resume. A closing reserve (the larger of 0.04 USD and 10%) is held back for the final checks. Planning has its own allowance, 1.50 USD per UTC day and project by default (`--planner-daily-cap` or `POLYFAX_PLANNER_DAILY_CAP_USD`). Before each call the worst case (no cache reuse, full output ceiling) is reserved; afterwards it is settled to real usage, with cached input at the cached rate. A call that would cross the allowance is refused before anything is sent.
 
 ---
 
@@ -503,7 +516,7 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 - Seals are digests without a secret key. They expose any edit that does not also recompute them, but someone who can write to the whole project directory can reseal it consistently.
 - A leak scan cannot know every secret. It looks for key and token shapes, secret-named assignments (quoted, or bare in `.env` style) and host paths.
 - The terminal removes credential variables but is not a sandbox.
-- A vaulted repository map is text written by strangers that enters the planner's prompt. The prompt tells Flash not to follow instructions in it, which cannot be guaranteed: read the card before approving it. The maps are context, not verified facts about the repository.
+- A vaulted repository map is text written by strangers that enters the planner's prompt. The prompt tells the planner not to follow instructions in it, which cannot be guaranteed: read the card before approving it. The maps are context, not verified facts about the repository.
 - There is no gVisor or container launcher and no Windows support.
 - Running under `HOST_SCRUBBED_RLIMIT` does not lower the tier. Check the backend recorded in the dossier.
 

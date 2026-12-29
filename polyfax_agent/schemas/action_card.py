@@ -6,7 +6,9 @@ from typing import Any, Literal
 
 from polyfax_agent.schemas.blueprint import Frozen
 
-EntryFlow = Literal["INTERACTIVE_FLASH_PLANNER", "DIRECT_TO_BUILDER", "ESCALATION_REVISION", "ORACLE_ENRICHMENT"]
+# "INTERACTIVE_FLASH_PLANNER" is the earlier name of "INTERACTIVE_PLANNER"; saved sessions still carry it.
+EntryFlow = Literal["INTERACTIVE_PLANNER", "INTERACTIVE_FLASH_PLANNER", "DIRECT_TO_BUILDER", "ESCALATION_REVISION",
+                    "ORACLE_ENRICHMENT"]
 CardState = Literal[
     "DRAFTING", "NEEDS_CLARIFICATION", "READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL",
     "STALE_EDITED", "LOCKED_DISPATCHED", "INFEASIBLE", "REFUSED",

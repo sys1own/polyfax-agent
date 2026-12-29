@@ -14,11 +14,11 @@ import click
 from pydantic import ValidationError
 
 from polyfax_agent.control import credentials, service
-from polyfax_agent.control.deepseek_provider import Provider
+from polyfax_agent.control.deepseek_provider import Provider, planner_model, pulse_text
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.export import packager
-from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
+from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
 from polyfax_agent.planner.action_card_service import Approval, PlannerService, assumption_ids
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
@@ -35,14 +35,33 @@ class Context:
         self.project = service.Project(Path(project))
         self.pricing = Pricing.load(pricing)
         self.transport = transport
+        self.model: str | None = None
+        self.daily_cap_usd: float | None = None
+
+    def plan_with(self, model: str | None, daily_cap_usd: float | None) -> None:
+        """The planner model and daily allowance for this command; None leaves the environment or default."""
+        self.model, self.daily_cap_usd = planner_model(model), planner_daily_cap(daily_cap_usd)
+        self.pricing.cost(self.model, 0, 0, 0)  # an unpriced model is refused before any work
 
     def planner(self) -> PlannerService:
-        def provider_for(session_id: str) -> Provider:
-            governor = BudgetGovernor(self.project.state_db(), session_id, "planner", PLANNER_DAILY_USD,
-                                      self.pricing)
-            return Provider(governor, self.transport)
+        model, cap = planner_model(self.model), planner_daily_cap(self.daily_cap_usd)
 
-        return PlannerService(self.project.home, self.project.planner_db(), provider_for, self.pricing)
+        def provider_for(session_id: str) -> Provider:
+            governor = BudgetGovernor(self.project.state_db(), session_id, "planner", cap, self.pricing)
+            provider = Provider(governor, self.transport, planner=model)
+            provider.pulse = lambda label, stage, seconds: click.echo(pulse_text(label, stage, seconds), err=True)
+            return provider
+
+        return PlannerService(self.project.home, self.project.planner_db(), provider_for, self.pricing,
+                              model=model, daily_cap_usd=cap)
+
+
+def _planner_options(command):
+    command = click.option("--planner-daily-cap", type=float, metavar="USD",
+                           help="Planner spend allowed per UTC day. Default: POLYFAX_PLANNER_DAILY_CAP_USD, "
+                                "else 1.50.")(command)
+    return click.option("--planner-model", metavar="MODEL",
+                        help="Model the planner uses. Default: POLYFAX_PLANNER_MODEL, else deepseek-v4-pro.")(command)
 
 
 def _examples(path: str | None) -> list[dict[str, Any]]:
@@ -130,7 +149,10 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
     for found in card.autospec_audit.get("contradictions", []):
         click.echo(f"  contradiction [{found['backend']}]: {', '.join(found['clause_ids'])}")
     cost = card.cost_projection
-    click.echo(f"  projected builder cost: {cost['expected_usd']} USD expected, {cost['worst_case_usd']} USD worst")
+    click.echo(f"  projected builder cost ({cost['builder_model']}): {cost['expected_usd']} USD expected, "
+               f"{cost['worst_case_usd']} USD worst")
+    click.echo(f"  planner {cost['planner_model']}: at most {cost['planner_call_worst_case_usd']} USD per call, "
+               f"{cost['planner_daily_allowance_usd']:.2f} USD per UTC day")
     if card.blueprint_digest:
         click.echo(f"  blueprint_digest   {card.blueprint_digest}")
         click.echo(f"  assumptions_digest {card.assumptions_digest}")
@@ -203,7 +225,7 @@ def _approve(context: Context, session_id: str, blueprint: str | None, assumptio
 @click.version_option(package_name="polyfax-agent")
 @click.pass_context
 def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
-    """Plan with a fast model, build in an isolated plane, certify with deterministic gates."""
+    """Plan with a reasoning model, build in an isolated plane, certify with deterministic gates."""
     credentials.load_dotenv([Path.cwd()])
     ctx.obj = Context(project, pricing, ctx.obj)
 
@@ -219,10 +241,12 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @click.option("--examples", type=click.Path(exists=True), help="Your own ok/nok cases (JSON list).")
 @click.option("--acceptance-test", "acceptance", multiple=True, help="DEST=FILE test for a repository patch.")
 @click.option("--json", "as_json", is_flag=True)
+@_planner_options
 @click.pass_obj
 def plan(context: Context, request, session, answer, edit_file, design_file, files, repo, examples, acceptance,
-         as_json) -> None:
+         as_json, planner_model, planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
+    context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
     if session and answer:
         card = planner.clarify(session, answer)
@@ -232,7 +256,7 @@ def plan(context: Context, request, session, answer, edit_file, design_file, fil
     elif session:
         card = planner.card(session)
     elif design_file:
-        card = planner.import_design(_load_design(design_file), request or "", "INTERACTIVE_FLASH_PLANNER")
+        card = planner.import_design(_load_design(design_file), request or "", "INTERACTIVE_PLANNER")
     elif request:
         card = planner.draft(request, files=[Path(f) for f in files], repo=Path(repo) if repo else None,
                              examples=_examples(examples), acceptance=_acceptance(acceptance))
@@ -264,10 +288,13 @@ def plan(context: Context, request, session, answer, edit_file, design_file, fil
 @click.option("--budget", type=float, default=DEFAULT_BUDGET, show_default=True, help="Builder cap in USD.")
 @click.option("--hidden-cases", type=click.Path(exists=True), help="Host-only checks, never shown to a model.")
 @click.option("--json", "as_json", is_flag=True)
+@_planner_options
 @click.pass_obj
 def run(context: Context, request, session, design_file, files, repo, examples, acceptance, approve_blueprint,
-        approve_assumptions, approved, approve_all, budget, hidden_cases, as_json) -> None:
+        approve_assumptions, approved, approve_all, budget, hidden_cases, as_json, planner_model,
+        planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
+    context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
     hidden = _hidden_cases(hidden_cases)
     if session and (approve_blueprint or approve_assumptions):
@@ -310,10 +337,12 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
 @click.option("--approve-all", is_flag=True)
 @click.option("--budget", type=float, help="Raise the persisted cap. A lower value is refused.")
 @click.option("--json", "as_json", is_flag=True)
+@_planner_options
 @click.pass_obj
 def resume(context: Context, run_id, answer, approve_blueprint, approve_assumptions, approved, approve_all, budget,
-           as_json) -> None:
+           as_json, planner_model, planner_daily_cap) -> None:
     """Continue a checkpointed run without paying again for verified waves."""
+    context.plan_with(planner_model, planner_daily_cap)
     run_dir = context.project.resolve_run(run_id)
     audit_run(run_dir)
     record = service.read_json(run_dir / "run.json")
@@ -446,9 +475,11 @@ def capabilities() -> None:
 @click.option("--allow-origin", "allow_origins", multiple=True, metavar="URL",
               help="Also answer to this reverse proxy origin, such as https://dev.example.com (repeatable).")
 @click.option("--auto-setup", is_flag=True, help="Run `setup-tools` before the server starts.")
+@_planner_options
 @click.pass_context
 def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | None, host: str, port: int,
-          open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...], auto_setup: bool) -> None:
+          open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...], auto_setup: bool,
+          planner_model: str | None, planner_daily_cap: float | None) -> None:
     """Run the local web workspace."""
     try:
         import uvicorn
@@ -476,12 +507,14 @@ def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | N
             click.echo("warning: required tools are missing; builds that need them will fail", err=True)
     context = ctx.parent.obj
     studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
-                    transport=context.transport)
+                    transport=context.transport, planner_model=planner_model,
+                    planner_daily_cap_usd=planner_daily_cap)
     token = os.environ.get("POLYFAX_WEB_TOKEN") or secrets.token_urlsafe(24)
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
     url = f"http://{shown}:{port}/?token={token}"
     click.echo(f"Polyfax workspace: {url}")
     click.echo(f"Projects: {studio.store.root}")
+    click.echo(f"Planner model: {studio.plans.model} (daily cap {studio.plans.daily_cap_usd:.2f} USD per project)")
     key = studio.keys.status()
     if key["configured"]:
         click.echo(f"DeepSeek API key: configured (source: {'.env' if key['source'] == 'dotenv' else key['source']})")

@@ -32,7 +32,7 @@ class ScriptedTransport:
         if user.startswith("ANALYSE"):
             mode, key = "ANALYSE", re.search(r"name=(\w+)", user).group(1)
         else:
-            mode = re.match(r"MODE: (\w+)", user).group(1)
+            mode = re.search(r"^MODE: (\w+)", user, re.M).group(1)  # documents come first
             found = re.search(r"^TARGET .*?(?:name|file)=([\w./-]+)", user, re.M)
             key = found.group(1) if found else "planner"
         self.seen.append((mode, key))

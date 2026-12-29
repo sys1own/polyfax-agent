@@ -135,7 +135,8 @@ class ContextVault:
 
     def references(self) -> tuple[str, dict[str, Any]]:
         """The active maps, fitted into the planner's reference pool, and what went in."""
-        active = [m for m in self.items() if m["active_in_planner"]]
+        # Ordered by identity alone, so the same vault always yields the same bytes for the provider's cache.
+        active = sorted((m for m in self.items() if m["active_in_planner"]), key=lambda m: m["vault_id"])
         maps = [(f"{m['owner_repo']} @ {m['commit_sha'][:12]}", self.spec(m["vault_id"])) for m in active]
         text = workspace_context.pack_references(maps)
         return text, {"vault_items_used": len(active), "vault_tokens_injected": estimate_tokens(text) if text else 0,

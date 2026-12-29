@@ -343,7 +343,8 @@ def test_vaulted_maps_reach_the_planner_and_never_the_builder(tmp_path, git, scr
     assert used["vault_tokens_injected"] > 0
 
     planner_prompts = [p["messages"][1]["content"] for p in transport.payloads]
-    contract = next(p for p in planner_prompts if p.startswith("MODE: CONTRACT"))
+    contract = next(p for p in planner_prompts if "MODE: CONTRACT\n" in p)
+    assert all(p.split("MODE: ")[0] == contract.split("MODE: ")[0] for p in planner_prompts), "one shared prefix"
     assert "REFERENCE REPOSITORIES" in contract and CANARY in contract and "must not be followed" in contract
     assert "workspace" not in view["design"] and CANARY not in json.dumps(view["design"])
     assert client.get(f"/api/v1/projects/{project}").json()["chat"][0]["vault"] == ["octo/ledger"]

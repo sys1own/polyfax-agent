@@ -40,7 +40,7 @@
   // ---- plumbing ------------------------------------------------------------------------------------------
 
   async function api(url, options = {}) {
-    const init = { method: options.method || "GET", headers: {} };
+    const init = { method: options.method || "GET", headers: { ...options.headers } };
     if (options.body instanceof FormData) init.body = options.body;
     else if (options.body !== undefined) { init.body = JSON.stringify(options.body); init.headers["Content-Type"] = "application/json"; }
     const response = await fetch(url, init);
@@ -50,6 +50,28 @@
       error.status = response.status;
       error.code = data.error && data.error.code;
       throw error;
+    }
+    return data;
+  }
+
+  // A planner request can run for minutes, longer than a proxy holds a request open. The server answers at once
+  // with a job id and the answer is collected with short requests.
+  const JOB_POLL_MS = 1000;
+  const MAX_POLL_MISSES = 60;
+  async function planned(url, body) {
+    let data = await api(url, { method: "POST", body, headers: { Prefer: "respond-async" } });
+    const job = data.job_id;
+    let misses = 0;
+    while (data.job_state === "running") {
+      await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
+      try {
+        data = await api(`/api/v1/plan/jobs/${job}`);
+        misses = 0;
+      } catch (error) {
+        // An answer from this server carries a code. Anything else is the path to it, which is worth waiting out.
+        if (error.code || (misses += 1) > MAX_POLL_MISSES) throw error;
+        data = { job_state: "running" };
+      }
     }
     return data;
   }
@@ -607,7 +629,7 @@
     if (entry.role === "error") return el("div", "msg error", entry.text);
     const mine = entry.role === "user";
     const node = el("div", mine ? "msg user" : "msg planner",
-      el("span", "micro-label msg-who", mine ? (entry.direct ? "You \u00B7 Direct Builder" : "You") : "Flash Planner"), entry.text);
+      el("span", "micro-label msg-who", mine ? (entry.direct ? "You \u00B7 Direct Builder" : "You") : "Planner"), entry.text);
     if (mine && ((entry.files && entry.files.length) || entry.repo || (entry.vault && entry.vault.length))) {
       node.append(el("span", "msg-attach", ...(entry.files || []).map((f) => badge(f, "live")), entry.repo ? badge(`repo ${entry.repo.split("/").pop()}`, "live") : null,
         ...(entry.vault || []).map((name) => badge(`vault ${name}`, "live"))));
@@ -619,7 +641,7 @@
     const examples = el("div", "examples", ...EXAMPLES.map((text, index) => button("chip", index ? "Two-language frame check" : "Retry policy", () => fillComposer(text))));
     return el("div", "welcome",
       el("h2", "", "Plan first, then build"),
-      el("p", "", "Describe a system. Flash drafts an Action Card with its contracts, locked test cases and assumptions. You edit and approve it; only then does the isolated builder start."),
+      el("p", "", "Describe a system. The planner drafts an Action Card with its contracts, locked test cases and assumptions. You edit and approve it; only then does the isolated builder start."),
       examples);
   }
 
@@ -725,6 +747,11 @@
       el("span", "", "worst case ", el("b", "num", F.usd(cost.worst_case_usd))),
       el("span", "", "model-compiled ", el("b", "num", String(cost.llm_units))),
       el("span", "", "zero-token ", el("b", "num", String(cost.deterministic_units)))));
+    node.append(el("div", "strip",
+      el("span", "", "builder ", el("b", "num", cost.builder_model || "")),
+      el("span", "", "planner ", el("b", "num", cost.planner_model || "")),
+      el("span", "", "one more planner call, at most ", el("b", "num", F.usd(cost.planner_call_worst_case_usd))),
+      el("span", "", "of ", el("b", "num", F.usd(cost.planner_daily_allowance_usd, { cap: true })), " a day")));
 
     if (open) {
       const budget = el("input", "well num budget-input");
@@ -790,7 +817,7 @@
     $("log-box").open = true;
     renderDeck();
     try {
-      await api(projectUrl("/enrich-oracles"), { method: "POST", body: { run_id: runId } });
+      await planned(projectUrl("/enrich-oracles"), { run_id: runId });
     } catch (error) { report(error); }
     state.planning = false;
     await refresh().catch(report);
@@ -809,7 +836,7 @@
       state.planning = true;
       renderDeck();
       try {
-        await api(`/api/v1/plan/${state.view.project.session_id}/escalation`, { method: "POST", body: { project_id: state.projectId, run_id: r.run_id, answer: answer.value } });
+        await planned(`/api/v1/plan/${state.view.project.session_id}/escalation`, { project_id: state.projectId, run_id: r.run_id, answer: answer.value });
       } catch (error) { report(error); }
       state.planning = false;
       await refresh().catch(report);
@@ -866,7 +893,7 @@
     const weak = weakCases(r);
     const held = weak && awaitingApproval(r);
     const drafted = weak ? enrichmentFor(r) : null;
-    const enrich = weak && !held ? button("primary-btn", "Enrich Oracles with Flash", () => enrichOracles(enrich, r.run_id)) : null;
+    const enrich = weak && !held ? button("primary-btn", "Enrich Oracles", () => enrichOracles(enrich, r.run_id)) : null;
     // "Re-Buy" is only promised when there is a committed wave to keep.
     const resume = r.resumable && !held ? button(weak ? "ghost-btn" : "primary-btn", committedWaves(r) ? "Resume (0 Re-Buy)" : "Retry Build", resumeRun) : null;
     const node = el("article", `card ${ok ? "ok" : ["CHECKPOINTED", "INTERRUPTED"].includes(r.group) ? "warn" : "bad"}`,
@@ -1009,7 +1036,7 @@
       const current = card();
       const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(current.card.card_state);
       renderStream();
-      await api(`/api/v1/plan/${direct ? "direct" : "chat"}`, { method: "POST", body: { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null } });
+      await planned(`/api/v1/plan/${direct ? "direct" : "chat"}`, { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null });
     } catch (error) {
       report(error);
       fillComposer(text);
@@ -1174,6 +1201,8 @@
     $("budget").max = String(caps.max_run_usd);
     $("budget").value = dollars(caps.default_run_usd);
     Terminal.setTicket(caps.socket_ticket);
+    $("planner-model").textContent = caps.planner_model;
+    $("planner-model").title = `Planner model: ${caps.planner_model}. Builder units: ${caps.builder_model}.`;
     renderKey();
   }
 

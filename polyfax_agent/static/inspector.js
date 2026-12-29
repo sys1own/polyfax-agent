@@ -414,7 +414,7 @@
     });
     $("spec-refresh").addEventListener("click", async () => {
       $("spec-refresh").disabled = true;
-      ctx.note("Requesting an architecture note from Flash (metered against the planner allowance).");
+      ctx.note("Requesting an architecture note from the fast model (metered against the planner allowance).");
       try { await ctx.api(`${ctx.runUrl()}/spec`, { method: "POST" }); } catch (error) { ctx.note(error.message); }
       // A full refresh either way: a call that returned no usable note was still metered.
       try { await ctx.refresh(); render(); } catch (error) { ctx.note(error.message); }

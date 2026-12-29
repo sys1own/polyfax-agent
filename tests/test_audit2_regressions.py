@@ -16,7 +16,7 @@ from test_planner_airgap import CORE, planner_replies, raw_cases, service
 
 from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.control import service as control_service
-from polyfax_agent.control.deepseek_provider import Completion, DeepSeekTransport, Provider
+from polyfax_agent.control.deepseek_provider import FLASH, Completion, DeepSeekTransport, Provider
 from polyfax_agent.governance.budget import BudgetGovernor
 from polyfax_agent.planner.action_card_service import assumption_ids
 from polyfax_agent.schemas.design import BuildSpec
@@ -207,7 +207,8 @@ class Truncating(ScriptedTransport):
 
 def _asked(tmp_path, transport, cap=0.5):
     db = StateDB(tmp_path / "ledger.sqlite")
-    return db, Provider(BudgetGovernor(db, "plan_x", "planner", cap), transport)
+    # The fast model's ceilings; the reasoning model's are covered in test_planner_model.py.
+    return db, Provider(BudgetGovernor(db, "plan_x", "planner", cap), transport, planner=FLASH)
 
 
 def _dangling(db):

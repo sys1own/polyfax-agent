@@ -15,6 +15,7 @@ import asyncio
 import codecs
 import json
 import secrets
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -53,6 +54,7 @@ SECURITY_HEADERS = {
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_UPLOAD = 2 * 1024 * 1024
 _KEY_PATH = "/api/v1/session/api-key"
+JOB_WAIT_SECONDS = 2.0  # how long one poll of a planner job waits before answering "still running"
 
 
 def _is_preview(hostname: str | None) -> bool:
@@ -358,13 +360,35 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     # ---- planning (never builds) ------------------------------------------------------------------------
 
+    def running(job_id: str) -> JSONResponse:
+        return JSONResponse({"job_id": job_id, "job_state": "running"}, status_code=202)
+
+    def planned(request: Request, work: Callable[[], Any]):
+        """Answer in this request, or, when the caller asks with `Prefer: respond-async`, hand back a job."""
+        if "respond-async" not in request.headers.get("prefer", ""):
+            return work()
+        return running(studio.jobs.start(work))
+
+    @app.get("/api/v1/plan/jobs/{job_id}")
+    def plan_job(job_id: str):
+        job = studio.jobs.get(job_id)
+        if job is None:
+            return _problem(404, "UNKNOWN_JOB", "that planner request is not known to this server")
+        if not job.finished.wait(JOB_WAIT_SECONDS):
+            return running(job_id)
+        if job.error is not None:
+            raise job.error  # the same answer the request itself would have given
+        return job.result
+
     @app.post("/api/v1/plan/chat")
-    def chat(body: TurnBody):
-        return studio.plans.turn(body.project_id, body.message, session_id=body.session_id)
+    def chat(body: TurnBody, request: Request):
+        return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
+                                                          session_id=body.session_id))
 
     @app.post("/api/v1/plan/direct")
-    def direct(body: TurnBody):
-        return studio.plans.turn(body.project_id, body.message, session_id=body.session_id, direct=True)
+    def direct(body: TurnBody, request: Request):
+        return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
+                                                          session_id=body.session_id, direct=True))
 
     @app.post("/api/v1/plan/import")
     def import_design(body: ImportBody):
@@ -384,12 +408,13 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         return studio.plans.reaudit(body.project_id, session_id)
 
     @app.post("/api/v1/plan/{session_id}/escalation")
-    def escalation(session_id: str, body: EscalationBody):
-        return studio.plans.escalation(body.project_id, session_id, body.run_id, body.answer)
+    def escalation(session_id: str, body: EscalationBody, request: Request):
+        return planned(request, lambda: studio.plans.escalation(body.project_id, session_id, body.run_id,
+                                                                body.answer))
 
     @app.post("/api/v1/projects/{project_id}/enrich-oracles")
-    def enrich_oracles(project_id: str, body: EnrichBody):
-        return studio.enrich_oracles(project_id, body.run_id)
+    def enrich_oracles(project_id: str, body: EnrichBody, request: Request):
+        return planned(request, lambda: studio.enrich_oracles(project_id, body.run_id))
 
     # ---- runs -------------------------------------------------------------------------------------------
 

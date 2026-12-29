@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from polyfax_agent.control import credentials, service
-from polyfax_agent.control.deepseek_provider import Transport
-from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
+from polyfax_agent.control.deepseek_provider import ROLE_MODEL, Transport
+from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.service.errors import ServiceError
+from polyfax_agent.service.plan_jobs import PlanJobs
 from polyfax_agent.service.plan_service import PlanService
 from polyfax_agent.service.project_service import GATES, ProjectStore
 from polyfax_agent.service.run_manager import RunManager
@@ -36,7 +37,8 @@ MAX_RUN_USD = 2.00
 
 class Studio:
     def __init__(self, projects_dir: Path | str, *, provider: str = "deepseek", pricing: str | Path | None = None,
-                 transport: Transport | None = None):
+                 transport: Transport | None = None, planner_model: str | None = None,
+                 planner_daily_cap_usd: float | None = None):
         if provider != "deepseek":
             raise ValueError("the only provider is deepseek")
         self.provider_name = provider
@@ -46,7 +48,9 @@ class Studio:
         self.store = ProjectStore(projects_dir)
         self.broker = EventBroker(self.store.root / ".events.sqlite")
         self.keys = credentials.KeyRing()
-        self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport, keys=self.keys)
+        self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport, keys=self.keys,
+                                 model=planner_model, daily_cap_usd=planner_daily_cap_usd)
+        self.jobs = PlanJobs()
         self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
                                max_run_usd=self.max_run_usd)
         self.store.is_active = self.runs.is_active
@@ -73,7 +77,8 @@ class Studio:
             "deepseek_configured": key["configured"], "api_key_configured": key["configured"],
             "key_source": key["source"],
             "max_run_usd": self.max_run_usd, "default_run_usd": min(DEFAULT_RUN_USD, self.max_run_usd),
-            "planner_daily_usd": PLANNER_DAILY_USD, "gates": list(GATES), "projects_dir": str(self.store.root)}
+            "planner_daily_usd": self.plans.daily_cap_usd, "planner_model": self.plans.model,
+            "builder_model": ROLE_MODEL["role3_compiler"], "gates": list(GATES), "projects_dir": str(self.store.root)}
 
     def set_api_key(self, api_key: str) -> dict[str, Any]:
         """Keep a key in this process's memory for as long as the server runs. It is never stored or returned."""
@@ -138,6 +143,8 @@ class Studio:
         self.store.trash(project_id)
 
     def close(self) -> None:
+        self.plans.closing.set()
+        self.jobs.join(5.0)
         for card in self.store.listing():
             active = self.runs.active_run(card["project_id"])
             if active:
