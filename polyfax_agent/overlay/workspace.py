@@ -30,12 +30,16 @@ def is_env_file(name: str) -> bool:
 
 
 def clone_file(source: str, destination: str) -> None:
-    """Reflink where the filesystem allows it, else copy. Always yields a fresh mtime."""
+    """Reflink where the filesystem allows it, else copy. Always yields a fresh mtime. Of the source's mode only
+    the executable bits come across, so that a repository's scripts still run and a read-only file can be patched."""
     with open(source, "rb") as src, open(destination, "wb") as dst:
         try:
             fcntl.ioctl(dst.fileno(), _FICLONE, src.fileno())
         except OSError:
             shutil.copyfileobj(src, dst)
+        executable = os.fstat(src.fileno()).st_mode & 0o111
+        if executable:
+            os.fchmod(dst.fileno(), os.fstat(dst.fileno()).st_mode | executable)
 
 
 def clone_tree(source: Path, destination: Path) -> None:
