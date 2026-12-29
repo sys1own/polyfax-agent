@@ -661,11 +661,18 @@ class BuilderOrchestrator:
         units = []
         for name, unit in ws.units.items():
             evidence = self.evidence[name]
-            proof = formal.prove_kernel(ws, unit, harness.specs[name].preconditions,
-                                        harness.specs[name].postconditions)
+            proof, nonvacuous = None, evidence.nonvacuous
+            try:  # Stage 3 refuses such a design; a certificate must not depend on that alone.
+                formal.require_satisfiable_preconditions(ws, unit, harness.specs[name].preconditions)
+                proof = formal.prove_kernel(ws, unit, harness.specs[name].preconditions,
+                                            harness.specs[name].postconditions)
+            except formal.PreconditionUnsat as exc:
+                nonvacuous = False
+                self.emit("gate", gate="nonvac", passed=False, unit=name, reason=str(exc))
             body = harness.code[name].body if name in harness.code else ""
             units.append(gates.UnitEvidence(**{
-                **asdict(evidence), "formal_proof_digest": proof["proof_digest"] if proof else None,
+                **asdict(evidence), "nonvacuous": nonvacuous,
+                "formal_proof_digest": proof["proof_digest"] if proof else None,
                 "sentinel_present": "polyfax_sentinel" in body,
                 "dual_survived": unit.lane != "LLM_BLU_NARROW" or name in self.dual_checked,
                 "artifact_digest": self._artifact(harness.current,
