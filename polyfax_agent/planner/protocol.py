@@ -125,6 +125,8 @@ by changing one operator or one literal, and some case must then fail. So for ev
 - Outputs that tell the branches apart: every bool, enum and numeric output field takes at least 2 different
   values across the "ok" outputs; every error, clamp, cap and fallback branch has a case where it applies and
   one just short of it, with different returned values (0 against 1, one error code against another).
+- A unit that reads an argument list: each required flag left out, a flag given last with no value after it, a
+  value that does not parse, and the flags in a different order.
 Empty collections and empty strings where the type allows them. Fewer, pointed cases beat many interior ones.
 Where the spec fixes an order of checks, include inputs that break two rules at once. Choose small numbers, so
 every expected value can be computed exactly, unless a boundary itself is large.
