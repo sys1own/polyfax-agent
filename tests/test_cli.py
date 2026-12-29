@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import stat
 import zipfile
 
 import pytest
@@ -202,7 +203,6 @@ def test_failing_baseline_tests_stop_the_run_before_any_spend(tmp_path):
     assert transport.seen == [] and result.spent_usd == 0 and result.calls == []
 
 
-
 # ---- `bin/` is source unless something says it is build output ----------------------------------------------
 
 BIN_SOURCES = {"Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
@@ -247,3 +247,34 @@ def test_src_bin_reaches_the_legacy_suite_and_the_sealed_trees(tmp_path):
     assert int(result.exit_code) == 0, result.message
     for tree in ("baseline", "workspace"):
         assert (tmp_path / "run_test" / tree / "src/bin/tool.rs").read_text() == extra["src/bin/tool.rs"]
+
+
+# ---- a repository's executable files stay executable ------------------------------------------------------
+
+
+@needs
+def test_a_repository_script_stays_executable_through_the_run_and_the_merge(tmp_path):
+    script = {"scripts/run": "#!/bin/sh\necho ran\n",
+              "tests/test_script.py": "import subprocess\n\n\ndef test_script():\n"
+                                      "    assert subprocess.check_output(['scripts/run']) == b'ran\\n'\n"}
+    repo = write_tree(tmp_path / "repo", {**LEDGER_10_FILES, **script})
+    (repo / "scripts/run").chmod(0o755)
+    (repo / "app/report.py").chmod(0o555)  # patched by the run: executable, and read-only in the repository
+
+    def mode(path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    design = tmp_path / "design.json"
+    design.write_text(brownfield_design().model_dump_json())
+    assert run_cli(tmp_path, ScriptedTransport(patch=dict(PATCHES)), "run", "--design", str(design), "--repo",
+                   str(repo), "--budget", "1") == 0
+    run_dir = next((tmp_path / ".polyfax" / "runs").iterdir())
+    for tree in ("baseline", "workspace"):
+        assert mode(run_dir / tree / "scripts/run") & 0o111 == 0o111
+        assert mode(run_dir / tree / "app/report.py") & 0o311 == 0o311, "executable, and the copy is writable"
+    assert b"\nold mode " not in packager.unified_patch(run_dir), "the run changes no file's mode"
+
+    (run_dir / "workspace" / "app/report.py").chmod(0o644)  # as a run sealed without the bit would hold it
+    assert "app/report.py" in packager.merge_back(run_dir, repo)
+    assert "def headroom" in (repo / "app/report.py").read_text()
+    assert mode(repo / "app/report.py") == 0o555 and mode(repo / "scripts/run") == 0o755
