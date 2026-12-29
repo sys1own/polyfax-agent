@@ -143,7 +143,7 @@ The problems it is built to reduce:
 
 **Plane 2** receives only the approved design, the locked cases and the assumption list. Nothing from the planning chat reaches a build prompt. If the builder finds that the specification does not decide a behaviour, it stops with a checkpoint (exit 4). Your answer goes back through Plane 1 as a revised card, and `polyfax resume` continues without paying again for verified waves. It stops the same way when the locked requirements cannot all be met: the architect may claim a contradiction, and the claim is accepted only when the locked cases have refuted at least two different bodies of that unit and every case it names is one that failed.
 
-Repair does not grind. A model call is never repeated with the same prompt, and two refuted bodies returned in a row end the repair of that unit (exit 4).
+Repair does not grind. A model call is never repeated with the same prompt, and two refuted bodies returned in a row end the repair of that unit, with the same exit code as when its repairs are used up (1).
 
 The two planes use different model tiers:
 

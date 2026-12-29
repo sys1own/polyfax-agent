@@ -510,7 +510,7 @@ class BuilderOrchestrator:
                     if key == sent.get(name):
                         last_look(name)
                         self._exhausted(name, "nothing new to say since the last attempt, so the same prompt was "
-                                        f"not sent again. {failures.get(name, '')}", refuted.get(name), stalled=True)
+                                        f"not sent again. {failures.get(name, '')}", refuted.get(name))
                 sent[name] = key
                 code, reply = synthesizer.compile(
                     unit, failure=repeat_notes.get(name, "") + failures.get(name, ""),
@@ -540,7 +540,7 @@ class BuilderOrchestrator:
                             last = refuted.get(name)
                             if last is not None and last.route.cert_tag == 0x22:
                                 self._mismatch(name, last.slice)
-                            self._exhausted(name, detail, last, stalled=True)
+                            self._exhausted(name, detail, last)
                         if not guidance.get(name):
                             consult(name)
                     else:
@@ -1040,7 +1040,7 @@ class BuilderOrchestrator:
                     guidance = synthesizer.analyse(
                         _PathUnit(self.uids[first.name], first.name, first.language), failure[-900:], "").guidance
                 if (failure, guidance) == sent:
-                    raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, "STALLED_CIRCUIT_BREAKER",
+                    raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
                                 "the repair prompt would repeat the last one, so it was not sent again: "
                                 f"{failure[-500:]}",
                                 self._bug_certificate(Failure("STAGE_4", None, tuple(self.uids), failure[-1500:]),

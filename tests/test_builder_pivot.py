@@ -71,7 +71,7 @@ def test_a_repeated_body_stops_local_repair_after_two_rejections(tmp_path):
     assert [e["repeat"] for e in kinds(result, "rung0_block")] == [1, 2]
     assert len(prompts(transport)) == 3 and never_twice_running(prompts(transport))
     assert "REJECTED UNRUN" in prompts(transport)[2][1] and "ARCHITECT GUIDANCE" in prompts(transport)[2][1]
-    assert (result.exit_code, result.verdict) == (4, "STALLED_CIRCUIT_BREAKER"), result.message
+    assert (result.exit_code, result.verdict) == (1, "INCONCLUSIVE_UNVERIFIED"), result.message
     assert "DUAL_AUDIT_AND_INFEASIBILITY" not in modes(result) and modes(result)[-1] == "TERMINATE"
 
 
@@ -82,7 +82,7 @@ def test_a_repeated_body_stops_an_architecture_pivot_after_two_rejections(tmp_pa
     assert len(kinds(result, "rung0_block")) == 2
     assert len(prompts(transport)) == 4 and never_twice_running(prompts(transport))
     assert "DUAL_AUDIT_AND_INFEASIBILITY" not in modes(result)
-    assert result.exit_code == 4
+    assert result.exit_code == 1
 
 
 def test_an_unusable_reply_is_never_asked_for_with_the_same_prompt(tmp_path):
@@ -122,7 +122,7 @@ def test_a_contradiction_goes_back_to_the_planner_and_keeps_committed_waves(tmp_
 def test_a_contradiction_claimed_on_one_refutation_is_not_accepted(tmp_path, claim, reason):
     transport = ScriptedTransport(compile={"check_quota": body(QUOTA_PYTHON)}, analyse={"check_quota": claim})
     result = run_build(tmp_path, contradictory(), transport)
-    assert result.certificate_tag != 0x27 and result.exit_code == 4, result.message
+    assert result.certificate_tag != 0x27 and result.exit_code == 1, result.message
     assert reason in kinds(result, "escalation_refused")[0]["reason"]
     assert len(prompts(transport)) == 3 and never_twice_running(prompts(transport))
 
