@@ -39,6 +39,60 @@ _OPERATOR_PARENTS = {
 _NUMBERS = {"integer", "integer_literal", "number", "number_literal", "int_literal"}
 _BOOLEANS = {"true": "false", "false": "true", "True": "False", "False": "True"}
 
+_STRING_NODES = {"string", "concatenated_string", "template_string", "string_literal", "raw_string_literal",
+                 "interpreted_string_literal"}
+_STRING_FUNCTIONS = {"str", "repr", "format", "String", "std::string", "std::to_string", "String::from",
+                     "fmt.Sprintf", "strconv.Itoa"}
+_STRING_METHODS = {"to_string", "to_owned", "toString", "toUpperCase", "toLowerCase", "upper", "lower", "strip",
+                   "trim", "join", "format"}
+
+
+def _is_string(node: Any) -> bool:
+    """Whether an expression is a string on the face of it: a literal, a conversion, or a concatenation of one."""
+    if node is None:
+        return False
+    if node.type in _STRING_NODES:
+        return True
+    if node.type == "parenthesized_expression" and node.named_children:
+        return _is_string(node.named_children[0])
+    if node.type == "reference_expression":
+        return _is_string(node.child_by_field_name("value"))
+    if node.type == "macro_invocation":
+        macro = node.child_by_field_name("macro")
+        return macro is not None and macro.text == b"format"
+    if node.type in ("call", "call_expression"):
+        function = node.child_by_field_name("function")
+        if function is None:
+            return False
+        name = function.text.decode("utf-8", "replace")
+        return name in _STRING_FUNCTIONS or ("." in name and name.rsplit(".", 1)[1] in _STRING_METHODS)
+    if node.type in ("binary_operator", "binary_expression"):
+        operator = node.child_by_field_name("operator")
+        return operator is not None and operator.text == b"+" and (
+            _is_string(node.child_by_field_name("left")) or _is_string(node.child_by_field_name("right")))
+    return False
+
+
+def _concatenation_edits(node: Any, raw: bytes, offset: int) -> list[tuple[int, int, str, str]] | None:
+    """Mutants of a string `+` or `+=`, or None when the operator is not one on the face of it.
+
+    `-` on a string can only raise, which no test expectation can catch. Reordering or dropping a part gives a
+    string that is valid and wrong, which the locked cases have to notice."""
+    left, right = node.child_by_field_name("left"), node.child_by_field_name("right")
+    if left is None or right is None or not (_is_string(left) or _is_string(right)):
+        return None
+
+    def span(part: Any) -> tuple[int, int]:
+        return part.start_byte - offset, part.end_byte - offset
+
+    (a, b), (c, d) = span(left), span(right)
+    if not 0 <= a <= b <= c <= d <= len(raw):
+        return None
+    first, second = raw[a:b].decode("utf-8", "replace"), raw[c:d].decode("utf-8", "replace")
+    if raw[b:c].strip() == b"+=":
+        return [(a, d, f"{first} = {second}", "RETURN_VALUE")]
+    return [(a, d, f"({second}) + ({first})", "RETURN_VALUE"), (a, d, first, "RETURN_VALUE")]
+
 
 def _field_value(node: Any) -> Any:
     """The value side of one field in a record construction, or None."""
@@ -83,8 +137,12 @@ def generate_mutants(language: str, body: str, errors: tuple[str, ...] = (),
         text = raw[start:end].decode("utf-8", "replace")
         parent = node.parent.type if node.parent else ""
         if not node.is_named and text in _SWAPS and parent in _OPERATOR_PARENTS:
-            replacement, operator = _SWAPS[text]
-            edits.append((start, end, replacement, operator))
+            concatenation = _concatenation_edits(node.parent, raw, offset) if text in ("+", "+=") else None
+            if concatenation is None:
+                replacement, operator = _SWAPS[text]
+                edits.append((start, end, replacement, operator))
+            else:
+                edits.extend(concatenation)
         elif node.type in _NUMBERS and text.isdigit():
             edits.append((start, end, str(int(text) + 1), "RETURN_VALUE"))
         elif node.type in ("true", "false", "boolean_literal") and text in _BOOLEANS:
