@@ -123,6 +123,54 @@ def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
     return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
 
 
+# A coverage gap that only the spec can close, when the output really has one value. The wording is the audit's.
+_CONSTANT_GAP = re.compile(r"a case where the output (\S+) is not (.+?) \(if it can only be that")
+
+
+def constant_gaps(findings: list[tuple[str, str]]) -> set[tuple[str, str, str]]:
+    """(unit, output path, value) for every open gap of that kind."""
+    return {(message.split()[1], path, value.strip('"'))
+            for code, message in findings if code == "BOUNDARY_GAP"
+            for path, value in _CONSTANT_GAP.findall(message)}
+
+
+def only_constant_gaps(findings: list[tuple[str, str]]) -> bool:
+    """Whether stating constants is all that stands between this design and a passing audit."""
+    return bool(findings) and all(
+        code == "BOUNDARY_GAP" and all(_CONSTANT_GAP.match(item)
+                                       for item in message.partition(" still needs ")[2].split("; "))
+        for code, message in findings)
+
+
+def constant_request(gaps: set[tuple[str, str, str]]) -> str:
+    return "\n".join(f"unit {unit}: new cases could not show a value of the output {path} other than {value}. If no "
+                     f'allowed input can give another one, add the sentence "{path} is always {value}" to its spec '
+                     "and change nothing else; otherwise leave the unit as it is."
+                     for unit, path, value in sorted(gaps))
+
+
+def with_constants_stated(design: BuildSpec, redrawn: BuildSpec, gaps: set[tuple[str, str, str]]) -> BuildSpec:
+    """`design` with each constant the redraw states added to its unit's spec, and listed for the approver.
+
+    Nothing else of the redraw is taken, so every locked case still answers the contract it was written for."""
+    said = {u.name: u.spec for u in redrawn.units}
+    units, added = [], []
+    for unit in design.units:
+        spec = unit.spec
+        for name, path, value in sorted(gaps):
+            stated = rf"\b{re.escape(path)}\s+is\s+always\s+[\"']?{re.escape(value)}(?!\w|\.\d)"
+            if name != unit.name or not re.search(stated, said.get(name, ""), re.I):
+                continue
+            spec = f"{spec.rstrip()} {path} is always {value}."
+            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=(
+                f"{name}: its spec now says {path} is always {value}, because new cases could not show another value "
+                "and the planner found none. Check that this is right.")))
+        units.append(unit if spec == unit.spec else unit.model_copy(update={"spec": spec}))
+    if not added:
+        return design
+    return design.model_copy(update={"units": tuple(units), "assumptions": (*design.assumptions, *added)})
+
+
 # ---- the independent second reading ---------------------------------------------------------------------------
 
 def review_questions(design: BuildSpec, names: list[str], cases: list[dict[str, Any]],

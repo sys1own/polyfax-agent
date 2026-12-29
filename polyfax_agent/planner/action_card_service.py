@@ -19,7 +19,13 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from polyfax_agent.consistency.autospec_gate import COVERAGE_GAP, AuditOutcome, audit, numbers_in
+from polyfax_agent.consistency.autospec_gate import (
+    COVERAGE_GAP,
+    AuditOutcome,
+    audit,
+    numbers_in,
+    request_numbers,
+)
 from polyfax_agent.consistency.blueprint_builder import Locked, lock_design, oracle_cases, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.control.deepseek_provider import (
@@ -34,10 +40,14 @@ from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
     card_flags,
+    constant_gaps,
+    constant_request,
     contract_problems,
+    only_constant_gaps,
     rejection_request,
     review_questions,
     review_results,
+    with_constants_stated,
     with_rejections_stated,
     without_rejection,
     witnesses,
@@ -436,14 +446,27 @@ def _not_replaced(cases: list[dict], drawn: list[dict], names: list[str]) -> lis
     return [c for c in cases if c["unit"] not in replaced]
 
 
-def _redraw_notes(notes: str, names: list[str], standing: set[str]) -> str:
-    """The findings as the case drafter hears them. A unit whose earlier cases were all dropped with its contract
-    must be told so: a finding such as "has 4 and 0" otherwise reads as a request for the missing half alone."""
+def _numbers_of(cases: list[dict]) -> set[str]:
+    return numbers_in(" ".join(f"{c['input_jcs']} {c['expect_jcs']}" for c in cases))
+
+
+def _redraw_notes(notes: str, names: list[str], cases: list[dict], held: set[str]) -> str:
+    """The findings as the case drafter hears them when `names` are drawn again.
+
+    A unit whose earlier cases were all dropped with its contract must be told so: a finding such as "has 4 and 0"
+    otherwise reads as a request for the missing half alone. `held` are numbers of the request that only cases have
+    carried; those a redraw would lose are named, so that what the audit already found there stays there."""
+    said = [notes] if notes else []
+    standing = {c["unit"] for c in cases}
     bare = [n for n in names if n not in standing]
-    if not notes or not bare:
-        return notes
-    return (f"{notes}\nNone of the earlier cases of {', '.join(bare)} still stands: whatever is said above, give each "
-            "a full set, both ok and nok.")
+    if notes and bare:
+        said.append(f"None of the earlier cases of {', '.join(bare)} still stands: whatever is said above, give each "
+                    "a full set, both ok and nok.")
+    lost = sorted(held - _numbers_of([c for c in cases if c["unit"] not in names]))
+    if lost:
+        said.append(f"The request's {', '.join(lost)} appeared only in cases that are being replaced: use each again "
+                    "in a case of a unit it fits.")
+    return "\n".join(said)
 
 
 def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dict]:
@@ -622,6 +645,9 @@ class PlannerService:
         disputed: tuple[BuildSpec, AuditOutcome] | None = None  # a wire contradiction sent back for checking
         repaired = False
         asked: set[str] = set()  # units whose contract was sent back to give them something to refuse
+        carried: set[str] = set()  # numbers of the request that a case of this draft has held
+        constants: set[tuple[str, str, str]] = set()  # open at the last audit
+        stuck: set[tuple[str, str, str]] = set()  # and at the one before it too, though cases were asked for
         for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
@@ -669,6 +695,8 @@ class PlannerService:
                 # A unit with no cases yet is drawn whatever the findings name: a redrawn contract drops them all.
                 drawn_for = {c["unit"] for c in cases}
                 redo = [n for n in wanted if n in case_notes or n not in drawn_for]
+                thin = [n for n in thin if n in drawn_for]  # nothing left to add to: draw the whole set
+                held = carried - numbers_in(self._contract_json(design))
                 if cases and thin:
                     # Coverage gaps only add to what is there; anything wrong with a unit's cases redraws them.
                     every = supplied_cases + cases
@@ -676,11 +704,11 @@ class PlannerService:
                     cases = add_cases(every, more)[len(supplied_cases):]
                     redo = [n for n in redo if n not in thin]
                     if redo:
-                        drawn = self._cases(payload, design, redo, _redraw_notes(case_notes, redo, drawn_for))
+                        drawn = self._cases(payload, design, redo, _redraw_notes(case_notes, redo, cases, held))
                         cases = add_cases(_not_replaced(cases, drawn, redo), drawn)
                 elif not cases or redo:
                     names = redo or wanted
-                    told = _redraw_notes(case_notes, names, drawn_for)
+                    told = _redraw_notes(case_notes, names, cases, held)
                     drawn = self._cases(payload, design, names, told) if names else []
                     cases = _not_replaced(cases, drawn, names) + drawn if names else []
             elif not supplied_tests:
@@ -694,9 +722,12 @@ class PlannerService:
             design = BuildSpec.model_validate({
                 **design.model_dump(mode="json"), "test_files": tests,
                 "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})
+            carried |= request_numbers(request) & _numbers_of(cases)
             outcome = audit(design, request)
             if outcome.passed or outcome.infeasible:
                 return design, outcome
+            now = constant_gaps([(f.code, f.message) for f in outcome.findings])
+            constants, stuck = now, now & constants
             if self.notify and round_number < MAX_DRAFT_ROUNDS:
                 found = "; ".join(f"{f.code}: {f.message}" for f in outcome.findings[:3])
                 self.notify(payload["session_id"], f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found "
@@ -725,7 +756,27 @@ class PlannerService:
             return disputed
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
-        return design, outcome or audit(design, request)
+        return self._state_constants(payload, mode, design, outcome or audit(design, request), stuck)
+
+    def _state_constants(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome,
+                         stuck: set[tuple[str, str, str]]) -> tuple[BuildSpec, AuditOutcome]:
+        """One last call when all that is open is a constant output that new cases could not vary: only its spec
+        can say there is no other value. Nothing but that sentence is taken from the reply."""
+        findings = [(f.code, f.message) for f in outcome.findings]
+        if not only_constant_gaps(findings) or not constant_gaps(findings) <= stuck:
+            return design, outcome
+        request = payload["request"]
+        if self.notify:
+            self.notify(payload["session_id"], "Asking whether an output that no case could vary has only one value.")
+        try:
+            reply = self._call(payload, "CONTRACT", {
+                "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
+                "PREVIOUS DRAFT": self._contract_json(design), "PROBLEMS TO FIX": constant_request(stuck)[:1500]})
+            redrawn = design_from_reply(reply, mode, request[:80])
+        except (ProviderError, BudgetExhausted, PreflightError):
+            return design, outcome  # the card shows the gap, as it did
+        stated = with_constants_stated(design, redrawn, stuck)
+        return (design, outcome) if stated is design else (stated, audit(stated, request))
 
     def _confirm_contradiction(self, payload: dict[str, Any], design: BuildSpec,
                                outcome: AuditOutcome) -> BuildSpec:

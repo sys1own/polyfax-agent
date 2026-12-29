@@ -622,3 +622,97 @@ def test_a_redraft_that_returns_no_cases_keeps_the_ones_already_written(tmp_path
     assert card.oracle_preview["total"]["ok"] == len(SUMS), card.autospec_audit["findings"]
     assert any(f"has {len(SUMS)} and 0" in f for f in card.autospec_audit["findings"])
     assert not any("refuses some input" in a["statement"] for a in card.assumptions)
+
+
+# ---- an output with one value, and numbers only cases carried -------------------------------------------------
+
+CODED_TYPES = {"TIn": {"amounts": "[int]"}, "TOut": {"total": "int", "code": "int"}}
+STATED = "code is always 0"
+
+
+def coded(spec="The sum of amounts, with a status code."):
+    unit = {"name": "total", "language": "rust", "signature": "total(TIn) -> TOut ! E_NEGATIVE",
+            "spec": "Reject a negative amount with E_NEGATIVE. " + spec, "preconditions": [],
+            "postconditions": ["output.total == sum(input.amounts)"]}
+    return {"title": "total", "types": CODED_TYPES, "units": [unit]}
+
+
+def coded_cases(*amounts):
+    cases = [{"unit": "total", "kind": "ok", "input": {"amounts": a},
+              "expect": {"ok": {"total": sum(a), "code": 0}}} for a in amounts]
+    cases += [{"unit": "total", "kind": "nok", "input": {"amounts": a}, "expect": {"err": "E_NEGATIVE"}}
+              for a in ([-1], [3, -2])]
+    return {"cases": cases}
+
+
+def coded_truth(unit, value):
+    found = total_truth(unit, value)
+    return ok({**found["expect"]["ok"], "code": 0}) if "ok" in found["expect"] else found
+
+
+def test_an_output_that_no_case_can_vary_is_stated_and_listed(tmp_path):
+    # The reply that states the constant also rewrites the rest; only the sentence is taken.
+    rewritten = coded(f"Now something else entirely. {STATED}.")
+    transport = Reviewer(coded_truth, planner={"CONTRACT": [coded(), rewritten], "CASES": coded_cases(*SUMS)})
+    planner = service(tmp_path, transport)
+    card = planner.draft("Add up a batch of amounts.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    assert _modes(transport) == ["CONTRACT", "CASES", "CASES", "CASES", "CONTRACT", "REVIEW"]
+    [unit] = planner.design(card.plan_session_id).units
+    assert unit.spec == coded()["units"][0]["spec"] + f" {STATED}."
+    assert any(f"now says {STATED}" in a["statement"] for a in card.assumptions)
+
+
+def test_a_constant_the_planner_does_not_confirm_stays_an_open_finding(tmp_path):
+    transport = Reviewer(coded_truth, planner={"CONTRACT": coded(), "CASES": coded_cases(*SUMS)})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert card.card_state == "NEEDS_CLARIFICATION"
+    assert any("output code is not 0" in f for f in card.autospec_audit["findings"])
+    assert card.oracle_preview["total"]["ok"] == len(SUMS)
+    assert not any("always" in a["statement"] for a in card.assumptions)
+
+
+class Forgetful(Reviewer):
+    """A case drafter that uses the request's 4.5 once, and again only when told to."""
+
+    drawn = 0
+
+    def complete(self, payload):
+        user = payload["messages"][1]["content"]
+        if not re.search(r"^MODE: CASES$", user, re.M):
+            return super().complete(payload)
+        self.drawn += 1
+        self.payloads.append(payload)
+        self.seen.append(("CASES", "planner"))
+        big = [4.5] if self.drawn == 1 or "request's 4.5" in user else [6.0]
+        refused = ([-1.0], [3.0, -2.0]) if "E_NEGATIVE" in user else ()
+        text = json.dumps(total_cases([], [1.0], big, [2.0, 3.0], refused=refused))
+        return Completion(text, 900, 0, len(text) // 3)
+
+
+def test_a_number_of_the_request_that_only_cases_held_survives_a_redraw(tmp_path):
+    types = {"TIn": {"amounts": "[float]"}, "TOut": {"total": "float"}}
+    drafts = [{**d, "types": types} for d in (total(" ! E_A | E_B"), total(), REFUSING)]
+    transport = Forgetful(total_truth, planner={"CONTRACT": drafts})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts, such as 4.5 at once.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+
+
+def test_a_unit_whose_cases_went_with_its_contract_gets_a_whole_set_not_only_the_gap(tmp_path):
+    # total has a gap (code is always 0) and no rejection, so its contract changes. The other unit's cases stand.
+    other = {**REFUSING["units"][0], "name": "again", "signature": "again(TIn) -> SOut ! E_NEGATIVE"}
+    types = {**CODED_TYPES, "SOut": {"total": "int"}}
+    open_total = {**coded()["units"][0], "signature": "total(TIn) -> TOut", "spec": "The sum, with a status code."}
+
+    def draft(unit):
+        return {"title": "total", "types": types, "units": [unit, other]}
+
+    stands = [{**c, "unit": "again"} for c in total_cases(*SUMS, refused=([-1], [3, -2]))["cases"]]
+    first = {"cases": coded_cases(*SUMS)["cases"][:-2] + stands}
+    transport = Reviewer(lambda unit, value: (coded_truth if unit == "total" else total_truth)(unit, value),
+                         planner={"CONTRACT": [draft(open_total), draft(coded(f"{STATED}.")["units"][0])],
+                                  "CASES": [first, coded_cases(*SUMS)]})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    asked = [p["messages"][1]["content"] for p in transport.payloads]
+    assert any("None of the earlier cases of total still stands" in text for text in asked)
