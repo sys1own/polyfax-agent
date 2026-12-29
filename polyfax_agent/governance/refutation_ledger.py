@@ -16,8 +16,9 @@ _BINDERS = {"let_declaration": "pattern", "assignment": "left", "variable_declar
             "init_declarator": "declarator", "closure_parameters": None}
 
 
-def normalized_ast_hash(language: str, body: str) -> str:
-    """Structure plus tokens, with locally bound names numbered by first appearance."""
+def normalized_ast_hash(language: str, body: str, imports: tuple[str, ...] = ()) -> str:
+    """Structure plus tokens, with locally bound names numbered by first appearance, and the extra imports: a body
+    refuted for a missing import is new once it names one."""
     root, source, _ = parse_body(language, body)
 
     def text(node) -> str:
@@ -41,7 +42,7 @@ def normalized_ast_hash(language: str, body: str) -> str:
             tokens.append(names.setdefault(text(node), f"$v{len(names)}"))
         else:
             tokens.append(text(node))
-    return seal_jcs(Tag.CERT_CANONICAL_MEP, tokens)
+    return seal_jcs(Tag.CERT_CANONICAL_MEP, [tokens, sorted(set(imports))] if imports else tokens)
 
 
 class RefutationLedger:

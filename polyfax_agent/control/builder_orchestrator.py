@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -90,10 +91,30 @@ def _refuted_bodies(witnesses: Witnesses) -> int:
     return len({key[0] for key in witnesses})
 
 
+def _named_cases(named: tuple[str, ...], observed: set[str]) -> tuple[str, ...]:
+    """The architect's case ids with quoting and a leading "case" or "id=" taken off."""
+    def plain(text: str) -> str:
+        previous = None
+        while text != previous and text not in observed:
+            previous = text
+            text = re.sub(r"^(?:(?:case[_ ]?id|id)\s*[=:]|case\s)\s*", "", text.strip().strip("\"'`"))
+        return text
+    return tuple(dict.fromkeys(plain(name) for name in named))
+
+
+def _universal_case(witnesses: Witnesses) -> str | None:
+    """The one case that refuted every different body, when there is exactly one."""
+    bodies: dict[str, set[str]] = {}
+    for body_hash, case_id, _ in witnesses:
+        bodies.setdefault(case_id, set()).add(body_hash)
+    found = [case_id for case_id, seen in bodies.items() if len(seen) == _refuted_bodies(witnesses)]
+    return found[0] if len(found) == 1 else None
+
+
 def _refutation_list(witnesses: Witnesses) -> str:
     lines: dict[str, int] = {}
     for w in witnesses.values():
-        line = (f"- case {w['case_id']}: input {compact(w['input'])} expected {compact(w['expect'])} "
+        line = (f"- id=\"{w['case_id']}\": input {compact(w['input'])} expected {compact(w['expect'])} "
                 f"observed {compact(w['observed'])}")
         lines[line] = lines.get(line, 0) + 1
     listed = "\n".join(line + (f" ({count} different bodies)" if count > 1 else "") for line, count in lines.items())
@@ -527,7 +548,7 @@ class BuilderOrchestrator:
                     self._progress("JSON_PARSE_ERROR", waves=total_waves)
                     failures.setdefault(name, "The reply was not one JSON object with a non-empty body_code.")
                 else:
-                    digest = normalized_ast_hash(unit.language, code.body)
+                    digest = normalized_ast_hash(unit.language, code.body, code.imports)
                     if self.ledger.blocks(unit.uid, digest, self._dependencies(harness, name)):
                         repeats[name] = repeats.get(name, 0) + 1
                         self.emit("rung0_block", unit=name, repeat=repeats[name])
@@ -591,7 +612,8 @@ class BuilderOrchestrator:
                             f"{failure.stage}: {failure.slice}", self._bug_certificate(failure, names), 0x21)
             unit = ws.units[name]
             mep, fresh = self.ledger.record(
-                unit.uid, normalized_ast_hash(unit.language, codes[name].body), self._dependencies(harness, name),
+                unit.uid, normalized_ast_hash(unit.language, codes[name].body, codes[name].imports),
+                self._dependencies(harness, name),
                 f"Do not repeat: {failure.slice[:240]}")
             self._progress(f"REFUTATION_{failure.stage}", outcome, total_waves, mep.mep_id if fresh else None)
             tier = self.stall.assess(Mode.LOCAL_REPAIR.value, self.progress, fingerprint=failure.fingerprint)
@@ -628,12 +650,16 @@ class BuilderOrchestrator:
         if not analysis.contradiction:
             return analysis.guidance
         observed = {w["case_id"] for w in witnesses.values()}
+        case_ids = _named_cases(analysis.case_ids, observed)
+        universal = _universal_case(witnesses)
+        if not case_ids and analysis.clause and universal:  # a clause against the one case every body failed
+            case_ids = (universal,)
         refused = ""
         if _refuted_bodies(witnesses) < 2:
             refused = f"the locked cases have refuted {_refuted_bodies(witnesses)} body, and two are needed"
-        elif not analysis.case_ids or not set(analysis.case_ids) <= observed:
+        elif not case_ids or not set(case_ids) <= observed:
             refused = "it does not name cases that were observed to fail on this unit"
-        elif len(analysis.case_ids) < 2 and not analysis.clause:
+        elif len(case_ids) < 2 and not analysis.clause:
             refused = "it names one case and no clause of the contract that the case contradicts"
         if refused:
             self.emit("escalation_refused", unit=unit.name, reason=refused)
@@ -641,16 +667,16 @@ class BuilderOrchestrator:
                 return f"{analysis.guidance}\n{SECOND_BODY}".strip()
             return analysis.guidance or (f"The claim of a contradiction was not accepted: {refused}. Implement the "
                                          "contract so that the refuted cases pass.")
-        cited = [w for w in witnesses.values() if w["case_id"] in analysis.case_ids]
+        cited = [w for w in witnesses.values() if w["case_id"] in case_ids]
         first = {w["case_id"]: w for w in reversed(cited)}
-        parties = [f"case{'s' if len(analysis.case_ids) > 1 else ''} {', '.join(analysis.case_ids)}"]
+        parties = [f"case{'s' if len(case_ids) > 1 else ''} {', '.join(case_ids)}"]
         if analysis.clause:
             parties.append(f"the contract clause \"{analysis.clause.rstrip('. ')}\"")
         statement = f"{' and '.join(parties)} cannot all be satisfied. {analysis.why}"[:700]
         behaviors = tuple(f"case {c}: input {compact(first[c]['input'], 60)} expects "
-                          f"{compact(first[c]['expect'], 60)}" for c in analysis.case_ids)[:4]
+                          f"{compact(first[c]['expect'], 60)}" for c in case_ids)[:4]
         trace = "; ".join(f"{c} input={compact(first[c]['input'], 90)} observed={compact(first[c]['observed'], 60)}"
-                          for c in analysis.case_ids)[:600]
+                          for c in case_ids)[:600]
         self._escalate(Escalation(unit.name, unit.uid, "CONTRACT_CONFLICT", statement, behaviors, trace),
                        wave_id, harness)
         raise AssertionError("an escalation always halts")
@@ -830,7 +856,7 @@ class BuilderOrchestrator:
         spec_text = " ".join([unit.spec, *[a.statement for a in self.design.assumptions]])
         attempt_history: list[dict[str, Any]] = []
         last_failure: Failure | None = None
-        refused = {normalized_ast_hash(unit.language, previous.body)}
+        refused = {normalized_ast_hash(unit.language, previous.body, previous.imports)}
         repeats, repeat_note = 0, ""
         sent: tuple[str, str, str] | None = None
         witnesses: Witnesses = {}
@@ -882,7 +908,7 @@ class BuilderOrchestrator:
                 failure = f"{initial_failure}\nPrevious repair attempt failed: {reason}."
                 continue
 
-            digest = normalized_ast_hash(unit.language, code.body)
+            digest = normalized_ast_hash(unit.language, code.body, code.imports)
             if digest in refused:
                 repeats += 1
                 self.emit("rung0_block", unit=name, repeat=repeats)
@@ -912,7 +938,7 @@ class BuilderOrchestrator:
             snippet = failure_line(outcome)
             for item in outcome.refuted:
                 if item["case_id"]:
-                    witnesses.setdefault(_witness(digest, item), item)
+                    witnesses.setdefault(_witness(normalized_ast_hash(unit.language, code.body), item), item)
             previous = code
             entry = {"attempt": attempt, "role": role, "stage": outcome.failure.stage, "category": category,
                      "detail": snippet}
@@ -955,7 +981,8 @@ class BuilderOrchestrator:
         edges = [callee for unit in ws.units.values() for callee in unit.callees]
         recall = sum(callee in harness.committed for callee in edges) / len(edges) if edges else 1.0
         repeated = any(
-            self.ledger.blocks(unit.uid, normalized_ast_hash(unit.language, harness.code[name].body),
+            self.ledger.blocks(unit.uid, normalized_ast_hash(unit.language, harness.code[name].body,
+                                                             harness.code[name].imports),
                                self._dependencies(harness, name))
             for name, unit in ws.units.items() if name in harness.code)
         execute = lambda batch: harness.runner.run_cases(ws, harness.current, batch)  # noqa: E731

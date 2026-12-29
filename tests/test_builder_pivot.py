@@ -112,7 +112,7 @@ def test_a_contradiction_goes_back_to_the_planner_and_keeps_committed_waves(tmp_
     assert [mode for mode, key in transport.seen if key == "check_quota"] == ["COMPILE", "COMPILE", "ANALYSE"]
     asked = next(p["messages"][1]["content"] for p in transport.payloads
                  if p["messages"][1]["content"].startswith("ANALYSE"))
-    assert "- case check_quota-10:" in asked and "- case check_quota-1:" in asked
+    assert '- id="check_quota-10":' in asked and '- id="check_quota-1":' in asked
 
 
 @pytest.mark.parametrize("claim, reason", [

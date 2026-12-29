@@ -7,7 +7,8 @@ import shutil
 import subprocess
 
 import pytest
-from support import ScriptedTransport, body, case, run_build
+from support import QUOTA_PYTHON, ScriptedTransport, body, case, run_build
+from test_builder_pivot import CLAIM, OTHER_SIDE, contradictory
 
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
@@ -295,3 +296,59 @@ def test_crash_only_mutants_are_told_apart_and_scored_as_before():
     assert report.survivors[0].split()[0] in text.split("crash-only, not counted: ")[1]
     plain = survivor_summary([s.removesuffix(mutation_audit.CRASH_ONLY) for s in report.survivors])
     assert survivor_summary(report.survivors) == plain
+
+
+# -- DBX3-05: a repair that only adds an import is a new body ----------------------------------------------------
+
+GO_LABEL = ('if input.N < 0 {\n\treturn Out{}, PolyError("E_NEG")\n}\n'
+            'return Out{Label: "n=" + strconv.FormatInt(input.N, 10)}, nil')
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="go missing")
+def test_adding_only_the_missing_import_is_compiled(tmp_path):
+    cases = tuple(case("label", i, kind, {"n": n}, expect) for i, (kind, n, expect) in enumerate(
+        [("ok", 1, {"ok": {"label": "n=1"}}), ("ok", 0, {"ok": {"label": "n=0"}}),
+         ("ok", 250, {"ok": {"label": "n=250"}}), ("nok", -1, {"err": "E_NEG"}), ("nok", -7, {"err": "E_NEG"})]))
+    unit = UnitDesign(name="label", language="go", signature="label(In) -> Out ! E_NEG",
+                      spec='If n < 0 fail E_NEG. label is "n=" followed by n.')
+    design = BuildSpec(title="label", types={"In": {"n": "int"}, "Out": {"label": "string"}}, units=(unit,),
+                       cases=cases)
+    script = ScriptedTransport(compile={"label": [body(GO_LABEL), body(GO_LABEL, ("strconv",))]})
+    result = run_build(tmp_path, design, script)
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result.message
+    assert not [e for e in result.events if e["type"] == "rung0_block"]
+
+
+# -- DBX3-06: a contradiction is recognised however the architect writes the ids ---------------------------------
+
+SAME_SIDE_AGAIN = "spare = input.limit\n" + QUOTA_PYTHON  # another body that fails only the impossible case
+
+
+@pytest.mark.parametrize("claim, second", [
+    (CLAIM, OTHER_SIDE),
+    ({**CLAIM, "case_ids": ["case check_quota-10", "case check_quota-1"]}, OTHER_SIDE),
+    ({**CLAIM, "case_ids": ['"check_quota-10"', 'id="check_quota-1"']}, OTHER_SIDE),
+    ({**CLAIM, "case_ids": [" case_id=check_quota-10 ", "'check_quota-1'"]}, OTHER_SIDE),
+    ({**CLAIM, "case_ids": [], "contract_clause": "Reject amount <= 0 with E_AMOUNT."}, SAME_SIDE_AGAIN),
+])
+def test_every_shape_of_contradiction_claim_reaches_the_planner(tmp_path, claim, second):
+    script = ScriptedTransport(compile={"check_quota": [body(QUOTA_PYTHON), body(second)]},
+                               analyse={"check_quota": claim})
+    result = run_build(tmp_path, contradictory(), script)
+    assert (result.exit_code, result.certificate_tag) == (4, 0x27), result.message
+
+
+def test_a_clause_with_no_single_universal_case_is_not_enough(tmp_path):
+    # The two bodies fail different cases, so no one case stands against the clause.
+    claim = {**CLAIM, "case_ids": [], "contract_clause": "Reject amount <= 0 with E_AMOUNT."}
+    script = ScriptedTransport(compile={"check_quota": [body(QUOTA_PYTHON), body(OTHER_SIDE)]},
+                               analyse={"check_quota": claim})
+    result = run_build(tmp_path, contradictory(), script)
+    assert result.certificate_tag != 0x27 and result.exit_code != 4, result.message
+
+
+def test_a_clause_on_one_refuted_body_is_still_refused(tmp_path):
+    claim = {**CLAIM, "case_ids": [], "contract_clause": "Reject amount <= 0 with E_AMOUNT."}
+    script = ScriptedTransport(compile={"check_quota": body(QUOTA_PYTHON)}, analyse={"check_quota": claim})
+    result = run_build(tmp_path, contradictory(), script)
+    assert result.certificate_tag != 0x27 and result.exit_code == 1, result.message
