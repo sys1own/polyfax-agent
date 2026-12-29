@@ -18,7 +18,7 @@ from polyfax_agent.export import packager
 from polyfax_agent.overlay.brownfield import BrownfieldHarness
 from polyfax_agent.overlay.workspace import clone_tree
 from polyfax_agent.planner.action_card_service import PlannerService
-from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.schemas.errors import PreflightError, SecurityError
 
 needs = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "git", "python3")),
                            reason="needs cargo, git and python3")
@@ -201,3 +201,49 @@ def test_failing_baseline_tests_stop_the_run_before_any_spend(tmp_path):
     assert "BASELINE_TESTS_FAILING" in result.message and "test_broken" in result.message
     assert transport.seen == [] and result.spent_usd == 0 and result.calls == []
 
+
+
+# ---- `bin/` is source unless something says it is build output ----------------------------------------------
+
+BIN_SOURCES = {"Cargo.toml": '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n',
+               "src/lib.rs": "pub fn one() -> u32 { 1 }\n",
+               "src/bin/tool.rs": 'fn main() { println!("{}", demo::one()); }\n',
+               "src/bin/multi/main.rs": "fn main() {}\n",
+               "bin/setup.sh": "#!/bin/sh\necho hi\n",
+               "bin/notes.txt": "MZ is how a Windows program starts.\n"}
+BIN_OUTPUT = {"web/Web.csproj": "<Project />\n", "web/bin/Debug/Web.deps.json": "{}\n",
+              "java/.classpath": "<classpath />\n", "java/bin/app.properties": "a=1\n",
+              "bin/pfx_rust": "\x7fELF\x02\x01", "bin/tool.exe": "MZ\x90\x00\x03", "bin/libpfx.a": "!<arch>\n",
+              "src/bin/.env": ENV, ".git/config": "[core]\n", "bin/.git/HEAD": "ref\n"}
+
+
+def test_a_copy_keeps_source_bin_directories_and_leaves_build_output(tmp_path, monkeypatch):
+    repo = write_tree(tmp_path / "repo", {**BIN_SOURCES, **BIN_OUTPUT})
+    (repo / "bin" / "link").symlink_to("setup.sh")
+    monkeypatch.setattr(BrownfieldHarness, "run_tests", lambda self, root: self.legacy)
+    harness = BrownfieldHarness(repo, brownfield_design(), None, tmp_path / "work")
+    harness.prepare()
+    kept = sorted([*BIN_SOURCES, "web/Web.csproj", "java/.classpath"])
+    baseline = harness.baseline_dir
+    assert sorted(p.relative_to(baseline).as_posix() for p in baseline.rglob("*") if not p.is_dir()) == kept
+    assert sorted(harness.baseline_digests) == kept
+    assert all((harness.current / name).is_file() for name in BIN_SOURCES)
+
+
+def test_a_secret_committed_under_src_bin_halts(tmp_path, monkeypatch):
+    repo = write_tree(tmp_path / "repo", {**BIN_SOURCES, "src/bin/leak.rs": f'const API_KEY: &str = "{FAKE_KEY}";\n'})
+    monkeypatch.setattr(BrownfieldHarness, "run_tests", lambda self, root, **kw: pytest.fail("ran the repository"))
+    with pytest.raises(SecurityError, match="src/bin/leak.rs"):
+        BrownfieldHarness(repo, brownfield_design(), None, tmp_path / "work").prepare()
+
+
+@needs
+def test_src_bin_reaches_the_legacy_suite_and_the_sealed_trees(tmp_path):
+    extra = {"src/bin/tool.rs": "fn main() {}\n",
+             "tests/tool.rs": "#[test]\nfn tool_runs() {\n    let tool = env!(\"CARGO_BIN_EXE_tool\");\n"
+                              "    assert!(std::process::Command::new(tool).status().unwrap().success());\n}\n"}
+    repo = write_tree(tmp_path / "repo", {**LEDGER_10_FILES, **extra})
+    result = run_build(tmp_path, brownfield_design(), ScriptedTransport(patch=dict(PATCHES)), repo=repo)
+    assert int(result.exit_code) == 0, result.message
+    for tree in ("baseline", "workspace"):
+        assert (tmp_path / "run_test" / tree / "src/bin/tool.rs").read_text() == extra["src/bin/tool.rs"]
