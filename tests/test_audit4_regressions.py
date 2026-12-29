@@ -6,6 +6,8 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
+import zipfile
 
 import pytest
 from support import TAKE_RUST, TAKE_TYPES, TAKE_UNIT, TAKE_WEAK_CASES, ScriptedTransport, body
@@ -14,7 +16,7 @@ from test_oracle_enrichment import _weak_run
 from polyfax_agent.cli import main
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.control import resume_guard
-from polyfax_agent.emitters import cpp_lang, logic
+from polyfax_agent.emitters import cpp_lang, ffi, logic
 from polyfax_agent.emitters.router import render_unit, workspace_files
 from polyfax_agent.overlay.workspace import Runner, materialize
 from polyfax_agent.planner.action_card_service import cases_from_reply
@@ -307,3 +309,60 @@ def test_a_flag_that_cannot_always_fill_its_field_is_refused(output, flag, said)
     with pytest.raises(PreflightError) as refused:
         workspace_from_design(design)
     assert said in str(refused.value)
+
+
+# ---- DBX2-02: an exported FFI archive builds in one documented step -----------------------------------------
+
+
+def ffi_design() -> BuildSpec:
+    add = {"numeric": "int", "outputs": {"y": {"op": "add", "args": [{"var": "a"}, {"var": "b"}]}}}
+    units = (UnitDesign(name="add_rust", language="rust", signature="add_rust(In) -> Out",
+                        emitter_kind="NUMERICAL_MATH_KERNEL", emitter_spec_jcs=json.dumps(add),
+                        preconditions=("input.a >= -1000", "input.a <= 1000", "input.b >= -1000", "input.b <= 1000")),
+             UnitDesign(name="add_py", language="python", signature="add_py(In) -> Out", callees=("add_rust",),
+                        emitter_kind="FFI_PYO3_CBINDGEN_GLUE", emitter_spec_jcs="{}"))
+    values = ((1, 2), (0, 0), (-5, 3), (1000, 1000), (-1000, -1000), (7, -7))
+    cases = tuple(OracleCase(case_id=f"{u.name}-{n}", unit=u.name, kind="ok" if n % 2 else "nok",
+                             input_jcs=json.dumps({"a": a, "b": b}), expect_jcs=json.dumps({"ok": {"y": a + b}}))
+                  for u in units for n, (a, b) in enumerate(values))
+    return BuildSpec(title="ffi", types={"In": {"a": "int", "b": "int"}, "Out": {"y": "int"}}, units=units,
+                     cases=cases)
+
+
+@needs_build
+def test_an_exported_ffi_archive_builds_and_runs_in_one_step(tmp_path, capsys):
+    (tmp_path / "design.json").write_text(ffi_design().model_dump_json())
+    project = tmp_path / "project"
+
+    def cli_exit(*args) -> int:
+        with pytest.raises(SystemExit) as found:
+            main(["--project", str(project), *args], ScriptedTransport())
+        return found.value.code
+
+    assert cli_exit("run", "--design", str(tmp_path / "design.json")) == 0, capsys.readouterr()
+    run_id = next((project / ".polyfax" / "runs").iterdir()).name
+    assert cli_exit("export", run_id, "--mode", "archive", "--out", str(tmp_path / "out.zip")) == 0
+    clean = tmp_path / "cleanroom"
+    with zipfile.ZipFile(tmp_path / "out.zip") as archive:
+        archive.extractall(clean)
+        for name in archive.namelist():
+            text = archive.read(name).decode("utf-8", "replace")
+            assert str(tmp_path) not in text and "/home/" not in text, name
+    assert cli_exit("audit", str(clean)) == 0
+
+    workspace = clean / "workspace"
+    command = json.loads((clean / "run_manifest.json").read_text())["workspace_build"]["command"]
+    assert command == ffi.SHELL_BUILD and command in (workspace / "BUILD.md").read_text()
+    assert not (workspace / "bin" / "libpfx.so").exists()
+
+    def ask(a: int, b: int) -> dict:
+        line = json.dumps({"id": 1, "unit": "add_py", "input": {"a": a, "b": b}}) + "\n"
+        done = subprocess.run([sys.executable, "py/dispatch.py"], cwd=workspace, input=line, capture_output=True,
+                              text=True, check=True, env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
+        return json.loads(done.stdout)
+
+    unbuilt = ask(1, 1)
+    assert "not built yet" in unbuilt["crash"] and "rustc --edition 2021" in unbuilt["crash"], unbuilt
+    subprocess.run(command, shell=True, cwd=workspace, check=True, capture_output=True)
+    for a, b in ((40, 2), (-999, 998), (123, 456)):  # not among the locked cases
+        assert ask(a, b)["ok"] == {"y": a + b}

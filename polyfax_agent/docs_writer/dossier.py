@@ -13,6 +13,7 @@ from typing import Any
 
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import BILLING_SLICE
+from polyfax_agent.emitters import ffi
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
 from polyfax_agent.storage.manifest import write_manifest
 from polyfax_agent.storage.sealing import Tag, canonical_jcs_text, seal_file
@@ -177,7 +178,11 @@ def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | No
     sealed = [DOSSIER, SUMMARY, BILLING_SLICE, *[n for n in CONTRACT_FILES if (run_dir / n).is_file()]]
     for tree in ("workspace", "baseline"):
         sealed += [p.relative_to(run_dir).as_posix() for p in sorted((run_dir / tree).rglob("*")) if p.is_file()]
+    build = {}
+    if "workspace/rust/src/ffi_lib.rs" in sealed and "workspace/BUILD.md" in sealed:
+        # An export carries no binaries, so the manifest names the step that builds the library.
+        build = {"workspace_build": {"cwd": "workspace", "command": ffi.SHELL_BUILD}}
     return write_manifest(run_dir, result.run_id, result.verdict, sealed,
-                          {"exit_code": int(result.exit_code),
+                          {"exit_code": int(result.exit_code), **build,
                            **({"checkpoint_digest": checkpoint["checkpoint_digest"]} if checkpoint else {}),
                            "dossier_digest_0x16": seal_file(Tag.POLYFAX_SEALED_BUILD_DOSSIER, run_dir / DOSSIER)})

@@ -224,7 +224,7 @@ Exit 2 is a positive result, not a failure to build. It names each independent m
 | `ARCHITECTURE_SPEC.md` | Unsealed. A readable description you may edit. It is never evidence. |
 | `PROGRESS_LOG.md` | Unsealed. An append-only record of what the run did. |
 
-`polyfax audit` re-checks a run directory without a model. Changing one byte of a sealed file, or of the run's checkpoint or billing entries in the project database, gives exit 6; editing the unsealed files does not. An exported archive carries the whole sealed set, including its slice of the billing chain, so it audits after unzipping anywhere. The seals detect modification. They are not signatures and do not identify who produced a run.
+`polyfax audit` re-checks a run directory without a model. Changing one byte of a sealed file, or of the run's checkpoint or billing entries in the project database, gives exit 6; editing the unsealed files does not. An exported archive carries the whole sealed set, including its slice of the billing chain, so it audits after unzipping anywhere. It carries no binaries: a build with a C-ABI bridge includes `workspace/BUILD.md` and a `Makefile`, and the manifest names the one `rustc` command that builds `bin/libpfx.so` from the `workspace` directory. The seals detect modification. They are not signatures and do not identify who produced a run.
 
 ---
 
