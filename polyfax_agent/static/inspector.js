@@ -275,7 +275,7 @@
     if (proofs.length) {
       body.append(section("Proof of infeasibility", ...proofs.map((proof) => el("div", "card proof",
         el("div", "card-head", el("strong", "", proof.prover_backend), el("span", "badge proof", "UNSAT CORE")),
-        el("ul", "clauses", ...proof.mus_clause_ids.map((id) => el("li", "", id)))))));
+        el("ul", "clauses", ...proof.mus_clause_ids.map((id) => el("li", "", F.clause(run.design && run.design.constraints, id))))))));
     }
     const gates = Object.entries(run.gate_results || {});
     if (gates.length) body.append(section("Certification gates", table(["Gate", "Result"], gates.map(([g, ok]) => [g, el("span", `badge ${ok ? "ok" : "bad"}`, ok ? "pass" : "fail")]))));

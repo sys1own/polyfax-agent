@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -345,3 +347,12 @@ def test_a_supplied_contradictory_design_is_certified_without_a_model(tmp_path):
     transport = ScriptedTransport()
     assert cli(tmp_path, transport, "run", "--design", str(path), "--budget", "1") == 2
     assert not transport.seen
+
+
+# ---- PFX2-07: tests never depend on an activated environment --------------------------------------------------
+
+def test_no_test_spawns_the_cli_from_path():
+    for path in Path(__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.List) and node.elts and isinstance(node.elts[0], ast.Constant):
+                assert node.elts[0].value != "polyfax", f"{path.name}:{node.lineno}: use sys.executable -m"

@@ -131,9 +131,34 @@
     }
   }
 
-  async function openTagged(id) {
-    await api(projectUrl("", id)); // an unknown id stops here, before anything on screen changes
-    await pickProject(id);
+  // A leading project tag is looked up on disk first. Text after it reaches the planner only in Iterate mode,
+  // as the request of a new project linked to the tagged one; it is never sent with the tag itself.
+  async function openTagged(id, rest, text) {
+    let view;
+    try {
+      view = await api(projectUrl("", id)); // an unknown id stops here, before anything on screen changes
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      fillComposer(text);
+      note(`404: unknown project @project:${id}. Nothing was sent to the planner.`);
+      return;
+    }
+    if (!rest) { await pickProject(id); return; }
+    if (state.link === "Iterate") {
+      const first = view.chat.find((m) => m.role === "user");
+      await newProject(id);
+      await sendMessage(first ? `${first.text}\n\nChange for this iteration: ${rest}` : rest);
+      return;
+    }
+    const unsent = `@project:${id} was a lookup only, so the text after the tag was not sent to the planner.`;
+    if (state.link === "Ask") {
+      await pickProject(id);
+      note(unsent);
+      return;
+    }
+    await selectProject(id); // Resume would start a paid build, so a tag with text after it only opens
+    fillComposer(rest);
+    note(`${unsent} It is back in the composer: send it to act on this project.`);
   }
 
   // One project at a time: a file dropped or a message sent while one is being made joins it.
@@ -650,14 +675,6 @@
     return node;
   }
 
-  // "C1: packet_len >= 128" for a numeric clause; other provers' clause ids stand alone.
-  function clauseText(r, id) {
-    const found = ((r.design && r.design.constraints) || []).find((c) => c.id === id);
-    if (!found) return id;
-    const sum = found.lhs.map((t) => (t.coeff === "1" ? t.var : `${t.coeff}*${t.var}`)).join(" + ");
-    return `${id}: ${sum} ${found.op} ${found.rhs}${found.statement ? ` (${found.statement})` : ""}`;
-  }
-
   function runCard(r) {
     if (r.active) return null;
     if (r.stale_core) {
@@ -681,7 +698,7 @@
       const node = el("article", "card proof",
         el("div", "card-head", el("h3", "card-title", "SPEC_INFEASIBILITY_CERTIFIED"), badge("exit 2 \u00B7 proof", "proof")),
         el("p", "notice", `These requirements cannot all hold. Builder spend ${F.usd(r.spent_usd)}. Each core below is a minimal set of clauses that contradict each other.`),
-        ...(r.certificates || []).map((c) => el("div", "", el("span", "micro-label", c.prover_backend), el("ul", "clauses", ...c.mus_clause_ids.map((id) => el("li", "", clauseText(r, id)))))));
+        ...(r.certificates || []).map((c) => el("div", "", el("span", "micro-label", c.prover_backend), el("ul", "clauses", ...c.mus_clause_ids.map((id) => el("li", "", F.clause(r.design && r.design.constraints, id)))))));
       node.id = "infeasible-card";
       return node;
     }
@@ -806,9 +823,10 @@
 
   async function sendMessage(text) {
     if (state.planning) return;
-    // Anything written as a project tag is a lookup, never a planner prompt.
-    const tagged = /^@project:(\S+)$/.exec(text);
-    if (tagged) return openTagged(encodeURIComponent(tagged[1])).catch(report);
+    // Anything that starts with a project tag is a lookup, never a planner prompt.
+    const tagged = /^@project:(\S+)(?:\s+([\s\S]*))?$/.exec(text);
+    if (tagged) return openTagged(encodeURIComponent(tagged[1]), (tagged[2] || "").trim(), text).catch(report);
+    if (text.startsWith("@project:")) return note("Write the project id straight after @project: to look it up.");
     if (text.startsWith("/")) return command(text);
     const direct = state.compose === "direct";
     state.planning = true;

@@ -5,7 +5,8 @@
      count    whole numbers with thousands separators.      usd      4 decimals; caps 2 when exact.
      metric   signed quantities (progress change).          prob     beliefs in [0, 1], 2 decimals.
      percent  a ratio in [0, 1], 1 decimal.                 ms       durations.
-     clock    mm:ss.                                        digest   the first 12 characters of a hash. */
+     clock    mm:ss.                                        digest   the first 12 characters of a hash.
+     clause   "C1: frame_bytes >= 80 (statement)" for a numeric clause id; any other id stands alone. */
 (function (root) {
   const DASH = "\u2014";
   const NOISE = 1e-12;
@@ -60,9 +61,15 @@
     return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
   }
   const digest = (value) => (typeof value === "string" && value ? value.slice(0, 12) : DASH);
+  function clause(constraints, id) {
+    const found = (constraints || []).find((c) => c.id === id);
+    if (!found) return String(id);
+    const sum = found.lhs.map((t) => (t.coeff === "1" ? t.var : `${t.coeff}*${t.var}`)).join(" + ");
+    return `${id}: ${sum} ${found.op} ${found.rhs}${found.statement ? ` (${found.statement})` : ""}`;
+  }
 
   // An intact run whose verifier core has since changed is refused like a tampered one, but never called one.
   const staleCore = (error) => String(error && error.message).startsWith("FROZEN_CORE_DRIFT");
 
-  root.PolyfaxFormat = Object.freeze({ DASH, staleCore, count, usd, metric, prob: (v) => fixed(v, 2), percent, ms, clock, digest });
+  root.PolyfaxFormat = Object.freeze({ DASH, staleCore, count, usd, metric, prob: (v) => fixed(v, 2), percent, ms, clock, digest, clause });
 })(window);

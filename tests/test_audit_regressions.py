@@ -6,6 +6,7 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -278,7 +279,8 @@ def test_an_unzipped_archive_passes_the_audit_and_every_member_is_scanned(tmp_pa
             "design.json", "certificate.json", "BUILD_DOSSIER.md"} <= names
     assert cli(tmp_path, None, "audit", str(target)) == 0
     # A copy of the CLI outside any project can audit it too.
-    done = subprocess.run(["polyfax", "audit", str(target)], cwd=tmp_path, capture_output=True, text=True)
+    done = subprocess.run([sys.executable, "-m", "polyfax_agent.cli", "audit", str(target)], cwd=tmp_path,
+                          capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
 
     # A secret sealed into the dossier still stops the export.
@@ -672,7 +674,7 @@ def test_an_unknown_project_is_a_404_and_reaches_no_model(tmp_path):
         assert client.get(f"/api/v1/projects/{wanted}").status_code == 404, wanted
     assert transport.seen == []
     # Anything written as a project tag is looked up; it is never sent on as a planning request.
-    assert r"/^@project:(\S+)$/" in _js("app.js")
+    assert r"/^@project:(\S+)(?:\s+([\s\S]*))?$/" in _js("app.js")  # text after the tag is still a lookup
 
 
 def test_the_context_panel_is_persisted_and_labelled():
