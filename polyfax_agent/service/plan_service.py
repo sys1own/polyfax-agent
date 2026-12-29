@@ -317,6 +317,9 @@ class PlanService:
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
                 "text": "Planner is drafting the contract. Nothing is being built."})
             self._publish_budget(project_id, session_id or "plan")
+            if not service.toolchain_known():
+                self.broker.publish(project_id, session_id or "plan", "planner_call", {
+                    "text": "Checking which languages this host can build (first request only).", "phase": "audit"})
             try:
                 if refine:
                     card = planner.clarify(session_id, message, reference=reference, reference_report=used)

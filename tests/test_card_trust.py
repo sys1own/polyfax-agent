@@ -447,21 +447,22 @@ def test_a_part_the_second_reading_names_is_flagged_only_on_the_requests_own_wor
 
 # ---- 4: planning time ------------------------------------------------------------------------------------------
 
-NAMES = ["check_a", "check_b", "check_c"]
+NAMES = ["check_a", "check_b", "check_c", "check_d", "check_e"]
 
 
 def three_units():
     units = [{**CORE, "name": n, "signature": f"{n}(QIn) -> QOut ! E_AMOUNT"} for n in NAMES]
-    return {"CONTRACT": {"title": "three", "types": TYPES, "units": units},
+    return {"CONTRACT": {"title": "five", "types": TYPES, "units": units},
             "CASES": {"cases": [c for n in NAMES for c in raw_cases(n)]}}
 
 
 class Gauge(Reviewer):
-    """Records how many case calls were in flight together. With `meet`, each waits for the other."""
+    """Records how many case calls were in flight together. With `meet`, each after the first waits for another."""
 
     def __init__(self, meet=None, **kwargs):
         super().__init__(quota_truth, **kwargs)
         self.meet, self.now, self.most, self.lock = meet, 0, 0, threading.Lock()
+        self.started: list[int] = []  # how many case calls were in flight as each one began
 
     def complete(self, payload):
         if "MODE: CASES" not in payload["messages"][1]["content"]:
@@ -469,8 +470,10 @@ class Gauge(Reviewer):
         with self.lock:
             self.now += 1
             self.most = max(self.most, self.now)
+            self.started.append(self.now)
+            first = len(self.started) == 1
         try:
-            if self.meet:
+            if self.meet and not first:
                 self.meet.wait()
             return super().complete(payload)
         finally:
@@ -478,11 +481,13 @@ class Gauge(Reviewer):
                 self.now -= 1
 
 
-def test_case_batches_run_side_by_side(tmp_path):
+def test_the_first_case_batch_goes_alone_and_the_rest_side_by_side(tmp_path):
     transport = Gauge(threading.Barrier(2, timeout=30), planner=three_units())
-    card = service(tmp_path, transport).draft("Three quota checks.")
+    card = service(tmp_path, transport).draft("Five quota checks.")
+    assert transport.started[:2] == [1, 1], "nothing runs beside the call that writes the shared prefix"
     assert transport.most == 2 and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert [c for c in card.oracle_preview] == NAMES
+    assert [mode for mode, _ in transport.seen].count("REVIEW") == 1, "45 inputs are read in one call"
     assert all(card.oracle_preview[n]["ok"] + card.oracle_preview[n]["nok"] == 9 for n in NAMES)
 
 

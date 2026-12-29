@@ -769,7 +769,17 @@
     node.dataset.state = c.card_state;
     node.dataset.digest = (locked && run() && run().blueprint_digest_0x07) || c.blueprint_digest || "";
 
-    const stateBadge = badge(stale ? "STALE_EDITED" : c.card_state.replace(/_/g, " "), stale || direct ? "warn" : c.card_state === "INFEASIBLE" ? "proof" : locked || c.card_state === "READY_FOR_APPROVAL" ? "ok" : "");
+    const flags = (c.checks && c.checks.flags) || [];
+    const undecided = () => flags.filter((f) => f.blocking || !state.acceptedChecks.has(checkKey(c, f))).length;
+    const stateBadge = badge("", "");
+    // A card is not ready while it still asks something of the approver, whatever the audit said of the design.
+    const paintState = () => {
+      const waiting = open && !stale ? undecided() : 0;
+      stateBadge.textContent = waiting ? `NEEDS DECISIONS (${waiting})` : stale ? "STALE_EDITED" : c.card_state.replace(/_/g, " ");
+      const tone = waiting || stale || direct ? "warn" : c.card_state === "INFEASIBLE" ? "proof" : locked || c.card_state === "READY_FOR_APPROVAL" ? "ok" : "";
+      stateBadge.className = `badge ${tone}`;
+    };
+    paintState();
     node.append(el("div", "card-head",
       el("h3", "card-title", direct ? "Direct-to-Builder assumptions" : revision ? `Revision card: ${c.architecture_summary.title}`
         : enrichment ? `Oracle enrichment: ${c.architecture_summary.title}` : c.architecture_summary.title),
@@ -794,10 +804,10 @@
     const problems = [...(c.autospec_audit.findings || []), ...(c.open_questions || [])];
     if (problems.length && !stale) node.append(el("p", "notice warn", problems.slice(0, 5).join(" \u00B7 ")));
 
-    const flags = (c.checks && c.checks.flags) || [];
     const canCorrect = !locked && !stale && (open || c.card_state === "NEEDS_CLARIFICATION");
-    const unaccepted = () => flags.some((f) => f.blocking || !state.acceptedChecks.has(checkKey(c, f)));
+    const unaccepted = () => undecided() > 0;
     const toggled = () => {
+      paintState();
       const approve = node.querySelector("#approve-run");
       if (approve) approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
     };

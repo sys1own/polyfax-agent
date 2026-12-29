@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from polyfax_agent.planner.language_preflight import requested_languages
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 
 _LANGUAGES = (
@@ -42,6 +43,13 @@ def _asked(pattern: re.Pattern[str], request: str) -> str:
             start = max(0, request.rfind(" ", 0, max(0, match.start() - 24)) + 1)
             found = " ".join(request[start:match.end() + 24].split())
     return found
+
+
+def required_languages(request: str) -> list[str]:
+    """The languages the request plainly asks to build in, for the drafter to hear before it starts. A name must
+    pass both readings: the one that refuses unbuildable requests and the one that later looks for missing units."""
+    targets = requested_languages(request)
+    return [language for language, _, pattern in _LANGUAGES if language in targets and _asked(pattern, request)]
 
 
 def _reads_arguments(design: BuildSpec, unit: UnitDesign) -> bool:

@@ -17,14 +17,15 @@ import httpx
 from polyfax_agent.control import credentials
 from polyfax_agent.control.json_recovery import JsonRecoveryError, decode_json_4tier
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing
-from polyfax_agent.schemas.errors import CallCancelled, PreflightError, ProviderError
+from polyfax_agent.schemas.errors import BudgetExhausted, CallCancelled, PreflightError, ProviderError
 
 FLASH = "deepseek-flash"
 PRO = "deepseek-v4-pro"
 # "planner" is Plane 1 and can be chosen (see `planner_model`). The architecture note is read by a person, not
 # locked into a card, so it stays on the fast model.
 ROLE_MODEL = {
-    "planner": PRO, "planner_cases": FLASH, "planner_note": FLASH, "role1_architect": PRO,
+    "planner": PRO, "planner_cases": FLASH, "planner_note": FLASH, "planner_repair": FLASH,
+    "planner_reconcile": FLASH, "role1_architect": PRO,
     "role2_translator": FLASH, "role3_compiler": FLASH, "role4_dual_critic": FLASH,
 }
 PLANNER_MODEL_ENV = "POLYFAX_PLANNER_MODEL"
@@ -36,6 +37,10 @@ TRUNCATION_RETRY_TOKENS = 8192
 PLANNER_PRO_TOKENS = 16384
 PLANNER_PRO_RETRY_TOKENS = 24576
 PLANNER_PRO_FLOOR_TOKENS = 6144
+# Recomputing the check values of disputed cases takes thought. The fast model with thinking on does it in seconds;
+# the planner model needs most of a minute and several times the price for the same answers.
+RECONCILE_TOKENS = 16384
+RECONCILE_FLOOR_TOKENS = 4096
 # The provider's default effort is "high", at which one call can reason past its whole output ceiling and a
 # multi-call plan outruns both its allowance and the person waiting. "low" still reasons.
 PLANNER_EFFORT_ENV = "POLYFAX_PLANNER_REASONING_EFFORT"
@@ -53,6 +58,13 @@ CONNECT_TIMEOUT_SECONDS = 15.0
 IDLE_READ_TIMEOUT_SECONDS = 120.0
 ATTEMPT_DEADLINE_SECONDS = 900.0
 ATTEMPTS = 3
+# A reply whose only fault is its JSON syntax is put right by the fast model: writing it out again with the planner
+# model costs another full round of reasoning.
+REPAIR_SYSTEM = "You repair the syntax of a JSON document. You never change what it says."
+REPAIR_NOTE = ("MODE: REPAIR\nThe text under BROKEN was meant to be one JSON object and does not decode. Reply "
+               "with that object as valid JSON. Fix only quotes, commas, brackets and escapes: keep every key, name, "
+               "number and sentence exactly, and add nothing.\n\n## BROKEN\n")
+REPAIR_MAX_TOKENS = 16384
 log = logging.getLogger(__name__)
 
 
@@ -141,6 +153,8 @@ class DeepSeekTransport:
         for attempt in range(ATTEMPTS):
             if attempt:
                 log.warning("DeepSeek attempt %d of %d failed (%s); retrying", attempt, ATTEMPTS, problem)
+                if counters is not None:  # the caller's thread reports it
+                    counters["retry"] = f"DeepSeek attempt {attempt} of {ATTEMPTS} failed ({problem}); trying again"
                 cancel.wait(2.0 * attempt)
             _raise_if_cancelled(cancel)
             deadline = time.monotonic() + self.deadline
@@ -247,6 +261,9 @@ class Provider:
         # Called every `pulse_seconds` of a running call with (its label, "reasoning" | "writing", seconds so far).
         self.pulse: Callable[[str, str, float], None] | None = None
         self.pulse_seconds = PULSE_SECONDS
+        # Told (label, why) before anything is asked a second time, so that no repeated call goes unexplained.
+        self.on_retry: Callable[[str, str], None] | None = None
+        self._unparsed = ""  # the text of the last reply that did not decode
 
     def model(self, role: str) -> str:
         if role == "planner":
@@ -259,7 +276,7 @@ class Provider:
         """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
         cancel = self.cancel_event
         emit_heartbeats = self.pulse is not None or self.observer is not None
-        if cancel is None and not emit_heartbeats:
+        if cancel is None and not emit_heartbeats and self.on_retry is None:
             return self.transport.complete(payload)
         outcome: list[tuple[bool, Any]] = []
         finished = threading.Event()
@@ -283,9 +300,19 @@ class Provider:
 
         started = time.monotonic()
         due = started + self.pulse_seconds
+        told = ""
+
+        def report_retry() -> None:
+            nonlocal told
+            said = counters.get("retry", "")
+            if said != told:
+                told = said
+                self._retrying(label, said)
+
         threading.Thread(target=work, name="polyfax-model-call", daemon=True).start()
         while not finished.wait(0.05):
             _raise_if_cancelled(cancel)
+            report_retry()
             if emit_heartbeats and time.monotonic() >= due:
                 elapsed = time.monotonic() - started
                 due += self.pulse_seconds
@@ -302,6 +329,7 @@ class Provider:
                                   output_tokens=output_tok)
                 except Exception:
                     log.exception("could not observe heartbeat for running model call")
+        report_retry()
         ok, value = outcome[0]
         if not ok:
             raise value
@@ -324,6 +352,11 @@ class Provider:
             wanted = max(max_tokens, PLANNER_PRO_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, wanted)
             max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it
+        elif role == "planner_reconcile":
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "low"
+            room = self.governor.affordable_output(role, model, estimated, RECONCILE_TOKENS)
+            max_tokens = room if room >= RECONCILE_FLOOR_TOKENS else RECONCILE_TOKENS
         elif model == PRO:
             max_tokens = max(max_tokens, 6144)
             payload["reasoning_effort"] = "low"
@@ -348,6 +381,7 @@ class Provider:
             value = decode_json_4tier(done.text)[0]
         except JsonRecoveryError:
             value = None
+        self._unparsed = "" if value is not None else done.text
         cut_off = value is None and done.finish_reason == "length"
         self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, value is not None, label, prefix_digest, done.finish_reason, max_tokens,
@@ -380,12 +414,43 @@ class Provider:
                     raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
                                         "reply; ask for fewer or smaller units")
                 raised = True
+                self._retrying(label, f"the reply was cut off at {used} output tokens; asking again for a compact one "
+                                      f"with room for {ceiling}")
                 if self.model(role) != PRO:
                     penalty = 0.15
             elif reworded or raised:
                 return None
             else:
+                if role in ("planner", "planner_cases") and self.model(role) == PRO:
+                    fixed = self._repair_syntax(label, self._unparsed)
+                    if fixed is not None:
+                        return fixed
+                self._retrying(label, "the reply was not one complete JSON object; asking again")
                 prompt, reworded = user + UNPARSED_NOTE, True
+
+    def _retrying(self, label: str, reason: str) -> None:
+        log.warning("%s retry: %s", label, reason)
+        if self.on_retry:
+            try:
+                self.on_retry(label, reason)
+            except Exception:  # a progress line that cannot be written must not lose a paid call
+                log.exception("could not report a retry")
+
+    def _repair_syntax(self, label: str, broken: str) -> dict[str, Any] | None:
+        """The reply with only its JSON syntax mended by the fast model, or None when that cannot be trusted."""
+        if "{" not in broken:
+            return None
+        self._retrying(label, "the reply was not valid JSON; mending its syntax with the fast model")
+        room = min(REPAIR_MAX_TOKENS, max(4096, estimate_tokens(broken) * 3 // 2))
+        try:
+            value = self.call("planner_repair", REPAIR_SYSTEM, REPAIR_NOTE + broken, label=f"{label}:repair",
+                              max_tokens=room)
+        except (BudgetExhausted, ProviderError):
+            return None
+        # A key the broken text never held was made up, so the reply is not that text put right.
+        if not value or not all(json.dumps(key) in broken for key in value):
+            return None
+        return value
 
     def _observe(self, phase: str, **record: Any) -> None:
         if self.observer:

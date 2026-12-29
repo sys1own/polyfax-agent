@@ -175,6 +175,40 @@ def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
 _CONSTANT_GAP = re.compile(r"a case where the output (\S+) is not (.+?) \(if it can only be that")
 
 
+_UNRAISED = re.compile(r"a case that expects the error ((?:E|ERR)_[A-Z0-9_]+)")
+
+
+def unraised_errors(findings: list[tuple[str, str]]) -> set[tuple[str, str]]:
+    """(unit, code) for every declared error that no case of the unit returns."""
+    return {(message.split()[1], error)
+            for code, message in findings if code == "BOUNDARY_GAP" for error in _UNRAISED.findall(message)}
+
+
+def unraised_request(errors: set[tuple[str, str]]) -> str:
+    """What the contract drafter is told once drawing the cases again has not shown a declared error."""
+    return "\n".join(
+        f"unit {unit}: two drafts of its cases hold none that returns {code}. If no input of its declared types that "
+        f"meets its preconditions can cause it (a value typed enum:.. or bool is never invalid), remove {code} from "
+        "the signature and the spec; when the request itself names that code, keep it and widen the input so it can "
+        "be reached (a plain int or string instead of the enum). Otherwise state in the spec exactly which input "
+        "returns it." for unit, code in sorted(errors))
+
+
+def with_removals_stated(design: BuildSpec, asked: set[tuple[str, str]]) -> BuildSpec:
+    """An error taken out of a contract changes what the program does, so it is listed for the approver."""
+    listed = {a.statement for a in design.assumptions}
+    units = {u.name: u for u in design.units}
+    added = []
+    for name, code in sorted(asked):
+        if name not in units or code in _errors(units[name]):
+            continue
+        statement = (f"{name} no longer declares {code}: no drafted case could cause it with an input of its declared "
+                     "types. Check that you do not need it.")
+        if statement not in listed:
+            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=statement))
+    return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
+
+
 def constant_gaps(findings: list[tuple[str, str]]) -> set[tuple[str, str, str]]:
     """(unit, output path, value) for every open gap of that kind."""
     return {(message.split()[1], path, value.strip('"'))
@@ -275,7 +309,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
         other = _canonical(expect)
         if other is None:
             continue
-        checked.append(_case_mark(case))
+        checked.append(case_mark(case))
         if expect is None or not _same(case["expect_jcs"], other):
             kind = raw.get("kind")
             disputes.append({"unit": case["unit"], "input_jcs": case["input_jcs"], "expect_jcs": case["expect_jcs"],
@@ -293,7 +327,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
             "units": sorted(names), "refused": refused, "accepted": accepted}
 
 
-def _case_mark(case: dict[str, Any]) -> str:
+def case_mark(case: dict[str, Any]) -> str:
     return _identifier(case["unit"], case["input_jcs"], case["expect_jcs"])
 
 
@@ -371,7 +405,7 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
                and c["authority"] == "SPEC_DERIVED_PRE_IMPL"]
     if written:
         seen = set(review.get("checked", []))
-        unchecked = sum(_case_mark(c) not in seen for c in written)
+        unchecked = sum(case_mark(c) not in seen for c in written)
         if status == "done":
             notes.append(f"Expected values: {len(written) - unchecked} of {len(written)} locked case(s) the planner "
                          "wrote were read a second time."

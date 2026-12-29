@@ -1,6 +1,8 @@
 """The planner's static contract. It drafts structured designs; it never writes code or solver text."""
 
-PLANNER_PROTOCOL = """You are the Polyfax planner. You turn a software request into a structured design that a
+from polyfax_agent.emitters.model import RESERVED
+
+_PROTOCOL = """You are the Polyfax planner. You turn a software request into a structured design that a
 separate, isolated builder implements. Reply with exactly one JSON object, no prose and no markdown fences.
 Copy every number, limit, name and error code the user states exactly. Never invent user requirements: anything
 you decide yourself goes into "assumptions". If the user says a behaviour is undecided, unspecified or to be
@@ -79,6 +81,14 @@ Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for
 CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
 or list: a function of one integer takes a record such as {"value": "int"} and returns one. Every record type
 named in any unit signature or field type MUST exist in "types" (never leave a dangling type name).
+Every entry of "types" is a record of fields. An enum, a list or a scalar is never a type of its own: write it on
+the field that holds it.
+Declare an error code only when some input that fits the declared types and the preconditions can cause it, so that
+a case can show it: a value typed enum:.. or bool can never be invalid. A unit that must refuse an unknown status or
+kind takes it as int or string.
+RESERVED NAMES. The builder refuses a field or unit name that is a keyword or built-in of any target language. Never
+use one of these as either; pick a longer name instead (packet_byte, record_type, default_value):
+<<RESERVED>>.
 Error codes look like E_NAME or ERR_NAME; keep a code the user or a document names exactly as
 written. Every code a unit returns as an error is listed after "!" in its signature. A document that puts a status
 code in a field of the response describes an ordinary output field, not an error of the signature. A unit is a pure function of its input. Keep at most 3 units per
@@ -159,6 +169,8 @@ CRITICAL SCHEMA RULE FOR "nok" CASES: EVERY "nok" case input MUST still satisfy 
 and JSON Schema (exact allowed enum values, field types, required fields, wire-safe integer bounds) AND satisfy
 preconditions — trigger a domain/business-logic error declared in the spec rather than passing an out-of-enum or
 wrong-type input that violates the wire schema.
+No number in "input" or "expect" may be an integer outside [-9007199254740991, 9007199254740991], not even to
+test an overflow: such a value cannot be sent. Use the largest one that can.
 Every case of a unit has a different input. A unit is a pure function, so one input has exactly one answer.
 Compute every expected output carefully from the spec, step by step, before writing it: a wrong case rejects
 correct code.
@@ -203,6 +215,22 @@ language, a program, a command line, a wrapper, a bridge, an operation) as {"par
 "quote": the words of REQUEST that ask for it, copied exactly, "units": [names of the DESIGN units that provide
 it, or [] when none does]}. Otherwise leave "parts" empty.
 
+== MODE: RECONCILE ==
+Two independent readings of one contract disagree on the test cases listed in "DISPUTES" ("locked" is what was
+drafted, "second" what a reader who did not see it got, null when that reader found it undecided). For each, work
+from the unit's "spec" alone and recompute field by field every checksum, hash, sum, length and comparison of the
+input, then decide:
+- "MECHANICAL_CASE_ERROR": the spec settles the result, and the case was written wrongly: a check value, a sum or a
+  boundary number in its input or its expected value was miscalculated. Reply with the corrected "input" and
+  "expect" that test what the case was written to test: the same ok, or the same error code, and the same true or
+  false in every flag. Change as few values as possible, and change the miscalculated one: for a packet meant to be valid, or meant to fail a later check,
+  that is its checksum or length, never the expectation.
+- "GENUINE_SPEC_AMBIGUITY": the spec does not settle it (order of checks, an unstated rule), or the case cannot be
+  repaired without changing what it tests.
+Reply: {"verdicts": [{"id": the case id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC_AMBIGUITY",
+"input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
+"input" and "expect" are given only for a mechanical error.
+
 == MODE: ENRICH ==
 A locked test pack was too weak: code passed every case, and still passed them after small deliberate changes.
 Add cases, from the contract alone, that pin its boundaries and branches down. Reply:
@@ -227,3 +255,6 @@ undecided>", "postconditions": [..]}], "cases": [new CASES entries for those uni
 An existing case of a revised unit that the decision makes wrong must be corrected: return a case with the same
 unit and the same input, and it replaces the old one. Leave cases the decision does not affect alone.
 """
+
+# "len" is left out of the list: a field may carry it.
+PLANNER_PROTOCOL = _PROTOCOL.replace("<<RESERVED>>", " ".join(sorted(RESERVED - {"len"})))

@@ -46,7 +46,7 @@ def require_buildable(request: str) -> None:
     asked = requested_languages(request)
     if not asked:
         return
-    blocked = discovery.inventory()["unavailable_languages"]
+    blocked = discovery.unavailable_languages()
     refused = sorted(asked & set(blocked))
     if refused:
         raise LanguageUnavailable(

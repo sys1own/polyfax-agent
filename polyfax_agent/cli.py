@@ -7,6 +7,7 @@ import os
 import secrets
 import shlex
 import sys
+import threading
 import webbrowser
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -564,7 +565,7 @@ def setup_tools(check_only: bool, no_system: bool) -> None:
 @cli.command()
 def capabilities() -> None:
     """Show languages, emitters, tools and the sandbox backend found on this machine."""
-    click.echo(json.dumps(service.capabilities(), indent=2))
+    click.echo(json.dumps(service.capabilities(refresh=True), indent=2))
 
 
 @cli.command()
@@ -614,6 +615,8 @@ def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | N
     studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
                     transport=context.transport, planner_model=planner_model, cases_model=cases_model,
                     planner_daily_cap_usd=planner_daily_cap)
+    # Probing the build tools takes as long as the slowest of them, so it starts now rather than on the first request.
+    threading.Thread(target=service.warm_toolchain, name="polyfax-toolchain", daemon=True).start()
     token = os.environ.get("POLYFAX_WEB_TOKEN") or secrets.token_urlsafe(24)
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
     url = f"http://{shown}:{port}/?token={token}"

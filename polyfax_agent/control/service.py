@@ -26,7 +26,7 @@ from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.storage.state_db import StateDB
-from polyfax_agent.toolchain import setup
+from polyfax_agent.toolchain import discovery, setup
 from polyfax_agent.toolchain.discovery import REQUIRED, REQUIREMENT_NOTES, inventory
 from polyfax_agent.verify_core import frozen
 
@@ -128,7 +128,9 @@ def replay(run_dir: Path) -> dict[str, Any]:
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def capabilities() -> dict[str, Any]:
+def capabilities(*, refresh: bool = False) -> dict[str, Any]:
+    if refresh:
+        discovery.refresh()
     found = inventory()
     blocked = found["unavailable_languages"]
     languages = {}
@@ -151,10 +153,22 @@ def capabilities() -> dict[str, Any]:
     }
 
 
+def toolchain_known() -> bool:
+    """Whether the planner can ask which languages this host builds without waiting on a probe."""
+    return discovery.languages_known()
+
+
+def warm_toolchain() -> None:
+    """Answer the toolchain questions ahead of the first request that asks them."""
+    discovery.unavailable_languages()
+    inventory()
+
+
 def setup_tools(*, check_only: bool = False, system: bool = True,
                 log: Callable[[str], None] = lambda line: None) -> tuple[dict[str, Any], str]:
     """The tool report of this host, installing what is missing unless `check_only`, and its printable table."""
     report = setup.setup_tools(check_only=check_only, system=system, log=log)
+    discovery.refresh()  # what was just installed is asked again
     return report, setup.table(report)
 
 

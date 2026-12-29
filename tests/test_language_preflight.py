@@ -19,8 +19,7 @@ ROUTER = "Build a Python router deciding which requests can go through."
 
 @pytest.fixture
 def missing(monkeypatch):
-    real = discovery.inventory
-    monkeypatch.setattr(discovery, "inventory", lambda: {**real(), "unavailable_languages": MISSING})
+    monkeypatch.setattr(discovery, "unavailable_languages", lambda: dict(MISSING))
 
 
 @pytest.mark.parametrize(("request_text", "languages"), [

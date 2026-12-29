@@ -17,7 +17,18 @@ from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, 
 from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.consistency.satisfiability import wire_overflow_witnesses
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
-from polyfax_agent.emitters.model import MAX_SAFE, WIRE_INT_MAX, WIRE_INT_MIN, Unit, Workspace, drop_nulls, violations
+from polyfax_agent.emitters.model import (
+    MAX_SAFE,
+    NAME_RE,
+    RESERVED,
+    TYPE_RE,
+    WIRE_INT_MAX,
+    WIRE_INT_MIN,
+    Unit,
+    Workspace,
+    drop_nulls,
+    violations,
+)
 from polyfax_agent.sandbox import z3_worker
 from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
@@ -411,6 +422,82 @@ def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOut
                 "Bound input domains and collection lengths in preconditions so outputs stay in wire range, or "
                 "declare an overflow error code (e.g. E_OVERFLOW) and state in spec that out-of-range results "
                 "return it.")
+
+
+# The workspace stops at the first name it refuses, which also hides every later stage from the drafter. The two
+# functions below list all of them at once, and give a copy with plain names so those stages can still be run.
+_PLAIN_SUFFIX = "_renamed"
+_TAKEN_TYPES = frozenset({"Value", "PolyError", "Option", "Result", "String"})
+
+
+def _reserved_field(name: str) -> bool:
+    return name in RESERVED and name != "len"
+
+
+def name_problems(design: BuildSpec) -> list[str]:
+    """One line for every type, field and unit name the builder cannot use."""
+    if design.mode != "GREENFIELD":
+        return []
+    said = []
+    for type_name, fields in design.types.items():
+        if not TYPE_RE.match(type_name) or type_name in _TAKEN_TYPES:
+            said.append(f"bad type name {type_name!r}")
+        said += [f"field name {type_name}.{name} is reserved or malformed" for name in fields
+                 if not NAME_RE.match(name) or _reserved_field(name)]
+    said += [f"unit name {u.name!r} is reserved or malformed" for u in design.units
+             if not NAME_RE.match(u.name) or u.name in RESERVED]
+    return [f"DANGLING_SYMBOL_REF: {line}; choose another name everywhere it is used" for line in said]
+
+
+def _renamed_spec(value: Any, fields: dict[str, str]) -> Any:
+    """An emitter spec names fields as the value of "name" or "var", and as the keys of "outputs"."""
+    if isinstance(value, list):
+        return [_renamed_spec(item, fields) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {}
+    for key, item in value.items():
+        if key in ("name", "var") and isinstance(item, str):
+            out[key] = fields.get(item, item)
+        elif key == "outputs" and isinstance(item, dict):
+            out[key] = {fields.get(k, k): _renamed_spec(v, fields) for k, v in item.items()}
+        else:
+            out[key] = _renamed_spec(item, fields)
+    return out
+
+
+def with_plain_names(design: BuildSpec) -> tuple[BuildSpec, dict[str, str]]:
+    """(`design` with every reserved name suffixed, {new name: the drafted one}). For reading only."""
+    if design.mode != "GREENFIELD":
+        return design, {}
+    fields = {n: n + _PLAIN_SUFFIX for record in design.types.values() for n in record if _reserved_field(n)}
+    types = {t: t + _PLAIN_SUFFIX.title().strip("_") for t in design.types if t in _TAKEN_TYPES}
+    units = {u.name: u.name + _PLAIN_SUFFIX for u in design.units if u.name in RESERVED}
+    if not (fields or types or units):
+        return design, {}
+
+    def words(text: str, mapping: dict[str, str]) -> str:
+        for old, new in mapping.items():
+            text = re.sub(rf"\b{re.escape(old)}\b", new, text)
+        return text
+
+    def members(text: str) -> str:
+        for old, new in fields.items():
+            text = re.sub(rf"(?<=\.){re.escape(old)}\b", new, text)
+        return text
+
+    data = design.model_dump(mode="json")
+    data["types"] = {types.get(t, t): {fields.get(n, n): words(kind, types) for n, kind in record.items()}
+                     for t, record in data["types"].items()}
+    for unit in data["units"]:
+        unit["name"] = units.get(unit["name"], unit["name"])
+        unit["signature"] = words(words(unit["signature"], types), units)
+        unit["callees"] = [units.get(c, c) for c in unit["callees"]]
+        for key in ("preconditions", "postconditions", "invariants"):
+            unit[key] = [members(p) for p in unit[key]]
+        if unit["emitter_spec_jcs"] and fields:
+            unit["emitter_spec_jcs"] = canonical_jcs(_renamed_spec(json.loads(unit["emitter_spec_jcs"]), fields))
+    return BuildSpec.model_validate(data), {new: old for old, new in {**fields, **types, **units}.items()}
 
 
 def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False) -> AuditOutcome:
