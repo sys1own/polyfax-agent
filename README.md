@@ -159,6 +159,8 @@ With these two tools installed, repository work gains a code graph for planning 
 cargo install --git https://github.com/sys1own/context-bundler --rev e9d49f0e7f315c25344b6f56d8b9f44454d70b2b context-bundler context-builder
 ```
 
+Bundling a GitHub repository into the workspace's Context Vault needs `context-bundler` and `git`.
+
 They are found on `PATH`, or through `POLYFAX_CONTEXT_BUNDLER_BIN` and `POLYFAX_CONTEXT_BUILDER_BIN`.
 
 ---
@@ -231,8 +233,38 @@ If the builder stops on a behaviour the specification does not decide, an **Esca
 
 ### Around the chat
 
-- **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. Below it, the planning context: upload Markdown, PDF, OpenAPI or JSON Schema, CSV or code files (2 MiB each; a file containing a secret is refused), or attach a local repository to patch.
+- **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. Below it, the collapsible Workspace Context and Vault panel, described next.
 - **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
+
+### Workspace context and the Context Vault
+
+The lower part of the left rail is one collapsible panel. Its header always shows what is loaded, for example `2 bundled · 14.2k tok` or `Empty`, and it remembers whether you left it open. The `+ File` and `+ Repo` buttons in the composer open it at the right place. It has three sources:
+
+| Tab | What it adds |
+|---|---|
+| GitHub Repo | A compacted map of a public repository, stored in the Context Vault. |
+| Upload Files | Markdown, PDF, OpenAPI or JSON Schema, CSV or code files (2 MiB each; a file containing a secret is refused). |
+| Local Repo | A repository on this computer to patch. |
+
+**Bundling a public repository.** Paste `https://github.com/owner/repo`, optionally ending in `/tree/branch-or-tag`, choose a profile and press **Bundle**. The server clones it shallowly into a temporary directory, measures it, runs `context-bundler bundle --no-llm` with a budget scaled to its size, stores the map and deletes the clone. No model is called and nothing from the repository is executed.
+
+The size estimate is the bytes of readable source and documentation divided by four. Binaries, lockfiles, vendored and build directories, minified files and files over 512 KiB are left out.
+
+| Raw tokens | Tier | Budget (Auto) |
+|---|---|---|
+| under 12,000 | tiny | 45% of the raw size, held between 1,500 and 4,000; never above the raw size, never below 1,200 |
+| 12,000 to 50,000 | small | 4,000 to 8,000 |
+| 50,000 to 200,000 | medium | 8,000 to 16,000 |
+| 200,000 to 800,000 | large | 16,000 to 24,000 |
+| over 800,000 | very large | 24,000 to 32,000 (reached at 3.2 million) |
+
+Budgets rise in a straight line inside each tier, so a bigger repository never gets a smaller one. **Compact** multiplies the budget by 0.65 (never below 1,200) and **Detailed** by 1.35 (never above 40,000).
+
+Each vault card shows the repository, commit, tier, compacted tokens against budget and compression ratio. **In Planner** mutes or restores it, **Preview** shows the stored map with its BLAKE3 digest, and **Remove** deletes it. Bundling the same repository and branch again replaces its map. A vault holds up to 12 repositories.
+
+**What the planner sees.** Active maps go into Flash's prompt as background reference, sharing a pool of about 24,000 tokens; when they do not fit, longer maps are cut from the end. The builder never reads the vault: only the design on a card you approve crosses to it.
+
+**What is accepted.** Only public `https://github.com` addresses. Other hosts and schemes, embedded credentials, query strings and option-like names are refused. git runs without a shell, without your git configuration or credentials and without prompts, is stopped after 60 seconds, and a repository over 250 MB is refused. The map is screened before it is stored: temporary paths are removed, and strings shaped like secrets or home directory paths are masked. The clone needs network access from the computer running `polyfax serve`; the browser itself still talks only to that server.
 
 ### Engineering inspector (`Ctrl+I`)
 
@@ -335,6 +367,7 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 - The Python to Rust bridge uses a plain C ABI with `ctypes`, not PyO3, and requires identical input and output types.
 - The mutation audit counts only faults caught by a test expectation, not by a crash. A unit that mostly joins strings can fail this gate with correct code, because most planted faults simply crash it. The run then ends with exit 1.
 - The terminal removes credential variables but is not a sandbox.
+- A vaulted repository map is text written by strangers that enters the planner's prompt. The prompt tells Flash not to follow instructions in it, which cannot be guaranteed: read the card before approving it. The maps are context, not verified facts about the repository.
 - There is no gVisor or container launcher and no Windows support.
 - Running under `HOST_SCRUBBED_RLIMIT` does not lower the tier. Check the backend recorded in the dossier.
 
@@ -350,9 +383,9 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 | `polyfax_agent/verify_core/` | Gates, mutation audit, fuzzer, prover, leak scanner; byte-locked by `FROZEN_CORE.lock`. |
 | `polyfax_agent/overlay/`, `emitters/`, `contracts/`, `consistency/` | Wave harness, language backends, upstream tool bridge, specification audit. |
 | `polyfax_agent/governance/` | Budget, refutation ledger, progress and search. |
-| `polyfax_agent/control/`, `planner/` | Builder and planner. |
+| `polyfax_agent/control/`, `planner/` | Builder and planner, including GitHub ingestion and the Context Vault. |
 | `polyfax_agent/docs_writer/`, `export/`, `cli.py` | Dossier and audit, delivery, command line. |
-| `polyfax_agent/service/` | Headless projects, planning, runs, event stream and terminal sessions. |
+| `polyfax_agent/service/` | Headless projects, planning, the Context Vault, runs, event stream and terminal sessions. |
 | `polyfax_agent/web/` | HTTP, server-sent events and WebSocket layer over `service/`. |
 | `polyfax_agent/static/` | The workspace page, styles, scripts, emblem and vendored `marked` and KaTeX. |
 | `tests/` | Offline and live suites. |
