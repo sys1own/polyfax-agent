@@ -505,15 +505,15 @@ def test_a_held_back_stream_does_not_cut_the_log_short(tmp_path):
 
 
 @pytest.mark.skipif(not _playwright() or not shutil.which("cargo"), reason="needs node with playwright, and cargo")
-def test_a_weak_pack_offers_enrichment_instead_of_a_resume_that_keeps_nothing(tmp_path):
+def test_a_weak_pack_offers_enrichment_and_no_resume(tmp_path):
     transport = WebTransport(planner=take_replies(), compile={"take": body(TAKE_RUST)})
     studio = Studio(tmp_path / "projects", transport=transport)
     with _listening(studio) as base:
         out = _browse(ENRICH, {"base": base, "token": TOKEN, "project": _planned(base, "Take from a count.")})
     weak = out["weak"]
     assert weak["primary"] == ["Enrich Oracles"], weak
-    assert "Retry Build" in weak["buttons"] and weak["deck"] == "Retry"
-    assert not any("Re-Buy" in label for label in weak["buttons"])
+    # Resuming would buy the same verdict against the same cases, so neither the card nor the deck offers it.
+    assert weak["buttons"] == ["Open code", "Open dossier", "Enrich Oracles"] and weak["deck"] is None, weak
     assert "did not cover enough boundary/branch conditions for mutation gating" in weak["text"]
     enriched = out["enriched"]
     assert enriched["buttons"] == ["Open code", "Open dossier"] and enriched["deck"] is None, enriched
