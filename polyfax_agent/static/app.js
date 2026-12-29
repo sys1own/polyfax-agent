@@ -702,10 +702,27 @@
     return box;
   }
 
-  async function correctCase(body) {
-    const c = card();
+  // A card edit that asks the planner for new cases runs like any other planner request: shown, and not doubled.
+  async function draftingCases(url, body) {
+    if (state.planning) return;
+    state.planning = true;
+    $("log-box").open = true;
+    renderDeck();
+    const approve = $("approve-run");
+    if (approve) approve.disabled = true;
     try {
-      state.view.card = await api(`/api/v1/plan/${c.card.plan_session_id}/case`, { method: "POST", body: { project_id: state.projectId, ...body } });
+      await planned(url, body);
+    } catch (error) { report(error); }
+    state.planning = false;
+    await refresh().catch(report);
+  }
+
+  async function correctCase(body) {
+    const url = `/api/v1/plan/${card().card.plan_session_id}/case`;
+    const payload = { project_id: state.projectId, ...body };
+    if (body.replace_if_needed) return draftingCases(url, payload);
+    try {
+      state.view.card = await api(url, { method: "POST", body: payload });
       await refresh();
     } catch (error) { report(error); }
   }
@@ -751,7 +768,12 @@
       actions.append(el("label", "", box, " Accept as it is"));
     }
     if (f.other_expect) actions.append(button("link-btn", "Use the second answer", () => correctCase({ case_id: f.case_id, expect: JSON.parse(f.other_expect), kind: f.other_kind || null })));
-    if (f.case_id) actions.append(button("link-btn", "Remove case", () => correctCase({ case_id: f.case_id, drop: true })));
+    if (f.case_id) {
+      const breaks = Boolean(f.drop_would_break_s4);
+      const remove = button("link-btn", breaks ? "Remove & replace" : "Remove case", () => correctCase({ case_id: f.case_id, drop: true, replace_if_needed: breaks }));
+      if (breaks) remove.title = `Removing it would leave the unit short of cases (${f.drop_gap}). One fast planner call drafts a replacement, so the card can still be approved.`;
+      actions.append(remove);
+    }
     row.append(actions);
     return row;
   }
@@ -819,6 +841,13 @@
     if (flags.length && !locked) node.append(fold("checks", `Checks to decide (${flags.length})`, flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true));
     if (resolved.length) node.append(fold("resolved", `Resolved checks (${resolved.length})`, resolved.map((d) => el("div", "check-row", badge(DECISIONS[d.action] || d.action, "ok"), el("p", "", d.message))), false));
     for (const note of (c.checks && c.checks.notes) || []) node.append(el("p", "notice", note));
+    const short = c.checks && c.checks.replace;
+    if (short) {
+      const draft = button("ghost-btn", "Draft replacement case", () => draftingCases(`/api/v1/plan/${c.plan_session_id}/replace`, { project_id: state.projectId }));
+      draft.id = "draft-replacement";
+      draft.disabled = state.planning;
+      node.append(el("div", "row", el("p", "notice warn", `${short.units.join(", ")} has too few locked cases for the audit. One fast planner call drafts what is missing and leaves every other case as it is.`), draft));
+    }
 
     const dirty = () => {
       state.cardEditEpoch += 1;

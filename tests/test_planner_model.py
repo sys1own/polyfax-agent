@@ -397,7 +397,7 @@ def test_every_planner_call_of_a_session_opens_with_the_same_bytes(tmp_path, mon
         "content"]}, "the instructions never change"
     modes = [u.split("MODE: ", 1)[1].split("\n", 1)[0] for u in users]
     assert modes.count("CONTRACT") >= 2 and "CASES" in modes
-    prefixes = {u.split("MODE: ", 1)[0] for u in users}
+    prefixes = {u.split("## REQUEST\n" if "## DESIGN\n" in u.split("MODE: ")[0] else "MODE: ", 1)[0] for u in users}
     assert len(prefixes) == 1, "contract, cases and the follow-up turn share one prefix"
     prefix = prefixes.pop()
     assert "CANARY_WIRE_TABLE" in prefix and prefix.index("octo/first") < prefix.index("octo/second")

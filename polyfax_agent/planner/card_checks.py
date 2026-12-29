@@ -171,6 +171,25 @@ def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
     return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
 
 
+_SHORTFALL = frozenset({"BOUNDARY_GAP", "NO_REJECTION_SCENARIO", "DUPLICATE_ORACLE_CASE", "STUB_PASSES_ORACLE"})
+
+
+def is_case_shortfall(code: str, message: str) -> bool:
+    """A finding that more cases answer: none of those there is wrong."""
+    return code in _SHORTFALL or (code == "VACUOUS_ORACLE" and "needs at least 2 distinct" in message)
+
+
+def short_of_cases(design: BuildSpec, findings: Any) -> list[str]:
+    """Model-compiled units whose cases are sound but too few: cases are added to them, never drawn again."""
+    short = []
+    for unit in design.units:
+        labels = (f"{unit.name}:", f"{unit.name}/", f"unit {unit.name} ")
+        mine = [f for f in findings if f.stage == 4 and f.message.startswith(labels)]
+        if not unit.emitter_kind and mine and all(is_case_shortfall(f.code, f.message) for f in mine):
+            short.append(unit.name)
+    return short
+
+
 # A coverage gap that only the spec can close, when the output really has one value. The wording is the audit's.
 _CONSTANT_GAP = re.compile(r"a case where the output (\S+) is not (.+?) \(if it can only be that")
 

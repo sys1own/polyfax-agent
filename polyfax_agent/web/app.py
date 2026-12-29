@@ -120,6 +120,7 @@ class CaseBody(_Body):
     expect: dict[str, Any] | None = None
     kind: str | None = None
     drop: bool = False
+    replace_if_needed: bool = False
 
 
 class EscalationBody(_Body):
@@ -423,9 +424,15 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         return studio.plans.patch(body.project_id, session_id, changes)
 
     @app.post("/api/v1/plan/{session_id}/case")
-    def correct_case(session_id: str, body: CaseBody):
-        return studio.plans.correct_case(body.project_id, session_id, body.case_id, expect=body.expect,
-                                         kind=body.kind, drop=body.drop)
+    def correct_case(session_id: str, body: CaseBody, request: Request):
+        return planned(request, lambda: studio.plans.correct_case(
+            body.project_id, session_id, body.case_id, expect=body.expect, kind=body.kind, drop=body.drop,
+            replace_if_needed=body.replace_if_needed), project_id=body.project_id)
+
+    @app.post("/api/v1/plan/{session_id}/replace")
+    def replace_cases(session_id: str, body: SessionBody, request: Request):
+        return planned(request, lambda: studio.plans.replace_cases(body.project_id, session_id),
+                       project_id=body.project_id)
 
     @app.post("/api/v1/plan/{session_id}/reaudit")
     def reaudit(session_id: str, body: SessionBody):

@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -293,6 +294,17 @@ class PlanService:
             return f"{head}\n\nReview the assumptions I inferred. Nothing is built until you approve them."
         return f"{head}\n\nThe design passed its audit. Check the card, then approve it to start the builder."
 
+    @staticmethod
+    def _announce(card: Any, lead: str = "Action card") -> dict[str, Any]:
+        """The log line for a card, which calls it ready only when nothing is left to decide."""
+        waiting = len(card.checks.get("flags", []))
+        state = card.card_state
+        if waiting and card.autospec_audit.get("passed") and state not in ("INFEASIBLE", "REFUSED"):
+            text = f"{lead} ready for review: NEEDS_DECISIONS ({waiting} check(s) to decide)"
+        else:
+            text = f"{lead} ready: {state}"
+        return {"text": text, "state": state, "decisions": waiting}
+
     def turn(self, project_id: str, message: str, *, session_id: str | None = None,
              direct: bool = False) -> dict[str, Any]:
         """One chat turn. It drafts or refines a card and never starts a build."""
@@ -343,8 +355,7 @@ class PlanService:
                 "text": self._reply(view), "chips": list(card.clarification_chips)[:3]
                 if card.card_state == "NEEDS_CLARIFICATION" else []})
             self._publish_budget(project_id, card.plan_session_id)
-            self.broker.publish(project_id, card.plan_session_id, "card_ready", {
-                "text": f"Action card ready: {card.card_state}", "state": card.card_state})
+            self.broker.publish(project_id, card.plan_session_id, "card_ready", self._announce(card))
             if card.card_state == "INFEASIBLE":
                 view["run_id"] = self.certify(project_id, card.plan_session_id)
             return view
@@ -444,14 +455,39 @@ class PlanService:
         return view
 
     def correct_case(self, project_id: str, session_id: str, case_id: str, *, expect: dict[str, Any] | None = None,
-                     kind: str | None = None, drop: bool = False) -> dict[str, Any]:
+                     kind: str | None = None, drop: bool = False, replace_if_needed: bool = False) -> dict[str, Any]:
         """The approver's answer for one locked case. The card is audited again and gets new digests."""
         self.check_session(project_id, session_id)
-        card = self.planner(project_id).correct_case(session_id, case_id, expect=expect, kind=kind, drop=drop)
-        self.broker.publish(project_id, session_id, "card_ready", {
-            "text": f"Case {case_id} {'removed' if drop else 'corrected'} by hand: {card.card_state}",
-            "state": card.card_state})
+        done = f"Case {case_id} {'removed' if drop else 'corrected'} by hand. Action card"
+
+        def work() -> Any:
+            return self.planner(project_id).correct_case(session_id, case_id, expect=expect, kind=kind, drop=drop,
+                                                         replace_if_needed=replace_if_needed)
+
+        card = self._edit_card(project_id, session_id, work, calls_model=drop and replace_if_needed)
+        self.broker.publish(project_id, session_id, "card_ready", self._announce(card, done))
         return self.view(project_id, card)
+
+    def replace_cases(self, project_id: str, session_id: str) -> dict[str, Any]:
+        """Draft the cases a card is short of. One planner call for those units, then a blind reading of the new."""
+        self.check_session(project_id, session_id)
+        card = self._edit_card(project_id, session_id,
+                               lambda: self.planner(project_id).replace_cases(session_id), calls_model=True)
+        self.broker.publish(project_id, session_id, "card_ready", self._announce(card))
+        return self.view(project_id, card)
+
+    def _edit_card(self, project_id: str, session_id: str, work: Callable[[], Any], *, calls_model: bool) -> Any:
+        """A card edit that may call the planner holds the project's planner lock and reports its spend."""
+        if not calls_model:
+            return work()
+        lock = self._lock(project_id)
+        if not lock.acquire(blocking=False):
+            raise ServiceError(409, "the planner is still working on the previous message")
+        try:
+            return work()
+        finally:
+            self._publish_budget(project_id, session_id)
+            lock.release()
 
     def escalation(self, project_id: str, session_id: str, run_id: str, answer: str) -> dict[str, Any]:
         """A revision card answering a builder that stopped on an undecided behaviour."""

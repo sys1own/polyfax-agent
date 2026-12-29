@@ -51,10 +51,12 @@ from polyfax_agent.planner.card_checks import (
     constant_gaps,
     constant_request,
     contract_problems,
+    is_case_shortfall,
     only_constant_gaps,
     rejection_request,
     review_questions,
     review_results,
+    short_of_cases,
     unraised_errors,
     unraised_request,
     with_constants_stated,
@@ -96,6 +98,11 @@ _LANGUAGE_ALIASES = {"c++": "cpp20", "c++20": "cpp20", "cpp": "cpp20", "py": "py
 _CATEGORIES = frozenset(get_args(AssumptionDesign.model_fields["category"].annotation))
 _SOURCES = frozenset(get_args(Provenance))
 _ROLE_OF_MODE = {"CASES": "planner_cases", "ENRICH": "planner_cases", "RECONCILE": "planner_reconcile"}
+# Stages that work on one drawn design. Each opens with the same request and contract, byte for byte, and names itself
+# only afterwards, so the provider's cache carries the contract from one stage to the next.
+_ON_THE_CONTRACT = frozenset({"CASES", "REVIEW", "RECONCILE", "ENRICH"})
+_DELTA = ("Reply with only the one or two new cases that fix the problems above, for the units in UNITS. Do not repeat "
+          "an existing case. A list in an input holds at most 4 items.")
 _SHAPE_SYSTEM = "You correct the shape of a JSON document. You never change what it says."
 _PRE_CASE_CONTRACT_CODES = frozenset({
     "WIRE_RANGE_OVERFLOW_UNHANDLED", "UNBOUND_SPEC_PREDICATE", "TAUTOLOGICAL_ASSERTION",
@@ -121,6 +128,29 @@ def _text(value: Any) -> str:
 def _jcs_field(item: dict[str, Any], key: str, default: Any = None) -> str:
     value = item.pop(key, default)
     return "" if value in (None, "", {}) else canonical_jcs(value)
+
+
+def _clip(text: str, limit: int) -> str:
+    """`text` cut at a space or a comma, never inside a word or a value."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 4]
+    at = max(cut.rfind(" "), cut.rfind(","))
+    return (cut[:at] if at > limit // 2 else cut).rstrip(" ,;:") + " ..."
+
+
+def _findings_line(findings: str | list[str], limit: int = 700) -> str:
+    """Findings for the log, one after another: each keeps its code and unit, long example values are shortened, and
+    what does not fit is counted instead of being cut in half."""
+    lines = [line for line in (findings.splitlines() if isinstance(findings, str) else findings) if line.strip()]
+    said: list[str] = []
+    for number, line in enumerate(lines):
+        line = line.split(" Exclude such inputs")[0]
+        item = _clip(re.sub(r"\S{90,}", lambda m: _clip(m.group(0), 84), line), 260)
+        if said and len("; ".join([*said, item])) > limit:
+            return "; ".join(said) + f" (+{len(lines) - number} more)"
+        said.append(item)
+    return "; ".join(said)
 
 
 def _can_raise(node: ast.AST) -> bool:
@@ -338,11 +368,12 @@ def _case_key(case: dict[str, Any]) -> tuple[str, str]:
     return case["unit"], canonical_jcs(json.loads(case["input_jcs"]))
 
 
-def add_cases(kept: list[dict[str, Any]], more: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def add_cases(kept: list[dict[str, Any]], more: list[dict[str, Any]],
+              retired: list[str] | tuple[str, ...] = ()) -> list[dict[str, Any]]:
     """`kept` followed by the cases of `more` whose input is new, numbered so no id repeats. Additive: a new
     case never replaces one that is there."""
     seen = {_case_key(c) for c in kept}
-    used = {c["case_id"] for c in kept}
+    used = {c["case_id"] for c in kept} | set(retired)  # a removed case's id is not handed to another
     added, number = [], 0
     for case in more:
         if _case_key(case) in seen:
@@ -732,6 +763,17 @@ class PlannerService:
                     REFERENCES: f"{REFERENCE_NOTE}\n{reference}" if reference else ""}
         return "".join(f"## {k}\n{v.rstrip()}\n\n" for k, v in sections.items() if v)
 
+    @staticmethod
+    def _asked(mode: str, sections: dict[str, str]) -> str:
+        """What one call asks, after the documents."""
+        def block(name: str) -> str:
+            return f"## {name}\n{sections[name]}\n\n" if sections.get(name) else ""
+
+        shared = ("REQUEST", "DESIGN") if mode in _ON_THE_CONTRACT else ()
+        head = "".join(block(name) for name in shared)
+        return f"{head}MODE: {mode}\n" + "".join(
+            f"\n## {k}\n{v}\n" for k, v in sections.items() if v and k not in shared)
+
     def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str],
               stop: threading.Event | None = None) -> dict[str, Any]:
         if self.provider_for is None:
@@ -739,7 +781,7 @@ class PlannerService:
         provider: Provider = self._provider(payload)
         provider.cancel_event = provider.cancel_event or stop
         prefix = self._prefix(payload)
-        asked = f"MODE: {mode}\n" + "".join(f"\n## {k}\n{v}\n" for k, v in sections.items() if v)
+        asked = self._asked(mode, sections)
         # The documents have pools of their own; what a call asks is bounded here.
         if estimate_tokens(PLANNER_PROTOCOL + asked) > context.INPUT_CAP_TOKENS:
             raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
@@ -751,7 +793,7 @@ class PlannerService:
 
     def _say(self, payload: dict[str, Any], text: str) -> None:
         if self.notify:
-            self.notify(payload["session_id"], text[:900])
+            self.notify(payload["session_id"], _clip(text, 900))
 
     def _provider(self, payload: dict[str, Any]) -> Provider:
         provider: Provider = self.provider_for(payload["session_id"])
@@ -832,14 +874,14 @@ class PlannerService:
             payload["pruned_notes"] = [*payload.get("pruned_notes", []), note]
 
     def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str,
-               existing: list[dict[str, Any]] | None = None) -> list[dict]:
+               existing: list[dict[str, Any]] | None = None, *, delta: bool = False) -> list[dict]:
         batches = [names[start:start + 2] for start in range(0, len(names), 2)]
 
         def job_for(batch: list[str]) -> tuple[str, dict[str, str]]:
             return ("CASES", {
                 "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
                 "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing or [], batch),
-                "PROBLEMS WITH THE PREVIOUS CASES": notes,
+                "PROBLEMS WITH THE PREVIOUS CASES": notes, "DELTA": _DELTA if delta else "",
             })
 
         try:
@@ -866,9 +908,8 @@ class PlannerService:
         if not problems:
             return design, set()
         asked = {key.partition(":")[2] for key, _ in problems if key.startswith("rejection:")}
-        if self.notify:
-            self.notify(payload["session_id"], f"Revising the contract before writing cases. "
-                                               f"{'; '.join(m for _, m in problems)}"[:900])
+        self._say(payload, "Revising the contract before writing cases. "
+                           + _findings_line([m for _, m in problems]))
         try:
             reply = self._contract_call(payload, mode, self._contract_json(design),
                                         "\n".join(m for _, m in problems)[:1500])
@@ -993,7 +1034,7 @@ class PlannerService:
                     asked |= {key.partition(":")[2] for key, _ in unmet if key.startswith("rejection:")}
                     broken = "\n".join([broken, *(message for _, message in unmet)])
                 contract_notes = broken[:4000]
-                self._say(payload, f"Sending the design back before writing cases. {broken}")
+                self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
                 continue
             if mode == "GREENFIELD" and not repaired and not broken:
                 repaired = True
@@ -1013,7 +1054,7 @@ class PlannerService:
                 if cases and thin:
                     # Coverage gaps only add to what is there; anything wrong with a unit's cases redraws them.
                     every = supplied_cases + cases
-                    more = self._cases(payload, design, thin, case_notes, every)
+                    more = self._cases(payload, design, thin, case_notes, every, delta=True)
                     cases = add_cases(every, more)[len(supplied_cases):]
                     redo = [n for n in redo if n not in thin]
                     if redo:
@@ -1052,10 +1093,10 @@ class PlannerService:
             constants, stuck = now, now & constants
             still = unraised_errors([(f.code, f.message) for f in outcome.findings])
             persisting, unraised = still & unraised, still
-            if self.notify and round_number < MAX_DRAFT_ROUNDS:
-                found = "; ".join(f"{f.code}: {f.message}" for f in outcome.findings[:3])
-                self.notify(payload["session_id"], f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found "
-                                                   f"{len(outcome.findings)} problem(s); revising. {found}"[:900])
+            if round_number < MAX_DRAFT_ROUNDS:
+                found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
+                self._say(payload, f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found "
+                                   f"{len(outcome.findings)} problem(s); revising. {found}")
             # A predicate lives in the contract even though the oracle stage is what finds it unusable.
             # A case that breaks a postcondition may mean the postcondition is wrong, so both drafters hear it.
             in_cases = [f for f in outcome.findings if f.stage == 4 and f.code != "UNBOUND_SPEC_PREDICATE"
@@ -1064,8 +1105,7 @@ class PlannerService:
             # A case that names an undeclared code is wrong, or its signature is: both drafters hear that too.
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
-            thin = [u.name for u in design.units if any(
-                f.code == COVERAGE_GAP and f.message.startswith(f"unit {u.name} ") for f in outcome.findings)]
+            thin = short_of_cases(design, outcome.findings)
             if mode == "GREENFIELD" and persisting:  # drawing the cases again did not do it: the contract may be why
                 removable |= persisting
                 contract_notes = f"{contract_notes}\n{unraised_request(persisting)}".strip()
@@ -1191,7 +1231,7 @@ class PlannerService:
     # ---- the second reading -----------------------------------------------------------------------------
 
     def _second_reading(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
-                        planned: list[str]) -> None:
+                        planned: list[str]) -> list[tuple[list[str], dict[str, str]]]:
         """Have the locked cases the planner wrote answered again, by a call that is not shown their answers.
         Only for a card the audit would let through: any other is redrafted before it can be approved."""
         payload["planned"] = planned
@@ -1200,16 +1240,16 @@ class PlannerService:
         payload["repair_notes"] = []
         payload["decisions"] = []
         if not outcome.passed:
-            return
+            return []
         cases = [c.model_dump(mode="json") for c in design.cases if c.case_id in set(planned)]
         impossible = payload["witnesses"]
         names = [u.name for u in design.units if not u.emitter_kind
                  and review_questions(design, [u.name], cases, impossible)]
         if not names:
-            return
+            return []
         if not self.review:
             payload["review"] = {"status": "the second reading is turned off"}
-            return
+            return []
         batches: list[list[str]] = []
         for name in names:
             if batches and (len(batches[-1]) < 2 or len(review_questions(
@@ -1226,10 +1266,12 @@ class PlannerService:
         replies = [r for r in results if isinstance(r, dict)]
         if not replies:
             payload["review"] = {"status": str(results[0])[:200]}
-            return
+            return []
         payload["review"] = review_results(design, cases, impossible, replies, payload["request"])
         failed = next((str(r) for r in results if not isinstance(r, dict)), "")
         payload["review"]["failed"] = failed[:200]
+        return [(batch, job[1]) for batch, job, result in zip(batches, jobs, results, strict=True)
+                if isinstance(result, dict)]
 
     def _review_job(self, payload: dict[str, Any], design: BuildSpec, names: list[str], questions: list[dict],
                     *, list_parts: bool) -> tuple[str, dict[str, str]]:
@@ -1237,7 +1279,22 @@ class PlannerService:
             "REQUEST": payload["request"], "DESIGN": self._contract_json(design), "UNITS": ", ".join(names),
             "INPUTS": canonical_jcs(questions), "LIST PARTS": "yes" if list_parts else ""})
 
-    def _reconcile(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome
+    def _rereading(self, payload: dict[str, Any], design: BuildSpec, units: list[str], questions: list[dict],
+                   readings: list[tuple[list[str], dict[str, str]]]) -> tuple[str, dict[str, str]]:
+        """Ask again about changed inputs, without their expected values.
+
+        The request repeats an earlier reading word for word and appends the new inputs, so the provider's cache can
+        reuse all of it. It shows no expected value and no earlier answer."""
+        earlier = next((sections for names, sections in readings if set(names) & set(units)), None)
+        if earlier is not None:
+            sections = {**earlier, "READ AGAIN": canonical_jcs(questions)}
+            asked = PLANNER_PROTOCOL + self._prefix(payload) + self._asked("REVIEW", sections)
+            if estimate_tokens(asked) <= context.INPUT_CAP_TOKENS:
+                return "REVIEW", sections
+        return self._review_job(payload, design, units, questions, list_parts=False)
+
+    def _reconcile(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                   readings: list[tuple[list[str], dict[str, str]]] | None = None
                    ) -> tuple[BuildSpec, AuditOutcome]:
         """One round over the cases the two readings disagree on, and only those.
 
@@ -1288,8 +1345,8 @@ class PlannerService:
         trial = _with_cases(design, repairs)
         cases = [c.model_dump(mode="json") for c in trial.cases if c.case_id in repairs]
         units = list(dict.fromkeys(c["unit"] for c in cases))
-        replies = self._fan_out(payload, [self._review_job(
-            payload, trial, units, review_questions(trial, units, cases, {}), list_parts=False)], tolerate=True)
+        replies = self._fan_out(payload, [self._rereading(
+            payload, trial, units, review_questions(trial, units, cases, {}), readings or [])], tolerate=True)
         reread = review_results(trial, cases, {}, [r for r in replies if isinstance(r, dict)], request)
         differs = {(d["unit"], d["input_jcs"]) for d in reread["disputes"]}
         answered = set(reread["checked"])
@@ -1319,7 +1376,21 @@ class PlannerService:
                   "no longer has that case." for c in lost]
         notes += list(payload.get("pruned_notes") or [])
         notes += list(payload.get("repair_notes") or [])
+        for flag in flags:
+            if flag.get("case_id"):
+                flag["drop_gap"] = self._drop_gap(payload, design, flag["case_id"])
+                flag["drop_would_break_s4"] = bool(flag["drop_gap"])
         return flags, notes
+
+    @staticmethod
+    def _drop_gap(payload: dict[str, Any], design: BuildSpec, case_id: str) -> str:
+        """The coverage finding that removing this case would add, or "". No model is involved."""
+        request, drafted = payload["request"], payload.get("drafted", False)
+        without = design.model_copy(update={"cases": tuple(c for c in design.cases if c.case_id != case_id)})
+        before = {(f.code, f.message) for f in audit(design, request, drafted=drafted).findings}
+        return next((f.code for f in audit(without, request, drafted=drafted).findings
+                     if f.stage == 4 and is_case_shortfall(f.code, f.message) and (f.code, f.message) not in before),
+                    "")
 
     # ---- cards ------------------------------------------------------------------------------------------
 
@@ -1346,6 +1417,8 @@ class PlannerService:
         new = set(payload.get("added_case_ids", [])) if payload["entry_flow"] == "ORACLE_ENRICHMENT" else set()
         checks = {"flags": payload.get("flags", []), "notes": payload.get("notes", []),
                   "resolved": payload.get("decisions", [])} if live else {}
+        if state == "NEEDS_CLARIFICATION" and payload.get("shortfall"):
+            checks["replace"] = {"units": payload["shortfall"]}
         flagged = {f.get("case_id") for f in checks.get("flags", [])}
         for unit in design.units:
             found = [c for c in design.cases if c.unit == unit.name]
@@ -1385,6 +1458,11 @@ class PlannerService:
             "contradictions": [{"backend": c.backend, "clause_ids": list(c.clause_ids)}
                                for c in outcome.contradictions]}
         payload["witnesses"] = {} if outcome.infeasible else witnesses(design, payload.get("witnesses"))
+        # Units that new cases alone would fix, on a card whose only fault is that: it can offer to draft them.
+        short = short_of_cases(design, outcome.findings) if not outcome.infeasible else []
+        only = all(f.stage == 4 and is_case_shortfall(f.code, f.message) for f in outcome.findings)
+        payload["shortfall"] = short if only and "planned" in payload and design.mode == "GREENFIELD" \
+            and payload["entry_flow"] != "ORACLE_ENRICHMENT" and self.provider_for is not None else []
         payload["flags"], payload["notes"] = ([], []) if outcome.infeasible else self._checks(payload, design)
         if outcome.infeasible:
             state = "INFEASIBLE"
@@ -1421,8 +1499,8 @@ class PlannerService:
                        reference=reference, reference_report=reference_report or {},
                        acceptance=acceptance or [])
         design, outcome = self._draft_design(payload, payload["mode"], payload["examples"], payload["acceptance"])
-        self._second_reading(payload, design, outcome, _written_by_planner(design))
-        return self._settle(payload, *self._reconcile(payload, design, outcome))
+        readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
+        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
 
     def import_design(self, design: BuildSpec, request: str = "",
                       entry_flow: EntryFlow = "DIRECT_TO_BUILDER") -> ActionCard:
@@ -1453,8 +1531,8 @@ class PlannerService:
         self._save("STALE_EDITED", payload)
         design, outcome = self._draft_design(payload, payload["mode"], payload.get("examples", []),
                                              payload.get("acceptance", []))
-        self._second_reading(payload, design, outcome, _written_by_planner(design))
-        return self._settle(payload, *self._reconcile(payload, design, outcome))
+        readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
+        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
 
     def edit(self, session_id: str, design: BuildSpec) -> ActionCard:
         """Any edit voids both digests until `reaudit` runs."""
@@ -1468,9 +1546,9 @@ class PlannerService:
         return self._card(payload, "STALE_EDITED")
 
     def correct_case(self, session_id: str, case_id: str, *, expect: dict[str, Any] | None = None,
-                     kind: str | None = None, drop: bool = False) -> ActionCard:
-        """The approver's answer for one locked case, or its removal. No model is involved, the whole audit runs
-        again, and the card gets new digests."""
+                     kind: str | None = None, drop: bool = False, replace_if_needed: bool = False) -> ActionCard:
+        """The approver's answer for one locked case, or its removal. The whole audit runs again and the card gets
+        new digests. No model is involved, unless `replace_if_needed` and the removal leaves its unit short of cases."""
         state, payload = self._load(session_id)
         if state in ("LOCKED_DISPATCHED", "INFEASIBLE"):
             raise CardError(409, f"card state {state} cannot be edited")
@@ -1492,6 +1570,7 @@ class PlannerService:
         fix = {"unit": case["unit"], "input_jcs": case["input_jcs"], "drop": drop}
         if drop:
             data["cases"] = [c for c in data["cases"] if c["case_id"] != case_id]
+            payload["retired_ids"] = [*payload.get("retired_ids", []), case_id]
             payload["resolved_disputes"] = [
                 r for r in payload.get("resolved_disputes", [])
                 if (r.get("unit"), r.get("input")) != (case["unit"], case["input_jcs"])]
@@ -1519,7 +1598,65 @@ class PlannerService:
             taken = not drop and asked.get("other_expect") == fix.get("expect_jcs")
             _decided(payload, asked, "REMOVED" if drop else "SECOND_ANSWER" if taken else "CORRECTED")
         design = BuildSpec.model_validate(data)
-        return self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
+        card = self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
+        if not (drop and replace_if_needed and payload.get("shortfall")):
+            return card
+        try:
+            return self.replace_cases(session_id)
+        except (ProviderError, BudgetExhausted, PreflightError) as exc:
+            self._say(payload, f"The replacement could not be drafted: {exc}")
+            return card
+
+    def replace_cases(self, session_id: str) -> ActionCard:
+        """Draft the cases a unit is short of after a removal or a correction.
+
+        One call for those units alone. Only the new cases are taken, and each must pass the audit and be answered
+        the same way by a reading that does not see its expected value. Every other case is left as it is."""
+        state, payload = self._load(session_id)
+        units = payload.get("shortfall") or []
+        if state != "NEEDS_CLARIFICATION" or not units:
+            raise CardError(409, "no unit on this card is only short of cases")
+        design = BuildSpec.model_validate(payload["design"])
+        request, drafted = payload["request"], payload.get("drafted", False)
+        data = design.model_dump(mode="json")
+        existing = data["cases"]
+
+        def with_new(more: list[dict]) -> BuildSpec:
+            return BuildSpec.model_validate({**data, "cases": [*existing, *more]})
+
+        notes = "\n".join(f"{f.code}: {f.message}" for f in audit(design, request, drafted=drafted).findings)
+        removed = [f"{c['unit']} {c['input_jcs'][:200]}" for c in payload.get("corrections", [])
+                   if c.get("drop") and c["unit"] in units]
+        if removed:
+            notes += f"\nThe approver removed these inputs; never write them again: {'; '.join(removed)}"
+        self._say(payload, f"Drafting replacement case(s) for {', '.join(units)}.")
+        drawn = self._cases(payload, design, units, notes[:4000], existing, delta=True)
+        fresh = add_cases(existing, _corrected(payload.get("corrections", []), drawn),
+                          payload.get("retired_ids", []))[len(existing):]
+        kept: list[dict] = []
+        for case in fresh:  # one the audit finds fault with is left out
+            label = f"{case['unit']}/{case['case_id']}:"
+            if not any(f.message.startswith(label)
+                       for f in audit(with_new([*kept, case]), request, drafted=drafted).findings):
+                kept.append(case)
+        if kept and self.review:
+            trial = with_new(kept)
+            replies = self._fan_out(payload, [self._review_job(
+                payload, trial, units, review_questions(trial, units, kept, {}), list_parts=False)], tolerate=True)
+            reread = review_results(trial, kept, {}, [r for r in replies if isinstance(r, dict)], request)
+            differs = {(d["unit"], d["input_jcs"]) for d in reread["disputes"]}
+            kept = [c for c in kept if case_mark(c) in reread["checked"] and (c["unit"], c["input_jcs"]) not in differs]
+            review = payload.get("review") or {}
+            review["checked"] = [*review.get("checked", []), *(case_mark(c) for c in kept)]
+            payload["review"] = review
+        if not kept:
+            self._say(payload, "No replacement case passed both the audit and a blind re-reading; none was added.")
+            return self.card(session_id)
+        payload["planned"] = [*payload.get("planned", []), *(c["case_id"] for c in kept)]
+        self._say(payload, f"Added replacement case(s) {', '.join(c['case_id'] for c in kept)}, each checked by the "
+                           "audit" + (" and a blind reading." if self.review else "."))
+        design = with_new(kept)
+        return self._settle(payload, design, audit(design, request, drafted=drafted))
 
     def reaudit(self, session_id: str) -> ActionCard:
         _, payload = self._load(session_id)
@@ -1664,8 +1801,8 @@ class PlannerService:
         for name in weak:
             if name not in added:
                 outcome.fail(4, "ENRICHMENT_EMPTY", f"unit {name}: the planner added no usable case")
-        self._second_reading(payload, enriched, outcome, payload["added_case_ids"])
-        return self._settle(payload, *self._reconcile(payload, enriched, outcome))
+        readings = self._second_reading(payload, enriched, outcome, payload["added_case_ids"])
+        return self._settle(payload, *self._reconcile(payload, enriched, outcome, readings))
 
     @staticmethod
     def _sound(data: dict[str, Any], cases: list[dict], candidates: list[dict], request: str
@@ -1731,8 +1868,8 @@ class PlannerService:
             raise PreflightError(f"the planner could not produce a usable revision: {notes[:400]}")
         before = {u.name: u for u in design.units}
         changed = {u.name for u in revised.units if before.get(u.name) != u}
-        self._second_reading(payload, revised, outcome, _written_by_planner(revised, changed))
-        revised, outcome = self._reconcile(payload, revised, outcome)
+        readings = self._second_reading(payload, revised, outcome, _written_by_planner(revised, changed))
+        revised, outcome = self._reconcile(payload, revised, outcome, readings)
         return self._settle(payload, revised, outcome)
 
     def _revised(self, design: BuildSpec, reply: dict[str, Any]) -> BuildSpec:

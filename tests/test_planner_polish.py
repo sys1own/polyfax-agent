@@ -92,8 +92,9 @@ def test_a_miscalculated_case_is_repaired_and_reread_blindly(tmp_path):
     [question] = section(asked(transport, "RECONCILE")[0], "DISPUTES")
     assert question["id"] == "check_quota-1" and question["second"] == {"ok": {"allowed": False, "remaining": 9}}
     first, again = asked(transport, "REVIEW")
-    assert section(again, "INPUTS") == [{"id": "check_quota-1", "unit": "check_quota",
-                                         "input": {"used": 1, "amount": 2, "limit": 10}}], "no expected value shown"
+    assert again.startswith(first), "the re-read repeats the first reading word for word, so it is cached"
+    assert section(again, "READ AGAIN") == [{"id": "check_quota-1", "unit": "check_quota",
+                                             "input": {"used": 1, "amount": 2, "limit": 10}}], "no expected value shown"
     assert any("re-verifying blindly" in line for line in said)
     notes = " ".join(card.checks["notes"])
     assert "check_quota-1" in notes and "9 of 9 locked case(s)" in notes

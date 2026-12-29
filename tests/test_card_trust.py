@@ -49,7 +49,8 @@ class Reviewer(ScriptedTransport):
             return super().complete(payload)
         self.payloads.append(payload)
         self.seen.append(("REVIEW", "planner"))
-        asked = json.loads(re.search(r"^## INPUTS\n(.*)$", user, re.M).group(1))
+        again = re.search(r"^## READ AGAIN\n(.*)$", user, re.M)  # a re-read answers only what changed
+        asked = json.loads((again or re.search(r"^## INPUTS\n(.*)$", user, re.M)).group(1))
         answers = []
         for question in asked:
             found = self.answer(question["unit"], question["input"])
