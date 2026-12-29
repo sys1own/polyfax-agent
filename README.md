@@ -1,9 +1,9 @@
-<h1 align="left">
+<h2 align="left">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/polyfax-emblem-light.svg">
-    <img src="polyfax_agent/static/polyfax-emblem.svg" width="68" height="36" alt="Polyfax-Agent Emblem">
-  </picture>&nbsp;<sup>Polyfax-Agent</sup>
-</h1>
+    <img src="polyfax_agent/static/polyfax-emblem.svg" width="68" height="36" valign="middle" alt="Polyfax-Agent Emblem">
+  </picture>&nbsp;Polyfax-Agent
+</h2>
 
 Polyfax-Agent is a local web workspace and command-line tool that turns a locked specification into working code in Rust, Python, TypeScript, JavaScript, C++20 and Go, and records exactly how much that code was checked. A language model may draft plans and write function bodies. It never decides whether the result is correct: that is done by compilers, locked test cases, a mutation audit, a fuzzer, an SMT solver and digests computed on your machine.
 
