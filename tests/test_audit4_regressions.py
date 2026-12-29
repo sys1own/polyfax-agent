@@ -290,8 +290,8 @@ def test_a_switch_and_default_build_certifies_audits_and_replays(tmp_path, capsy
 
 
 @pytest.mark.parametrize(("output", "flag", "said"), [
-    ("int", {"default": True}, '"default" must be a int'),
-    ("int", {"default": "30"}, '"default" must be a int'),
+    ("int", {"default": True}, '"default" must be an int'),
+    ("int", {"default": "30"}, '"default" must be an int'),
     ("int", {"default": 2**53}, "within the wire range"),
     ("bool", {"default": 1}, '"default" must be a bool'),
     ("string", {"default": 5}, '"default" must be a string'),

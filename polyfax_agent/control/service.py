@@ -24,7 +24,8 @@ from polyfax_agent.overlay.wave_harness import case_passes
 from polyfax_agent.overlay.workspace import Runner, clone_tree
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec
-from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.schemas.errors import IntegrityError, PreflightError
+from polyfax_agent.storage.sealing import canonical_jcs, canonical_jcs_text
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain import discovery, setup
 from polyfax_agent.toolchain.discovery import REQUIRED, REQUIREMENT_NOTES, inventory
@@ -170,6 +171,32 @@ def setup_tools(*, check_only: bool = False, system: bool = True,
     report = setup.setup_tools(check_only=check_only, system=system, log=log)
     discovery.refresh()  # what was just installed is asked again
     return report, setup.table(report)
+
+
+def admit_json(label: str, value: Any = None, *, text: str | None = None) -> str:
+    """Canonical JSON of something the user wrote. A value the wire format refuses (-0.0, NaN, an integer beyond
+    2^53 - 1, text that is not JSON) is bad input, not a sealed artifact that changed."""
+    try:
+        return canonical_jcs(value) if text is None else canonical_jcs_text(text)
+    except (IntegrityError, ValueError) as exc:
+        raise PreflightError(f"{label}: {exc}") from exc
+
+
+def admit_design(design: BuildSpec, label: str = "design") -> BuildSpec:
+    """`design`, once every value and every embedded JSON text in it has been admitted."""
+    admit_json(label, design.model_dump(mode="json"))
+    embedded = [(f"unit {u.name} emitter_spec_jcs", u.emitter_spec_jcs) for u in design.units]
+    for case in design.cases:
+        embedded += [(f"case {case.case_id} input_jcs", case.input_jcs),
+                     (f"case {case.case_id} expect_jcs", case.expect_jcs)]
+    for contract in design.wire_contracts:
+        embedded += [(f"wire contract {contract.contract_id}", contract.producer_schema_jcs),
+                     (f"wire contract {contract.contract_id}", contract.consumer_schema_jcs)]
+    embedded += [("assumption value_jcs", a.value_jcs) for a in design.assumptions]
+    for where, text in embedded:
+        if text:
+            admit_json(f"{label}: {where}", text=text)
+    return design
 
 
 def read_json(path: Path) -> Any:

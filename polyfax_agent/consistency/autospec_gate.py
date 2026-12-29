@@ -17,6 +17,7 @@ from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, 
 from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.consistency.satisfiability import wire_overflow_witnesses
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
+from polyfax_agent.emitters import logic
 from polyfax_agent.emitters.model import (
     MAX_SAFE,
     NAME_RE,
@@ -402,9 +403,12 @@ def _has_int_arithmetic(postconditions: tuple[str, ...]) -> bool:
 
 
 def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
-    """Reject contracts whose postconditions force an integer output outside ±(2^53 - 1) without an overflow branch."""
+    """Reject contracts whose postconditions force an integer output outside ±(2^53 - 1) without an overflow branch,
+    and numeric kernels whose own expressions do."""
     designs = {u.name: u for u in design.units}
     for name, unit in workspace.units.items():
+        if unit.emitter_kind == "NUMERICAL_MATH_KERNEL":
+            _kernel_range_audit(design, workspace, unit, designs[name], outcome)
         if unit.lane != "LLM_BLU_NARROW":
             continue
         spec = designs[name]
@@ -422,6 +426,29 @@ def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOut
                 "Bound input domains and collection lengths in preconditions so outputs stay in wire range, or "
                 "declare an overflow error code (e.g. E_OVERFLOW) and state in spec that out-of-range results "
                 "return it.")
+
+
+def _kernel_range_audit(design: BuildSpec, workspace: Workspace, unit: Unit, spec: UnitDesign,
+                        outcome: AuditOutcome) -> None:
+    """A generated integer kernel computes exactly its spec and has no error branch, so inputs its preconditions
+    allow must not take a result off the wire."""
+    kernel = unit.emitter_spec
+    if kernel.get("numeric", "float") != "int":
+        return
+    names = {field_name for field_name, _ in workspace.fields(unit.in_type)}
+    claims = tuple(
+        f"output.{field_name} == "
+        f"{logic.kernel_expr(kernel['outputs'][field_name], 'python', 'int', names, lambda n: f'input.{n}')}"
+        for field_name, ref in workspace.fields(unit.out_type) if ref.kind == "int")
+    witnesses = claims and wire_overflow_witnesses(
+        design.types, unit.in_type, unit.out_type, spec.preconditions, claims)
+    if witnesses:
+        outcome.fail(
+            3, "WIRE_RANGE_OVERFLOW_UNHANDLED",
+            f"unit {unit.name}: allowed input {canonical_jcs(witnesses[0])[:240]} makes its generated kernel return "
+            f"an integer outside the JCS wire range [{WIRE_INT_MIN}, {WIRE_INT_MAX}] (±(2^53 - 1)). A generated "
+            "unit has no overflow branch: bound the input domains in preconditions (for example input.a >= 0 and "
+            "input.a <= 1000000) so that every result stays in range.")
 
 
 # The workspace stops at the first name it refuses, which also hides every later stage from the drafter. The two
@@ -521,8 +548,9 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
         try:
             workspace = workspace_from_design(design)
         except (PreflightError, ValueError, KeyError, TypeError) as exc:
-            code = str(exc).split(":")[0] if str(exc).isupper() else "DANGLING_SYMBOL_REF"
-            outcome.fail(1, code if code.isupper() else "DANGLING_SYMBOL_REF", str(exc)[:400])
+            head = str(exc).split(":")[0]
+            code = head if re.fullmatch(r"[A-Z][A-Z0-9_]{5,}", head) else "DANGLING_SYMBOL_REF"
+            outcome.fail(1, code, str(exc)[:400])
     else:
         per_file: dict[str, int] = {}
         for unit in design.units:

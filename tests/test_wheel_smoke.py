@@ -69,7 +69,9 @@ def test_installed_wheel_finds_its_pricing_engine_and_core_lock(tmp_path):
     # Third-party dependencies come from the running environment; polyfax itself only from the wheel.
     hosts = [entry for entry in sys.path if Path(entry).name in ("site-packages", "dist-packages")]
     (site / "host_dependencies.pth").write_text("".join(f"{entry}\n" for entry in hosts))
-    subprocess.run([str(python), "-m", "pip", "install", "--no-deps", "--quiet", str(wheel)], check=True,
+    # --ignore-installed: a copy of polyfax in the running environment must not stand in for the wheel.
+    subprocess.run([str(python), "-m", "pip", "install", "--no-deps", "--ignore-installed", "--quiet", str(wheel)],
+                   check=True,
                    capture_output=True, text=True, env=offline)
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "POLYFAX_IR_BIN")}
     probe = subprocess.run([str(python), "-c", PROBE], cwd=work, env=env, check=True, capture_output=True, text=True)

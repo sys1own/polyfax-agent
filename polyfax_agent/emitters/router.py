@@ -1,7 +1,8 @@
 """Deterministic synthesis-lane routing and backend registry.
 
 Priority 1 VERBATIM_PINNED, priority 2 DETERMINISTIC_EMITTER, priority 3 LLM_BLU_NARROW. The lane follows
-from the blueprint, never from a model's preference.
+from the blueprint, never from a model's preference. Priority 1 applies to a body handed in unchanged; no build
+hands one in, so every unit a build produces is routed to priority 2 or 3.
 """
 
 from __future__ import annotations

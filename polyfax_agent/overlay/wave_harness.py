@@ -124,6 +124,10 @@ def _wire_violation_guidance(observed: str, unit: Unit | None = None) -> str:
             f"Declared error codes for this unit: {errors}."
         )
     if any(tok in lower for tok in ("int", "wire range", "range")):
+        if unit and unit.emitter_kind == "NUMERICAL_MATH_KERNEL":
+            return (" WIRE INVARIANT: every int output must be in [-9007199254740991, 9007199254740991]. This unit "
+                    "is generated from its emitter spec, so there is no body to change: bound the input domains in "
+                    "preconditions so that every intermediate and result stays in range.")
         return (
             " WIRE INVARIANT: every int output must be in [-9007199254740991, 9007199254740991] "
             "(WIRE_INT_MIN..=WIRE_INT_MAX, i.e. ±(2^53 - 1)). "

@@ -6,6 +6,7 @@ Each emitter takes a closed-world JSON spec and returns a function body per lang
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -170,7 +171,8 @@ def _cli_flag(unit: Unit, flag: dict[str, Any], ref: TypeRef) -> _Flag:
                 "int": lambda: type(default) is int and WIRE_INT_MIN <= default <= WIRE_INT_MAX,
                 "string": lambda: isinstance(default, str) and not any("\ud800" <= c <= "\udfff" for c in default)}
         if not fits[ref.kind]():
-            raise refuse(f'"default" must be a {ref.kind}' + (" within the wire range" if ref.kind == "int" else ""))
+            wanted = {"bool": "a bool", "int": "an int within the wire range", "string": "a string"}[ref.kind]
+            raise refuse(f'"default" must be {wanted}')
     elif switch:
         default = False
     elif not required and not ref.optional:
@@ -421,7 +423,14 @@ def emit_body(ws: Workspace, unit: Unit) -> str:
                 "DATA_SCHEMA_CODEC": _codec, "FFI_PYO3_CBINDGEN_GLUE": _ffi}
     if unit.emitter_kind not in builders:
         raise PreflightError(f"UNSUPPORTED_LANGUAGE_EMITTER: {unit.emitter_kind or 'none'}")
-    return builders[unit.emitter_kind](ws, unit, unit.language)
+    try:
+        return builders[unit.emitter_kind](ws, unit, unit.language)
+    except PreflightError as exc:
+        if re.match(r"[A-Z][A-Z0-9_]{5,}:", str(exc)):
+            raise
+        raise PreflightError(f"INVALID_EMITTER_SPEC: {exc}") from exc
+    except (KeyError, TypeError, ValueError) as exc:  # a spec of the wrong shape
+        raise PreflightError(f"INVALID_EMITTER_SPEC: unit {unit.name}: {type(exc).__name__}: {exc}") from exc
 
 
 GO_IF = "// Code generated. DO NOT EDIT.\npackage main\n\nfunc pfxIf[T any](c bool, a, b T) T {\n\tif c {\n\t\treturn a\n\t}\n\treturn b\n}\n"

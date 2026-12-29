@@ -27,7 +27,6 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service import builds
-from polyfax_agent.storage.sealing import canonical_jcs
 
 DEFAULT_BUDGET = 0.50
 
@@ -80,8 +79,10 @@ def _examples(path: str | None) -> list[dict[str, Any]]:
     found = []
     for number, raw in enumerate(_json_list(path), 1):
         try:
+            label = f"{path}: example {number}"
             found.append({"case_id": f"{raw['unit']}-h{number}", "unit": raw["unit"], "kind": raw["kind"],
-                          "input_jcs": canonical_jcs(raw["input"]), "expect_jcs": canonical_jcs(raw["expect"]),
+                          "input_jcs": service.admit_json(label, raw["input"]),
+                          "expect_jcs": service.admit_json(label, raw["expect"]),
                           "authority": "HUMAN_SUPPLIED"})
         except (KeyError, TypeError) as exc:
             raise PreflightError(f"each example needs unit, kind, input and expect (entry {number})") from exc
@@ -105,6 +106,7 @@ def _hidden_cases(path: str | None) -> list[dict[str, Any]]:
                 and isinstance(case.get("expect"), dict) and set(case["expect"]) in ({"ok"}, {"err"})):
             raise PreflightError(f"hidden case {number} needs unit (text), input (object) and expect "
                                  '({"ok": ...} or {"err": ...})')
+        service.admit_json(f"{path}: hidden case {number}", case)
     return cases
 
 
@@ -136,7 +138,7 @@ def _acceptance(specs: tuple[str, ...]) -> list[dict[str, str]]:
 
 def _load_design(path: str) -> BuildSpec:
     try:
-        return BuildSpec.model_validate(service.read_json(Path(path)))
+        return service.admit_design(BuildSpec.model_validate(service.read_json(Path(path))), path)
     except ValidationError as exc:
         first = exc.errors()[0]
         raise PreflightError(f"{path} is not a polyfax.design.v1 document: {first['loc']}: {first['msg']}") from exc
@@ -659,6 +661,9 @@ def main(argv: list[str] | None = None, transport: Any = None) -> None:
         sys.exit(5)
     except PolyfaxError as exc:
         click.echo(f"error: {exc}", err=True)
+        if "--json" in (sys.argv[1:] if argv is None else argv):
+            click.echo(json.dumps({"exit_code": int(exc.exit_code), "error": {
+                "code": getattr(exc, "code", type(exc).__name__), "message": str(exc)}}, indent=2))
         sys.exit(int(exc.exit_code))
 
 

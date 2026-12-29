@@ -397,7 +397,7 @@ class PlanService:
     @staticmethod
     def _validate(design: dict[str, Any]) -> BuildSpec:
         try:
-            return BuildSpec.model_validate(design)
+            return service.admit_design(BuildSpec.model_validate(design))
         except ValidationError as exc:
             first = exc.errors()[0]
             where = ".".join(str(part) for part in first["loc"])

@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 from support import QUOTA_PYTHON, ScriptedTransport, body, case, quota_design, run_build
 from test_builder_pivot import CLAIM, OTHER_SIDE, contradictory
 
-from polyfax_agent.consistency.blueprint_builder import workspace_from_design
+from polyfax_agent.cli import main
+from polyfax_agent.consistency.autospec_gate import audit
+from polyfax_agent.consistency.blueprint_builder import lane_for, workspace_from_design
 from polyfax_agent.control.inner_wave_loop import salvage_inputs
 from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
 from polyfax_agent.emitters.router import BACKENDS, render_unit
@@ -21,7 +24,8 @@ from polyfax_agent.planner.card_checks import input_counts, review_questions, re
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec, OracleCase, UnitDesign
-from polyfax_agent.schemas.errors import PolyfaxExitCode
+from polyfax_agent.schemas.errors import PolyfaxExitCode, PreflightError
+from polyfax_agent.service.plan_service import PlanService
 from polyfax_agent.verify_core import dual_falsifier, mutation_audit
 from polyfax_agent.verify_core.compare import values_equal
 
@@ -448,3 +452,78 @@ def test_a_cut_off_critic_reply_still_runs_the_critic(tmp_path, replies, asked, 
     assert [e["proposed"] for e in result.events if e["type"] == "dual"] == [proposed]
     assert not [e for e in result.events if e["type"] == "dual_skipped"]
     assert [mode for mode, _ in script.seen].count("FALSIFY") == asked
+
+
+# -- DBX3-11: a value the wire refuses, written by the user, is bad input ----------------------------------------
+
+def negative_zero_design() -> BuildSpec:
+    return tiny_design([(2.0, 3.0, 6.0), (-0.0, 1.0, 0.0)])
+
+
+@pytest.mark.parametrize("flag", ["--design", "--hidden-cases", "--examples"])
+def test_negative_zero_from_the_user_exits_5_with_json(tmp_path, capsys, flag):
+    good = tmp_path / "design.json"
+    good.write_text(tiny_design([(2.0, 3.0, 6.0), (1.0, 1.0, 1.0)]).model_dump_json())
+    argv = ["--project", str(tmp_path), "run", "--design", str(good), "--json"]
+    bad = tmp_path / "bad.json"
+    if flag == "--design":
+        bad.write_text(negative_zero_design().model_dump_json())
+        argv[4] = str(bad)
+    else:
+        bad.write_text('[{"unit": "tiny_mul", "kind": "ok", "input": {"a": -0.0, "b": 1}, "expect": {"ok": {"y": 0}}}]')
+        argv += [flag, str(bad)]
+    with pytest.raises(SystemExit) as stopped:
+        main(argv)
+    assert stopped.value.code == PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR == 5
+    said = json.loads(capsys.readouterr().out)
+    assert said["exit_code"] == 5 and "negative zero" in said["error"]["message"]
+
+
+def test_the_web_import_refuses_negative_zero_as_bad_input():
+    with pytest.raises(PreflightError, match="negative zero"):
+        PlanService._validate(negative_zero_design().model_dump(mode="json"))
+
+
+# -- DBX3-12: an emitter spec error has its own code -------------------------------------------------------------
+
+def test_a_wrong_flag_default_is_an_invalid_emitter_spec():
+    flags = [{"name": "count", "required": False, "default": True}]
+    unit = UnitDesign(name="opts", language="python", signature="opts(Argv) -> Opts ! E_USAGE",
+                      emitter_kind="CLI_ARG_PARSER", emitter_spec_jcs=json.dumps({"flags": flags}))
+    design = BuildSpec(title="f", types={"Argv": {"argv": "[string]"}, "Opts": {"count": "int"}}, units=(unit,))
+    found = [f for f in audit(design).findings if f.stage == 1]
+    assert [f.code for f in found] == ["INVALID_EMITTER_SPEC"]
+    assert "an int within the wire range" in found[0].message and "a int" not in found[0].message
+
+
+# -- DBX3-13: the README names only the routes a build can take --------------------------------------------------
+
+def test_no_unit_of_a_design_takes_a_verbatim_lane():
+    units = [UnitDesign(name="f", language="rust", signature="f(In) -> Out"),
+             UnitDesign(name="f", language="rust", signature="f(In) -> Out", emitter_kind="NUMERICAL_MATH_KERNEL")]
+    assert [lane_for(u) for u in units] == ["LLM_BLU_NARROW", "DETERMINISTIC_EMITTER"]
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "Left alone" not in readme and "one of two routes" in readme
+
+
+# -- DBX3-14: an unbounded integer kernel is refused before anything is built ------------------------------------
+
+def product_design(preconditions: tuple[str, ...]) -> BuildSpec:
+    spec = json.dumps({"numeric": "int", "outputs": {"y": {"op": "mul", "args": [{"var": "a"}, {"var": "b"}]}}})
+    unit = UnitDesign(name="product", language="rust", signature="product(In) -> Out",
+                      emitter_kind="NUMERICAL_MATH_KERNEL", emitter_spec_jcs=spec, preconditions=preconditions)
+    return BuildSpec(title="product", types={"In": {"a": "int", "b": "int"}, "Out": {"y": "int"}}, units=(unit,),
+                     cases=(case("product", 0, "ok", {"a": 2, "b": 3}, {"ok": {"y": 6}}),
+                            case("product", 1, "ok", {"a": 4, "b": 5}, {"ok": {"y": 20}})))
+
+
+def test_an_unbounded_product_kernel_is_refused_at_preflight(tmp_path):
+    found = [f for f in audit(product_design(())).findings if f.code == "WIRE_RANGE_OVERFLOW_UNHANDLED"]
+    assert len(found) == 1 and found[0].stage == 3 and "bound the input domains in preconditions" in found[0].message
+    result = run_build(tmp_path, product_design(()), ScriptedTransport())
+    assert result.exit_code != PolyfaxExitCode.BUILD_CERTIFIED
+
+
+def test_a_bounded_product_kernel_passes_preflight():
+    bounded = tuple(f"input.{n} {op}" for n in ("a", "b") for op in (">= 0", "<= 1000000"))
+    assert not [f for f in audit(product_design(bounded)).findings if f.code == "WIRE_RANGE_OVERFLOW_UNHANDLED"]
