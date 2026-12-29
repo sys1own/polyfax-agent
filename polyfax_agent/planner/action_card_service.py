@@ -139,6 +139,9 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
     for raw in reply.get("units") or []:
         unit = pick(raw, ("name", "language", "signature", "spec", "path", "emitter_kind", "preconditions",
                           "postconditions", "invariants", "callees", "security_boundary"))
+        # "rust_take" signed "take(In) -> Out" means one unit: the unit's name is what callers and cases use.
+        if unit.get("name") and isinstance(unit.get("signature"), str):
+            unit["signature"] = re.sub(r"^\s*\w+(?=\()", str(unit["name"]).replace("\\", ""), unit["signature"])
         unit["emitter_spec_jcs"] = _jcs_field(dict(raw), "emitter_spec") if unit.get("emitter_kind") else ""
         if unit.get("emitter_kind") and not unit["emitter_spec_jcs"]:
             unit["emitter_spec_jcs"] = "{}"

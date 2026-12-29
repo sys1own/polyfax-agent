@@ -11,10 +11,11 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from support import QUOTA_RUST, ScriptedTransport, body
+from support import QUOTA_RUST, ScriptedTransport, body, quota_design
 from test_planner_airgap import planner_replies
 
 from polyfax_agent import cli
+from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.control import deepseek_provider
 from polyfax_agent.control.deepseek_provider import (
     FLASH,
@@ -26,6 +27,7 @@ from polyfax_agent.control.deepseek_provider import (
     planner_model,
 )
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, planner_daily_cap
+from polyfax_agent.planner.action_card_service import design_from_reply
 from polyfax_agent.planner.context_vault import ContextVault
 from polyfax_agent.schemas.errors import BudgetExhausted, PreflightError, ProviderError
 from polyfax_agent.service.studio import Studio
@@ -450,6 +452,22 @@ def test_a_code_spelled_err_can_be_declared_and_a_wrong_one_is_redrawn_in_the_ca
         run = client.get(f"/api/v1/projects/{project}/runs/{run_id}").json()
         assert run["verdict"] == "BUILD_CERTIFIED", run["message"]
     studio.close()
+
+
+# ---- what one audit round says ------------------------------------------------------------------------------
+
+def test_too_few_refusals_and_untested_boundaries_are_reported_in_the_same_round():
+    """Live, the gate listed boundaries only once the case count passed, by which time no revision round was left."""
+    design = quota_design()
+    only_ok = tuple(c for c in design.cases if c.kind == "ok")[:2]
+    codes = [f.code for f in audit(design.model_copy(update={"cases": only_ok})).findings]
+    assert "NO_REJECTION_SCENARIO" in codes and "BOUNDARY_GAP" in codes, codes
+
+
+def test_a_signature_spelled_without_the_unit_name_is_that_units_signature():
+    reply = planner_replies()["CONTRACT"]
+    reply = {**reply, "units": [{**reply["units"][0], "signature": "quota(QIn) -> QOut ! E_AMOUNT"}]}
+    assert design_from_reply(reply, "GREENFIELD", "t").units[0].signature.startswith("check_quota(QIn)")
 
 
 # ---- names ---------------------------------------------------------------------------------------------------

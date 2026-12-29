@@ -103,8 +103,9 @@ requirement to make the specification satisfiable.
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
-An "err" names a code from that unit's signature, spelled the same; a unit whose signature lists none is expected
-to answer "ok" every time, including when it refuses through a status field.
+An "err" names a code from that unit's signature, spelled the same; a unit whose signature lists none writes every
+"expect" as {"ok": {..}}, refusals included. "kind" is not the shape of "expect": a refusal carried in a status or
+flag field is still kind "nok", for example {"kind": "nok", "expect": {"ok": {"status": 1, ..}}}.
 Text that the unit parses into a number or an enum (an argv flag, a string field) is held to that type: where
 the spec says a flag is an integer, "4.5" is never expected to succeed.
 Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2

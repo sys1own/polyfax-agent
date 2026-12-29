@@ -15,10 +15,10 @@ from typing import Any
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
-from polyfax_agent.emitters.model import MAX_SAFE, Workspace, drop_nulls, violations
+from polyfax_agent.emitters.model import MAX_SAFE, Unit, Workspace, drop_nulls, violations
 from polyfax_agent.sandbox import z3_worker
 from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
-from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.verify_core import predicates, schema_prover
@@ -244,6 +244,9 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                 outcome.fail(4, "VACUOUS_ORACLE", f"{label}: expect must be {{\"ok\":..}} or {{\"err\":..}}")
         if unit.lane != "LLM_BLU_NARROW":
             continue
+        # Too few cases does not hide what the ones there leave untested: both are reported at once, so a drafter
+        # with a bounded number of rounds hears everything in the first.
+        sound = not any(f.stage in (2, 4) and name in f.message for f in outcome.findings)
         if len(ok) < 2 or len(nok) < 2:
             if repeats:
                 outcome.fail(4, "DUPLICATE_ORACLE_CASE",
@@ -251,6 +254,7 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
             code = "NO_REJECTION_SCENARIO" if len(nok) < 2 else "VACUOUS_ORACLE"
             outcome.fail(4, code, f"{name}: needs at least 2 distinct ok and 2 distinct nok cases, "
                                   f"has {len(ok)} and {len(nok)}")
+            _report_gaps(design, spec, unit, distinct, outcome, coverage and sound)
             continue
         answers = {canonical_jcs(c["expect"]) for c in distinct}
         if len(answers) < 2:
@@ -260,10 +264,16 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                 all(predicates.evaluate(p, c["input"], m) for p in spec.postconditions)
                 for c in samples for m in _output_mutants(c["expect"]["ok"])):
             outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postconditions accept every mutated output")
-        if coverage and not any(f.stage in (2, 4) and name in f.message for f in outcome.findings):
-            gaps = coverage_gaps(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct)
-            if gaps:
-                outcome.fail(4, COVERAGE_GAP, f"unit {name} still needs " + "; ".join(gaps))
+        _report_gaps(design, spec, unit, distinct, outcome,
+                     coverage and not any(f.stage in (2, 4) and name in f.message for f in outcome.findings))
+
+
+def _report_gaps(design: BuildSpec, spec: UnitDesign, unit: Unit, distinct: list[dict[str, Any]],
+                 outcome: AuditOutcome, wanted: bool) -> None:
+    """What the cases leave untested. `wanted` is false while a case is itself wrong: it would not count."""
+    gaps = coverage_gaps(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct) if wanted else []
+    if gaps:
+        outcome.fail(4, COVERAGE_GAP, f"unit {unit.name} still needs " + "; ".join(gaps))
 
 
 def _output_mutants(output: Any) -> list[Any]:
