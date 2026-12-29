@@ -24,10 +24,11 @@ PRO = "deepseek-v4-pro"
 # "planner" is Plane 1 and can be chosen (see `planner_model`). The architecture note is read by a person, not
 # locked into a card, so it stays on the fast model.
 ROLE_MODEL = {
-    "planner": PRO, "planner_note": FLASH, "role1_architect": PRO, "role2_translator": FLASH,
-    "role3_compiler": FLASH, "role4_dual_critic": FLASH,
+    "planner": PRO, "planner_cases": FLASH, "planner_note": FLASH, "role1_architect": PRO,
+    "role2_translator": FLASH, "role3_compiler": FLASH, "role4_dual_critic": FLASH,
 }
 PLANNER_MODEL_ENV = "POLYFAX_PLANNER_MODEL"
+CASES_MODEL_ENV = "POLYFAX_CASES_MODEL"
 # A reply cut off at its output ceiling is asked for once more, with this much room if the budget covers it.
 TRUNCATION_RETRY_TOKENS = 8192
 # A reasoning planner spends output tokens on thought before it writes, so it gets far more room. It is given
@@ -39,8 +40,8 @@ PLANNER_PRO_FLOOR_TOKENS = 6144
 # multi-call plan outruns both its allowance and the person waiting. "low" still reasons.
 PLANNER_EFFORT_ENV = "POLYFAX_PLANNER_REASONING_EFFORT"
 PLANNER_EFFORTS = ("low", "high", "max")
-# How often a caller that asked for it hears that a model call is still running.
-PULSE_SECONDS = 10.0
+# How often a caller that asked for it hears that a model call is still running (wall-clock cadence).
+PULSE_SECONDS = 6.0
 UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more concise."
 TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply again with one complete JSON "
                   "object and be compact: keep every unit and requirement, keep text short and case inputs small, "
@@ -56,8 +57,13 @@ log = logging.getLogger(__name__)
 
 
 def planner_model(explicit: str | None = None) -> str:
-    """The Plane 1 model: an explicit choice, else POLYFAX_PLANNER_MODEL, else the Pro model."""
+    """The Plane 1 contract/architecture model: an explicit choice, else POLYFAX_PLANNER_MODEL, else Pro."""
     return (explicit or os.environ.get(PLANNER_MODEL_ENV) or "").strip() or ROLE_MODEL["planner"]
+
+
+def cases_model(explicit: str | None = None) -> str:
+    """The Plane 1 oracle-case drafting model: an explicit choice, else POLYFAX_CASES_MODEL, else Flash."""
+    return (explicit or os.environ.get(CASES_MODEL_ENV) or "").strip() or ROLE_MODEL["planner_cases"]
 
 
 def planner_effort() -> str:
@@ -68,10 +74,15 @@ def planner_effort() -> str:
     return effort
 
 
-def pulse_text(label: str, stage: str, seconds: float) -> str:
+def pulse_text(label: str, stage: str, seconds: float, *, reasoning_tokens: int = 0, output_tokens: int = 0) -> str:
     """The line shown while a planner call is still running."""
     what = "drafting locked oracles" if label in ("plan:cases", "plan:enrich") else stage
-    return f"Planner {what} ({label}, {seconds:.0f}s)..."
+    parts = [f"{seconds:.0f}s"]
+    if reasoning_tokens > 0:
+        parts.append(f"~{reasoning_tokens} reasoning tok")
+    if output_tokens > 0:
+        parts.append(f"~{output_tokens} output tok")
+    return f"Planner {what} ({label}, {', '.join(parts)})..."
 
 
 def estimate_tokens(text: str) -> int:
@@ -120,7 +131,8 @@ class DeepSeekTransport:
     supports_progress = True
 
     def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None,
-                 progress: Callable[[str], None] | None = None) -> Completion:
+                 progress: Callable[[str], None] | None = None,
+                 counters: dict[str, int] | None = None) -> Completion:
         """A streamed call, so a cancel closes the connection mid-generation and silence is noticed. Timeouts,
         disconnects, unreadable replies, 429 and 5xx are tried `ATTEMPTS` times; then it is a ProviderError."""
         cancel = cancel_event or threading.Event()
@@ -135,7 +147,7 @@ class DeepSeekTransport:
             try:
                 with self._client.stream("POST", "/chat/completions", json=streamed) as response:
                     if response.status_code == 200:
-                        done = _streamed_completion(response, cancel, deadline, progress)
+                        done = _streamed_completion(response, cancel, deadline, progress, counters)
                         if done is not None:
                             return done
                         problem = "incomplete stream" if time.monotonic() < deadline else \
@@ -161,7 +173,8 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
 
 
 def _streamed_completion(response: httpx.Response, cancel_event: threading.Event, deadline: float,
-                         progress: Callable[[str], None] | None = None) -> Completion | None:
+                         progress: Callable[[str], None] | None = None,
+                         counters: dict[str, int] | None = None) -> Completion | None:
     """Assemble server-sent chunks. None when the stream ended, or ran past `deadline`, before the reply and its
     usage arrived.
 
@@ -182,9 +195,16 @@ def _streamed_completion(response: httpx.Response, cancel_event: threading.Event
         usage = chunk if chunk.get("usage") else usage
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
-            parts.append(delta.get("content") or "")
-            if progress and (delta.get("content") or delta.get("reasoning_content")):
-                progress("writing" if delta.get("content") else "reasoning")
+            content = delta.get("content") or ""
+            reasoning = delta.get("reasoning_content") or ""
+            parts.append(content)
+            if counters is not None:
+                if reasoning:
+                    counters["reasoning_chars"] = counters.get("reasoning_chars", 0) + len(reasoning)
+                if content:
+                    counters["content_chars"] = counters.get("content_chars", 0) + len(content)
+            if progress and (content or reasoning):
+                progress("writing" if content else "reasoning")
             finish = choice.get("finish_reason") or finish
     if usage is None or not finish:
         return None
@@ -214,9 +234,10 @@ class Provider:
     """Budgeted JSON calls. The transport is the only part that touches the network."""
 
     def __init__(self, governor: BudgetGovernor, transport: Transport | None = None, *,
-                 planner: str | None = None):
+                 planner: str | None = None, cases: str | None = None):
         self.governor = governor
         self.planner = planner_model(planner)
+        self.cases = cases_model(cases)
         self.effort = planner_effort()
         self.transport = transport or DeepSeekTransport(Pricing.load().base_url if governor.pricing is None
                                                         else governor.pricing.base_url)
@@ -228,21 +249,28 @@ class Provider:
         self.pulse_seconds = PULSE_SECONDS
 
     def model(self, role: str) -> str:
-        return self.planner if role == "planner" else ROLE_MODEL[role]
+        if role == "planner":
+            return self.planner
+        if role == "planner_cases":
+            return self.cases
+        return ROLE_MODEL[role]
 
     def _complete(self, payload: dict[str, Any], label: str = "") -> Completion:
         """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
         cancel = self.cancel_event
-        if cancel is None and self.pulse is None:
+        emit_heartbeats = self.pulse is not None or self.observer is not None
+        if cancel is None and not emit_heartbeats:
             return self.transport.complete(payload)
         outcome: list[tuple[bool, Any]] = []
         finished = threading.Event()
         stage = ["reasoning" if payload["model"] == PRO else "writing"]
+        counters = {"reasoning_chars": 0, "content_chars": 0}
 
         def work() -> None:
             try:
                 if getattr(self.transport, "supports_progress", False):
-                    done = self.transport.complete(payload, cancel, progress=lambda now: stage.__setitem__(0, now))
+                    done = self.transport.complete(payload, cancel, progress=lambda now: stage.__setitem__(0, now),
+                                                   counters=counters)
                 elif cancel is not None and getattr(self.transport, "supports_cancel", False):
                     done = self.transport.complete(payload, cancel)
                 else:
@@ -258,19 +286,29 @@ class Provider:
         threading.Thread(target=work, name="polyfax-model-call", daemon=True).start()
         while not finished.wait(0.05):
             _raise_if_cancelled(cancel)
-            if self.pulse and time.monotonic() >= due:
+            if emit_heartbeats and time.monotonic() >= due:
+                elapsed = time.monotonic() - started
                 due += self.pulse_seconds
+                reasoning_tok = math.ceil(counters["reasoning_chars"] / 3.5) if counters["reasoning_chars"] else 0
+                output_tok = math.ceil(counters["content_chars"] / 3.5) if counters["content_chars"] else 0
+                if self.pulse:
+                    try:
+                        self.pulse(label, stage[0], elapsed)
+                    except Exception:  # a progress line that cannot be written must not lose a paid call
+                        log.exception("could not report that a model call is still running")
                 try:
-                    self.pulse(label, stage[0], time.monotonic() - started)
-                except Exception:  # a progress line that cannot be written must not lose a paid call
-                    log.exception("could not report that a model call is still running")
+                    self._observe("heartbeat", label=label, model=payload["model"], stage=stage[0],
+                                  seconds=round(elapsed, 1), reasoning_tokens=reasoning_tok,
+                                  output_tokens=output_tok)
+                except Exception:
+                    log.exception("could not observe heartbeat for running model call")
         ok, value = outcome[0]
         if not ok:
             raise value
         return value
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
-             prefix_digest: str = "") -> dict[str, Any] | None:
+             prefix_digest: str = "", frequency_penalty: float = 0.0) -> dict[str, Any] | None:
         """One JSON call. Returns None when the reply does not decode (costed, no credit)."""
         model = self.model(role)
         payload: dict[str, Any] = {
@@ -279,10 +317,10 @@ class Provider:
             "response_format": {"type": "json_object"},
         }
         estimated = estimate_tokens(system + user) + 64
-        if model == PRO and role == "planner":
+        if model == PRO and role in ("planner", "planner_cases"):
             # The endpoint ignores a temperature while it thinks, so none is sent.
             payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = self.effort
+            payload["reasoning_effort"] = "low" if role == "planner_cases" else self.effort
             wanted = max(max_tokens, PLANNER_PRO_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, wanted)
             max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it
@@ -292,14 +330,18 @@ class Provider:
         else:
             payload["thinking"] = {"type": "disabled"}
             payload["temperature"] = 0.0
+            if frequency_penalty > 0.0:
+                payload["frequency_penalty"] = frequency_penalty
         payload["max_tokens"] = max_tokens
         _raise_if_cancelled(self.cancel_event)
         hold = self.governor.reserve(role, model, estimated, max_tokens)
         try:
+            self._observe("reserve", role=role, model=model, label=label, hold_usd=hold.usd)
             self._observe("start", role=role, model=model, label=label)
             done = self._complete(payload, label)
         except BaseException:
             self.governor.release(hold)
+            self._observe("release", role=role, model=model, label=label, hold_usd=hold.usd)
             raise
         usd = self.governor.settle(hold, done.prompt_tokens, done.cached_tokens, done.completion_tokens)
         try:
@@ -319,9 +361,9 @@ class Provider:
 
         None when the reply still does not decode. A reply that stays cut off, or a budget that cannot cover a
         larger one, raises TRUNCATED_JSON instead of repeating a call that must fail the same way."""
-        prompt, ceiling, reworded, raised = user, max_tokens, False, False
+        prompt, ceiling, reworded, raised, penalty = user, max_tokens, False, False, 0.0
         while True:
-            value = self.call(role, system, prompt, label=label, max_tokens=ceiling)
+            value = self.call(role, system, prompt, label=label, max_tokens=ceiling, frequency_penalty=penalty)
             if value is not None:
                 return value
             if self.calls[-1].diagnostic == "TRUNCATED_JSON":
@@ -330,7 +372,7 @@ class Provider:
                 if raised:
                     raise ProviderError(f"{cut}, even when asked to be compact; ask for fewer or smaller units")
                 prompt = user + TRUNCATED_NOTE
-                larger = PLANNER_PRO_RETRY_TOKENS if role == "planner" and self.model(role) == PRO \
+                larger = PLANNER_PRO_RETRY_TOKENS if role in ("planner", "planner_cases") and self.model(role) == PRO \
                     else TRUNCATION_RETRY_TOKENS
                 ceiling = self.governor.affordable_output(
                     role, self.model(role), estimate_tokens(system + prompt) + 64, larger)
@@ -338,6 +380,8 @@ class Provider:
                     raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
                                         "reply; ask for fewer or smaller units")
                 raised = True
+                if self.model(role) != PRO:
+                    penalty = 0.15
             elif reworded or raised:
                 return None
             else:

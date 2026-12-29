@@ -28,6 +28,9 @@ from polyfax_agent.control.deepseek_provider import (
     planner_model,
     pulse_text,
 )
+from polyfax_agent.control.deepseek_provider import (
+    cases_model as resolve_cases_model,
+)
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import (
@@ -61,10 +64,14 @@ proved or verified. Use plain Markdown without emoji."""
 class PlanService:
     def __init__(self, store: ProjectStore, broker: EventBroker, *, pricing: Pricing | None = None,
                  transport: Transport | None = None, keys: KeyRing | None = None, model: str | None = None,
-                 daily_cap_usd: float | None = None):
+                 cases_model: str | None = None, daily_cap_usd: float | None = None):
         self.store, self.broker, self.pricing, self.transport = store, broker, pricing, transport
-        self.model, self.daily_cap_usd = planner_model(model), planner_daily_cap(daily_cap_usd)
-        (pricing or Pricing.load()).cost(self.model, 0, 0, 0)  # an unpriced model is refused before any work
+        self.model = planner_model(model)
+        self.cases_model = resolve_cases_model(cases_model)
+        self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
+        loaded_pricing = pricing or Pricing.load()
+        loaded_pricing.cost(self.model, 0, 0, 0)  # an unpriced model is refused before any work
+        loaded_pricing.cost(self.cases_model, 0, 0, 0)
         self.closing = threading.Event()  # set when the server stops: running planner calls are abandoned
         self.keys = keys or KeyRing()
         self._locks: dict[str, threading.Lock] = {}
@@ -82,13 +89,31 @@ class PlanService:
             return self.transport
         return DeepSeekTransport((self.pricing or Pricing.load()).base_url, api_key=self.keys.session)
 
+    def _publish_budget(self, project_id: str, session_id: str) -> None:
+        snap = self.planner_budget_snapshot(project_id)
+        text = (f"Planner spend: ${snap['planner_spent_usd']:.4f}"
+                + (f" (+${snap['planner_reserved_usd']:.4f} held)" if snap["planner_reserved_usd"] > 0 else "")
+                + f" / ${snap['planner_daily_cap_usd']:.2f}")
+        self.broker.publish(project_id, session_id, "planner_budget_update", {"text": text, **snap})
+
     def provider(self, project_id: str, session_id: str) -> Provider:
         project = self.store.project(project_id)
         governor = BudgetGovernor(project.state_db(), session_id, "planner", self.daily_cap_usd, self.pricing)
-        provider = Provider(governor, self.model_transport(), planner=self.model)
+        provider = Provider(governor, self.model_transport(), planner=self.model, cases=self.cases_model)
         provider.cancel_event = self.closing
 
         def observe(phase: str, record: dict[str, Any]) -> None:
+            if phase in ("reserve", "release"):
+                self._publish_budget(project_id, session_id)
+                return
+            if phase == "heartbeat":
+                text = pulse_text(
+                    record.get("label", ""), record.get("stage", "reasoning"), float(record.get("seconds", 0.0)),
+                    reasoning_tokens=int(record.get("reasoning_tokens", 0)),
+                    output_tokens=int(record.get("output_tokens", 0)),
+                )
+                self.broker.publish(project_id, session_id, "heartbeat", {"text": text, **record})
+                return
             text = f"Planner model call started ({record.get('label', '')}, {record.get('model', '')})" \
                 if phase == "start" else (
                     f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
@@ -97,27 +122,35 @@ class PlanService:
             if record.get("diagnostic"):
                 text += f". {record['diagnostic']}: cut off at the {record['max_tokens']} token output ceiling"
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})
+            if phase == "done":
+                self._publish_budget(project_id, session_id)
 
-        def pulse(label: str, stage: str, seconds: float) -> None:
-            # "heartbeat" rows replace one another in the log, and keep the event stream from going quiet.
-            self.broker.publish(project_id, session_id, "heartbeat", {"text": pulse_text(label, stage, seconds)})
-
-        provider.observer, provider.pulse = observe, pulse
+        provider.observer = observe
         return provider
 
     def planner(self, project_id: str) -> PlannerService:
         project = self.store.project(project_id)
+
         def revising(session_id: str, text: str) -> None:
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": "audit"})
 
         return PlannerService(project.home, project.planner_db(),
                               lambda session_id: self.provider(project_id, session_id), self.pricing,
-                              model=self.model, daily_cap_usd=self.daily_cap_usd, notify=revising)
+                              model=self.model, cases_model=self.cases_model, daily_cap_usd=self.daily_cap_usd,
+                              notify=revising)
 
-    def planner_spent_today(self, project_id: str) -> float:
+    def planner_budget_snapshot(self, project_id: str) -> dict[str, Any]:
         governor = BudgetGovernor(self.store.project(project_id).state_db(), "web", "planner", self.daily_cap_usd,
                                   self.pricing)
-        return round(self.daily_cap_usd - governor.available("planner"), 8)
+        settled, reserved = governor.summary()
+        return {
+            "planner_spent_usd": settled,
+            "planner_reserved_usd": reserved,
+            "planner_daily_cap_usd": self.daily_cap_usd,
+        }
+
+    def planner_spent_today(self, project_id: str) -> float:
+        return self.planner_budget_snapshot(project_id)["planner_spent_usd"]
 
     def _say(self, project_id: str, role: str, session_id: str, payload: dict[str, Any]) -> None:
         db = self.store.project(project_id).planner_db()
@@ -283,6 +316,7 @@ class PlanService:
                 "vault": used["vault_repos"], "direct": direct})
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
                 "text": "Planner is drafting the contract. Nothing is being built."})
+            self._publish_budget(project_id, session_id or "plan")
             try:
                 if refine:
                     card = planner.clarify(session_id, message, reference=reference, reference_report=used)
@@ -293,6 +327,7 @@ class PlanService:
                         files=self._uploads(project_id), repo=Path(repo) if repo else None,
                         reference=reference, reference_report=used)
             except Exception as exc:
+                self._publish_budget(project_id, session_id or "plan")
                 self.broker.publish(project_id, session_id or "plan", "plan_failed",
                                     {"text": f"Planning stopped: {exc}"[:600]})
                 self._say(project_id, "error", session_id or "", {"text": str(exc)[:600]})
@@ -304,6 +339,7 @@ class PlanService:
             self._say(project_id, "planner", card.plan_session_id, {
                 "text": self._reply(view), "chips": list(card.clarification_chips)[:3]
                 if card.card_state == "NEEDS_CLARIFICATION" else []})
+            self._publish_budget(project_id, card.plan_session_id)
             self.broker.publish(project_id, card.plan_session_id, "card_ready", {
                 "text": f"Action card ready: {card.card_state}", "state": card.card_state})
             if card.card_state == "INFEASIBLE":

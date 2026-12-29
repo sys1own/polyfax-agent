@@ -147,10 +147,11 @@ The two planes use different model tiers:
 
 | Plane | Work | Default model |
 |---|---|---|
-| Plane 1, the planner | Contracts, locked cases, clarification, the contradiction check, revision cards and oracle enrichment | `deepseek-v4-pro`, with reasoning |
+| Plane 1, the planner (contracts) | Contracts, clarification, contradiction checks, revision cards and second-reading review | `deepseek-v4-pro`, with bounded reasoning (`low` by default) |
+| Plane 1, the planner (cases) | Locked acceptance cases (`plan:cases`) and oracle enrichment (`enrich-oracles`) | `deepseek-flash` |
 | Plane 2, the builder | One function body at a time (`role3_compiler`) and its repairs | `deepseek-flash` |
 
-Contracts and locked cases decide what a build can certify, so the planner gets the stronger model; unit bodies are narrow and numerous, so the builder gets the fast one. Choose another planner model with `--planner-model` (on `serve`, `plan`, `run` and `resume`) or `POLYFAX_PLANNER_MODEL`, for example `deepseek-flash` to spend less. It must have a price in `pricing.json`. The workspace shows the active planner model in its top bar, and `GET /api/v1/capabilities` reports it as `planner_model`. The exploratory architecture note is always written by `deepseek-flash`.
+Contracts and architectural review decide what a build can certify, so they use the reasoning model (`--planner-model` / `POLYFAX_PLANNER_MODEL`, default `deepseek-v4-pro`); structured locked-case drafting and oracle enrichment use the fast model (`--cases-model` / `POLYFAX_CASES_MODEL`, default `deepseek-flash`, non-reasoning JSON mode) to stay compact and avoid reasoning truncation. Both flags work on `serve`, `plan`, `run` and `resume`, and any chosen model must have a price in `pricing.json`. The workspace shows the active planner model in its top bar, and `GET /api/v1/capabilities` reports `planner_model` and `cases_model`. The exploratory architecture note is always written by `deepseek-flash`.
 
 Each unit is produced by the cheapest reliable route:
 
@@ -464,14 +465,14 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 
 | Command | What it does |
 |---|---|
-| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--correct CASE_ID=JSON`, `--drop-case`, `--planner-model`, `--planner-daily-cap`, `--json`. |
-| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (default 0.5 USD), `--hidden-cases`, `--planner-model`, `--planner-daily-cap`, `--json`. |
-| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (keeps or raises the cap; a lower value is refused), `--planner-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--correct CASE_ID=JSON`, `--drop-case`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (default 0.5 USD), `--hidden-cases`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (keeps or raises the cap; a lower value is refused), `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
 | `polyfax audit TARGET` | Check every seal of a run (id or directory). Exit 0 or 6. |
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
-| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`, `--planner-model`, `--planner-daily-cap`. |
+| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`, `--planner-model`, `--cases-model`, `--planner-daily-cap`. |
 | `polyfax setup-tools` | Find the build tools and install the missing ones. Options: `--check-only`, `--no-system`. Exit 0 or 7. |
 | `polyfax capabilities` | Report languages, emitters, detected tools, sandbox backend and exit codes as JSON. |
 

@@ -36,6 +36,9 @@ from polyfax_agent.control.deepseek_provider import (
     estimate_tokens,
     planner_model,
 )
+from polyfax_agent.control.deepseek_provider import (
+    cases_model as resolve_cases_model,
+)
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
@@ -498,9 +501,46 @@ def _written_by_planner(design: BuildSpec, names: set[str] | None = None) -> lis
     return [c.case_id for c in design.cases if c.unit in model_built and c.authority == "SPEC_DERIVED_PRE_IMPL"]
 
 
+_SCHEMA_INPUT_BREAK = re.compile(r"^([^/\s]+)/([^:\s]+): input breaks ")
+
+
+def _prune_invalid_extra_cases(design: BuildSpec, outcome: AuditOutcome, supplied_cases: list[dict],
+                               cases: list[dict]) -> tuple[list[dict], list[str]]:
+    """Drop planner-generated cases that fail input schema validation when the unit already has >=2 ok and >=2 nok
+    valid cases, avoiding an unnecessary LLM round."""
+    bad_by_unit: dict[str, set[str]] = {}
+    for finding in outcome.findings:
+        if finding.stage == 4 and finding.code == "VACUOUS_ORACLE":
+            match = _SCHEMA_INPUT_BREAK.match(finding.message)
+            if match:
+                bad_by_unit.setdefault(match.group(1), set()).add(match.group(2))
+    if not bad_by_unit:
+        return cases, []
+    supplied_ids = {c.get("case_id") for c in supplied_cases}
+    pruned = list(cases)
+    notes: list[str] = []
+    for unit_name, bad_ids in sorted(bad_by_unit.items()):
+        # Only prune planner-drafted cases, never human-supplied ones.
+        droppable = {cid for cid in bad_ids if cid not in supplied_ids}
+        if not droppable:
+            continue
+        remaining_all = [c for c in (supplied_cases + pruned)
+                         if c["unit"] == unit_name and c.get("case_id") not in droppable]
+        seen_ok = {c["input_jcs"] for c in remaining_all if c.get("kind") == "ok"}
+        seen_nok = {c["input_jcs"] for c in remaining_all if c.get("kind") == "nok"}
+        if len(seen_ok) >= 2 and len(seen_nok) >= 2:
+            before = len(pruned)
+            pruned = [c for c in pruned if not (c["unit"] == unit_name and c.get("case_id") in droppable)]
+            dropped = before - len(pruned)
+            if dropped:
+                notes.append(f"Dropped {dropped} schema-invalid extra case(s) for {unit_name} "
+                             f"({', '.join(sorted(droppable)[:4])}); kept {len(seen_ok)} ok and {len(seen_nok)} nok.")
+    return pruned, notes
+
+
 class PlannerService:
     def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None, *,
-                 model: str | None = None, daily_cap_usd: float | None = None,
+                 model: str | None = None, cases_model: str | None = None, daily_cap_usd: float | None = None,
                  notify: Callable[[str, str], None] | None = None, review: bool | None = None):
         """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed.
         `notify(session_id, text)` hears why a draft is being revised. `review` turns the second reading of the
@@ -508,6 +548,7 @@ class PlannerService:
         self.project, self.db, self.provider_for = Path(project), db, provider_for
         self.pricing = pricing or Pricing.load()
         self.planner_model = planner_model(model)
+        self.cases_model = resolve_cases_model(cases_model)
         self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
         self.notify = notify
         self.review = review if review is not None else os.environ.get(REVIEW_ENV, "").strip().lower() != "off"
@@ -554,7 +595,8 @@ class PlannerService:
         # The documents have pools of their own; what a call asks is bounded here.
         if estimate_tokens(PLANNER_PROTOCOL + asked) > context.INPUT_CAP_TOKENS:
             raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
-        reply = provider.call_json("planner", PLANNER_PROTOCOL, prefix + asked, label=f"plan:{mode.lower()}")
+        role = "planner_cases" if mode in ("CASES", "ENRICH") else "planner"
+        reply = provider.call_json(role, PLANNER_PROTOCOL, prefix + asked, label=f"plan:{mode.lower()}")
         if reply is None:
             raise ProviderError("the planner did not return JSON")
         return reply
@@ -567,8 +609,9 @@ class PlannerService:
         governor = self.provider_for(payload["session_id"]).governor
         prompt = max(estimate_tokens(PLANNER_PROTOCOL + self._prefix(payload) + "".join(sections.values()))
                      for _, sections in jobs)
-        ceiling = PLANNER_PRO_TOKENS if self.planner_model == PRO else 4096
-        worst = self.pricing.cost(self.planner_model, prompt + 64, 0, ceiling)
+        model = self.cases_model if jobs[0][0] in ("CASES", "ENRICH") else self.planner_model
+        ceiling = PLANNER_PRO_TOKENS if model == PRO else 4096
+        worst = self.pricing.cost(model, prompt + 64, 0, ceiling)
         fits = int(governor.available("planner") / worst) if worst else MAX_PARALLEL_CALLS
         return max(1, min(MAX_PARALLEL_CALLS, len(jobs), fits))
 
@@ -585,6 +628,23 @@ class PlannerService:
                 if not tolerate:
                     raise
                 return exc
+
+        if not jobs:
+            return []
+        # For large multi-batch case drafting (3+ batches), warm the shared contract prefix with batch 0 first
+        # so subsequent batches hit the provider KV cache instead of cold-stampeding at t=0.
+        if len(jobs) > 2 and jobs[0][0] in ("CASES", "ENRICH"):
+            first = one(jobs[0])
+            rest = jobs[1:]
+            width = self._width(payload, rest)
+            if width < 2:
+                return [first, *(one(job) for job in rest)]
+            with ThreadPoolExecutor(width, thread_name_prefix="polyfax-planner") as pool:
+                try:
+                    return [first, *pool.map(one, rest)]
+                except KeyboardInterrupt:
+                    stop.set()
+                    raise
 
         width = self._width(payload, jobs)
         if width < 2:
@@ -606,10 +666,22 @@ class PlannerService:
     def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str,
                existing: list[dict[str, Any]] | None = None) -> list[dict]:
         batches = [names[start:start + 2] for start in range(0, len(names), 2)]
-        replies = self._fan_out(payload, [("CASES", {
-            "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
-            "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing or [], batch),
-            "PROBLEMS WITH THE PREVIOUS CASES": notes}) for batch in batches])
+
+        def job_for(batch: list[str]) -> tuple[str, dict[str, str]]:
+            return ("CASES", {
+                "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
+                "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing or [], batch),
+                "PROBLEMS WITH THE PREVIOUS CASES": notes,
+            })
+
+        try:
+            replies = self._fan_out(payload, [job_for(batch) for batch in batches])
+        except ProviderError as exc:
+            if "TRUNCATED_JSON" not in str(exc) or all(len(b) == 1 for b in batches):
+                raise
+            # Split multi-unit batches down to 1 unit per call so each JSON reply stays compact.
+            batches = [[n] for n in names]
+            replies = self._fan_out(payload, [job_for(batch) for batch in batches])
         cases: list[dict[str, Any]] = []
         for batch, reply in zip(batches, replies, strict=True):
             cases += cases_from_reply(reply, set(batch), len(cases))
@@ -660,6 +732,7 @@ class PlannerService:
         carried: set[str] = set()  # numbers of the request that a case of this draft has held
         constants: set[tuple[str, str, str]] = set()  # open at the last audit
         stuck: set[tuple[str, str, str]] = set()  # and at the one before it too, though cases were asked for
+        payload["pruned_notes"] = []
         round_number, spare = 0, MAX_SHAPE_REPAIRS
         while round_number < MAX_DRAFT_ROUNDS:
             round_number += 1
@@ -700,11 +773,20 @@ class PlannerService:
                     return design, early
                 disputed, contract_notes, cases = (design, early), wire_conflict_note(wires), []
                 continue
-            # Contract-level defects (dangling symbols, cycles, wire-range overflow, unparseable predicates)
-            # cannot be fixed by writing cases, so send the contract back before paying for `plan:cases`.
-            broken = "\n".join(
-                f"{f.code}: {f.message}" for f in early.findings
-                if f.stage == 1 or f.code in _PRE_CASE_CONTRACT_CODES)
+            # Pre-cases S1-S3 contract audit gate: structural errors, unsupported JSON Schema keywords
+            # (e.g. maxLength), polyglot wire mismatches, wire-range overflow, and unparseable predicates
+            # cannot be fixed by writing cases, so repair the contract BEFORE paying for `plan:cases`.
+            pre_case_findings = [
+                f for f in early.findings
+                if f.stage in (1, 2, 3) or f.code in _PRE_CASE_CONTRACT_CODES]
+            broken = "\n".join(f"{f.code}: {f.message}" for f in pre_case_findings)
+            if broken:
+                for wire in design.wire_contracts:
+                    if any(wire.contract_id in f.message for f in pre_case_findings if f.stage in (2, 3)):
+                        differs = schema_diff(
+                            json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs))
+                        if differs:
+                            broken += f"\n{wire.contract_id} differs at: {'; '.join(differs)[:600]}"
             if broken and spare:
                 round_number, spare = round_number - 1, spare - 1
                 contract_notes = broken[:1500]
@@ -753,6 +835,15 @@ class PlannerService:
                 "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})
             carried |= request_numbers(request) & _numbers_of(cases)
             outcome = audit(design, request, drafted=True)
+            if not outcome.passed and not outcome.infeasible and mode == "GREENFIELD":
+                pruned, prune_notes = _prune_invalid_extra_cases(design, outcome, supplied_cases, cases)
+                if prune_notes:
+                    cases = pruned
+                    payload["pruned_notes"] = [*payload.get("pruned_notes", []), *prune_notes]
+                    design = BuildSpec.model_validate({
+                        **design.model_dump(mode="json"), "test_files": tests,
+                        "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})
+                    outcome = audit(design, request, drafted=True)
             if outcome.passed or outcome.infeasible:
                 return design, outcome
             now = constant_gaps([(f.code, f.message) for f in outcome.findings])
@@ -909,6 +1000,7 @@ class PlannerService:
         lost = [c for c in payload.get("corrections", []) if not c.get("drop") and _case_key(c) not in present]
         notes += [f"Your correction for {c['unit']} input {c['input_jcs'][:200]} is not on this card: the redraft "
                   "no longer has that case." for c in lost]
+        notes += list(payload.get("pruned_notes") or [])
         return flags, notes
 
     # ---- cards ------------------------------------------------------------------------------------------

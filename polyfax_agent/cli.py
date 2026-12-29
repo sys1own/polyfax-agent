@@ -15,7 +15,7 @@ import click
 from pydantic import ValidationError
 
 from polyfax_agent.control import credentials, service
-from polyfax_agent.control.deepseek_provider import Provider, planner_model, pulse_text
+from polyfax_agent.control.deepseek_provider import Provider, cases_model, planner_model, pulse_text
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.export import packager
@@ -37,32 +37,40 @@ class Context:
         self.pricing = Pricing.load(pricing)
         self.transport = transport
         self.model: str | None = None
+        self.cases: str | None = None
         self.daily_cap_usd: float | None = None
 
-    def plan_with(self, model: str | None, daily_cap_usd: float | None) -> None:
-        """The planner model and daily allowance for this command; None leaves the environment or default."""
-        self.model, self.daily_cap_usd = planner_model(model), planner_daily_cap(daily_cap_usd)
+    def plan_with(self, model: str | None, daily_cap_usd: float | None, cases: str | None = None) -> None:
+        """The planner models and daily allowance for this command; None leaves the environment or default."""
+        self.model, self.cases = planner_model(model), cases_model(cases)
+        self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
         self.pricing.cost(self.model, 0, 0, 0)  # an unpriced model is refused before any work
+        self.pricing.cost(self.cases, 0, 0, 0)
 
     def planner(self) -> PlannerService:
-        model, cap = planner_model(self.model), planner_daily_cap(self.daily_cap_usd)
+        model, case_mdl, cap = planner_model(self.model), cases_model(self.cases), planner_daily_cap(self.daily_cap_usd)
 
         def provider_for(session_id: str) -> Provider:
             governor = BudgetGovernor(self.project.state_db(), session_id, "planner", cap, self.pricing)
-            provider = Provider(governor, self.transport, planner=model)
+            provider = Provider(governor, self.transport, planner=model, cases=case_mdl)
             provider.pulse = lambda label, stage, seconds: click.echo(pulse_text(label, stage, seconds), err=True)
             return provider
 
         return PlannerService(self.project.home, self.project.planner_db(), provider_for, self.pricing,
-                              model=model, daily_cap_usd=cap, notify=lambda _, text: click.echo(text, err=True))
+                              model=model, cases_model=case_mdl, daily_cap_usd=cap,
+                              notify=lambda _, text: click.echo(text, err=True))
 
 
 def _planner_options(command):
     command = click.option("--planner-daily-cap", type=float, metavar="USD",
                            help="Planner spend allowed per UTC day. Default: POLYFAX_PLANNER_DAILY_CAP_USD, "
                                 "else 1.50.")(command)
+    command = click.option("--cases-model", metavar="MODEL",
+                           help="Model used for plan:cases / enrich-oracles. Default: POLYFAX_CASES_MODEL, "
+                                "else deepseek-flash.")(command)
     return click.option("--planner-model", metavar="MODEL",
-                        help="Model the planner uses. Default: POLYFAX_PLANNER_MODEL, else deepseek-v4-pro.")(command)
+                        help="Model the planner uses for contracts. Default: POLYFAX_PLANNER_MODEL, "
+                             "else deepseek-v4-pro.")(command)
 
 
 def _examples(path: str | None) -> list[dict[str, Any]]:
@@ -307,12 +315,12 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @_planner_options
 @click.pass_obj
 def plan(context: Context, request, session, answer, edit_file, corrections, dropped, design_file, files, repo,
-         examples, acceptance, as_json, planner_model, planner_daily_cap) -> None:
+         examples, acceptance, as_json, planner_model, cases_model, planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
-    context.plan_with(planner_model, planner_daily_cap)
+    context.plan_with(planner_model, planner_daily_cap, cases=cases_model)
     planner = context.planner()
     if (corrections or dropped) and (not session or answer or edit_file):
         raise click.UsageError("--correct and --drop-case go with --session alone")
@@ -373,12 +381,12 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
 @click.pass_obj
 def run(context: Context, request, session, design_file, files, repo, examples, acceptance, approve_blueprint,
         approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, as_json, planner_model,
-        planner_daily_cap) -> None:
+        cases_model, planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
-    context.plan_with(planner_model, planner_daily_cap)
+    context.plan_with(planner_model, planner_daily_cap, cases=cases_model)
     planner = context.planner()
     hidden = _hidden_cases(hidden_cases)
     if session and (approve_blueprint or approve_assumptions):
@@ -426,9 +434,9 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
 @_planner_options
 @click.pass_obj
 def resume(context: Context, run_id, answer, approve_blueprint, approve_assumptions, approved, approve_all,
-           accepted, budget, as_json, planner_model, planner_daily_cap) -> None:
+           accepted, budget, as_json, planner_model, cases_model, planner_daily_cap) -> None:
     """Continue a checkpointed run without paying again for verified waves."""
-    context.plan_with(planner_model, planner_daily_cap)
+    context.plan_with(planner_model, planner_daily_cap, cases=cases_model)
     run_dir = context.project.resolve_run(run_id)
     audit_run(run_dir)
     record = service.read_json(run_dir / "run.json")
@@ -567,7 +575,7 @@ def capabilities() -> None:
 @click.pass_context
 def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | None, host: str, port: int,
           open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...], auto_setup: bool,
-          planner_model: str | None, planner_daily_cap: float | None) -> None:
+          planner_model: str | None, cases_model: str | None, planner_daily_cap: float | None) -> None:
     """Run the local web workspace."""
     try:
         import uvicorn
@@ -595,14 +603,15 @@ def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | N
             click.echo("warning: required tools are missing; builds that need them will fail", err=True)
     context = ctx.parent.obj
     studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
-                    transport=context.transport, planner_model=planner_model,
+                    transport=context.transport, planner_model=planner_model, cases_model=cases_model,
                     planner_daily_cap_usd=planner_daily_cap)
     token = os.environ.get("POLYFAX_WEB_TOKEN") or secrets.token_urlsafe(24)
     shown = "127.0.0.1" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
     url = f"http://{shown}:{port}/?token={token}"
     click.echo(f"Polyfax workspace: {url}")
     click.echo(f"Projects: {studio.store.root}")
-    click.echo(f"Planner model: {studio.plans.model} (daily cap {studio.plans.daily_cap_usd:.2f} USD per project)")
+    click.echo(f"Planner model: {studio.plans.model} (cases: {studio.plans.cases_model}, "
+               f"daily cap {studio.plans.daily_cap_usd:.2f} USD per project)")
     key = studio.keys.status()
     if key["configured"]:
         click.echo(f"DeepSeek API key: configured (source: {'.env' if key['source'] == 'dotenv' else key['source']})")

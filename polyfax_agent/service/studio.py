@@ -38,7 +38,7 @@ MAX_RUN_USD = 2.00
 class Studio:
     def __init__(self, projects_dir: Path | str, *, provider: str = "deepseek", pricing: str | Path | None = None,
                  transport: Transport | None = None, planner_model: str | None = None,
-                 planner_daily_cap_usd: float | None = None):
+                 cases_model: str | None = None, planner_daily_cap_usd: float | None = None):
         if provider != "deepseek":
             raise ValueError("the only provider is deepseek")
         self.provider_name = provider
@@ -49,7 +49,7 @@ class Studio:
         self.broker = EventBroker(self.store.root / ".events.sqlite")
         self.keys = credentials.KeyRing()
         self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport, keys=self.keys,
-                                 model=planner_model, daily_cap_usd=planner_daily_cap_usd)
+                                 model=planner_model, cases_model=cases_model, daily_cap_usd=planner_daily_cap_usd)
         self.jobs = PlanJobs()
         self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
                                max_run_usd=self.max_run_usd)
@@ -78,6 +78,7 @@ class Studio:
             "key_source": key["source"],
             "max_run_usd": self.max_run_usd, "default_run_usd": min(DEFAULT_RUN_USD, self.max_run_usd),
             "planner_daily_usd": self.plans.daily_cap_usd, "planner_model": self.plans.model,
+            "cases_model": self.plans.cases_model,
             "builder_model": ROLE_MODEL["role3_compiler"], "gates": list(GATES), "projects_dir": str(self.store.root)}
 
     def set_api_key(self, api_key: str) -> dict[str, Any]:
@@ -129,13 +130,15 @@ class Studio:
         session = summary.get("session_id")
         card = self.plans.card(project_id, session) if session else None
         run_id = summary.get("latest_run")
+        budget = self.plans.planner_budget_snapshot(project_id)
         return {"project": summary, "workspace_dir": str(self.store.path(project_id)),
                 "chat": self.plans.transcript(project_id), "card": card,
                 "run": self.run(project_id, run_id) if run_id else None,
                 "context": self.plans.context_view(project_id),
                 # Read last: a page that has shown fewer rows than this has missed some.
                 "last_event_id": self.broker.latest(project_id),
-                "planner_spent_today": self.plans.planner_spent_today(project_id)}
+                "planner_spent_today": budget["planner_spent_usd"],
+                **budget}
 
     def trash(self, project_id: str) -> None:
         if self.runs.active_run(project_id):

@@ -62,6 +62,10 @@ Reply:
  "wire_contracts": [{"contract_id": str, "producer_lang": str, "consumer_lang": str,
                      "source": "USER_EXPLICIT only when the request states the schemas, else PLANNER_INFERRED_APPROVED",
                      "producer_schema": JSON Schema, "consumer_schema": JSON Schema}],
+  (In wire_contracts JSON Schemas, ONLY these keywords are supported: type, enum, const, properties, required,
+   additionalProperties, items, minimum, maximum, minLength, title, description, $schema. NEVER use unsupported
+   keywords such as maxLength, pattern, format, minItems, maxItems, oneOf, anyOf, allOf, or $ref; put string or
+   array maximum-length limits in the unit's "spec" and "preconditions" instead.)
  "assumptions": [{"category": "ERROR_SEMANTICS|CONCURRENCY|SCHEMA_VERSION|PERFORMANCE_BOUND|TOOLCHAIN_PIN|ENV_CONTRACT|SECURITY_POSTURE",
                   "statement": str}],
  "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
@@ -89,7 +93,8 @@ WIRE INVARIANTS AND REJECTION RULES (REQUIRED FOR EVERY GREENFIELD UNIT):
   enum:... of error codes or state the exact literal error strings verbatim in "spec" so cases and implementations
   match character-for-character. For line-oriented text or CSV inputs, explicitly state in "spec" how a single
   trailing newline (\n or \r\n at EOF, ignored by standard line splitting), empty lines, and header rows are
-  handled.
+  handled. When the user asks for payload or buffer length bounds without naming a specific number, choose a
+  compact testable bound (such as <= 64 bytes/chars, never 1024 or 4096) and record it in "assumptions".
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -141,11 +146,16 @@ the spec says a flag is an integer, "4.5" is never expected to succeed.
 Never invent literal error message strings that "spec" does not state verbatim: use only the exact error codes or
 literal strings defined in "spec". Follow "spec"'s exact rule for trailing newlines, empty lines, and header rows
 on text or CSV inputs.
-Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
-distinct "nok" cases is refused. Inputs match the input type
-and satisfy the preconditions. Every case of a unit has a different input. A unit is a pure function, so one
-input has exactly one answer. Compute every expected output carefully from the spec, step by step, before
-writing it: a wrong case rejects correct code.
+Give every unit 6 to 10 high-signal cases total (3 to 5 distinct "ok" and 3 to 5 distinct "nok" cases; nok: an
+error or a refusal). Fewer than 2 distinct "ok" or 2 distinct "nok" cases is refused. NEVER generate 15 to 30
+redundant cases.
+CRITICAL SCHEMA RULE FOR "nok" CASES: EVERY "nok" case input MUST still satisfy the unit's declared input type
+and JSON Schema (exact allowed enum values, field types, required fields, wire-safe integer bounds) AND satisfy
+preconditions — trigger a domain/business-logic error declared in the spec rather than passing an out-of-enum or
+wrong-type input that violates the wire schema.
+Every case of a unit has a different input. A unit is a pure function, so one input has exactly one answer.
+Compute every expected output carefully from the spec, step by step, before writing it: a wrong case rejects
+correct code.
 
 These cases are the only thing that can tell a correct body from one that is off by one: a body is also tested
 by changing one operator or one literal, and some case must then fail. So for every unit, whatever its language:
@@ -165,8 +175,13 @@ by changing one operator or one literal, and some case must then fail. So for ev
 Empty collections and empty strings where the type allows them. Fewer, pointed cases beat many interior ones.
 Where the spec fixes an order of checks, include inputs that break two rules at once. Choose small numbers, so
 every expected value can be computed exactly, unless a boundary itself is large.
-A unit needs about 8 to 25 cases and never more than 40. Never list a run of cases that only steps one number
-(2, 3, 4, 5, ...): once a comparison has its three cases, move to the next one, and end the reply when each is done.
+Keep each unit compact: aim for 6 to 10 cases (at most 14 only if the unit has many distinct error codes or
+thresholds). Never list a run of cases that only steps one number (2, 3, 4, 5, ...): once a comparison has its
+three cases, move to the next one, and end the reply when each is done.
+COMPACTNESS RULE: Output compact JSON (no excess whitespace). Keep strings and arrays small (<= 32 elements/chars
+wherever possible). NEVER generate giant repeated byte arrays or 256+/1024+ element arrays across multiple cases;
+if a contract has a large length cap (> 64), test small valid lengths and use a single compact boundary case only
+when required.
 "EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
 
 == MODE: REVIEW ==

@@ -17,7 +17,8 @@ KEPT_JOBS = 64
 
 
 class PlanJob:
-    def __init__(self) -> None:
+    def __init__(self, project_id: str | None = None) -> None:
+        self.project_id = project_id
         self.finished = threading.Event()
         self.result: Any = None
         self.error: BaseException | None = None
@@ -29,8 +30,8 @@ class PlanJobs:
         self._jobs: dict[str, PlanJob] = {}
         self._guard = threading.Lock()
 
-    def start(self, work: Callable[[], Any]) -> str:
-        job_id, job = secrets.token_hex(12), PlanJob()
+    def start(self, work: Callable[[], Any], *, project_id: str | None = None) -> str:
+        job_id, job = secrets.token_hex(12), PlanJob(project_id)
 
         def run() -> None:
             try:

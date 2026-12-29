@@ -33,6 +33,7 @@
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
     budgetProject: null, cardEditEpoch: 0, acceptedChecks: new Set(),
+    plannerBudget: { spent: null, reserved: 0, cap: null },
     lastId: 0, lastHeard: 0, retries: 0, retryTimer: null, poll: null, polling: false, misses: 0,
     latest: 0, catchUp: null,
   };
@@ -54,6 +55,21 @@
     return data;
   }
 
+  function applyPlannerBudget(budget) {
+    if (!budget || typeof budget.planner_spent_usd !== "number") return;
+    state.plannerBudget = {
+      spent: budget.planner_spent_usd,
+      reserved: typeof budget.planner_reserved_usd === "number" ? budget.planner_reserved_usd : 0,
+      cap: typeof budget.planner_daily_cap_usd === "number" ? budget.planner_daily_cap_usd : state.plannerBudget.cap,
+    };
+    if (state.view) {
+      state.view.planner_spent_today = budget.planner_spent_usd;
+      state.view.planner_spent_usd = budget.planner_spent_usd;
+      state.view.planner_reserved_usd = state.plannerBudget.reserved;
+    }
+    renderSpend();
+  }
+
   // A planner request can run for minutes, longer than a proxy holds a request open. The server answers at once
   // with a job id and the answer is collected with short requests.
   const JOB_POLL_MS = 1000;
@@ -63,6 +79,8 @@
     const job = data.job_id;
     let misses = 0;
     while (data.job_state === "running") {
+      if (data.last_event_id) expectRows(data.last_event_id);
+      if (data.planner_budget) applyPlannerBudget(data.planner_budget);
       await new Promise((resolve) => setTimeout(resolve, JOB_POLL_MS));
       try {
         data = await api(`/api/v1/plan/jobs/${job}`);
@@ -283,6 +301,7 @@
     state.latest = 0;
     state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
     state.telemetry = {};
+    state.plannerBudget = { spent: null, reserved: 0, cap: null };
     state.startedAt = null;
     state.endedAt = null;
     $("log").textContent = "";
@@ -318,6 +337,13 @@
     const view = await api(projectUrl("", id));
     if (id !== state.projectId || ticket !== state.loading) return;
     state.view = view;
+    if (typeof view.planner_spent_usd === "number" || typeof view.planner_spent_today === "number") {
+      state.plannerBudget = {
+        spent: typeof view.planner_spent_usd === "number" ? view.planner_spent_usd : view.planner_spent_today,
+        reserved: typeof view.planner_reserved_usd === "number" ? view.planner_reserved_usd : 0,
+        cap: typeof view.planner_daily_cap_usd === "number" ? view.planner_daily_cap_usd : state.plannerBudget.cap,
+      };
+    }
     syncFromRun();
     renderAll();
     updateAuditPill();
@@ -480,14 +506,16 @@
   }
 
   function appendLog(event) {
+    if (event.type === "planner_budget_update") return;
     const list = $("log");
     const pinned = list.scrollTop + list.clientHeight >= list.scrollHeight - 12;
     const item = el("li", logClass(event), el("time", "", new Date(event.ts * 1000).toTimeString().slice(0, 8)), el("span", "", event.data.text || event.type));
     item.dataset.key = `${event.run_id}:${event.event_id}`;
-    // One row for a silence, kept up to date, however many heartbeats it takes.
+    // One row per active call's heartbeat, kept up to date without clobbering start/audit/finish lines.
     const last = list.lastElementChild;
-    if (event.type === "heartbeat") item.dataset.beat = event.run_id;
-    if (event.type === "heartbeat" && last && last.dataset.beat === event.run_id) last.replaceWith(item);
+    const beatKey = `${event.run_id}:${event.data.label || ""}`;
+    if (event.type === "heartbeat") item.dataset.beat = beatKey;
+    if (event.type === "heartbeat" && last && last.dataset.beat === beatKey) last.replaceWith(item);
     else {
       list.append(item);
       state.events += 1;
@@ -500,6 +528,10 @@
     const key = `${event.run_id}:${event.event_id}`;
     if (state.seen.has(key)) return;
     state.seen.add(key);
+    if (event.type === "planner_budget_update") {
+      applyPlannerBudget(event.data);
+      return;
+    }
     appendLog(event);
     const r = run();
     const live = r && event.run_id === r.run_id;
@@ -593,10 +625,15 @@
     const caps = state.capabilities;
     if (!caps) return;
     const r = run();
-    const planner = state.view ? state.view.planner_spent_today : 0;
+    const planner = state.plannerBudget.spent !== null
+      ? state.plannerBudget.spent
+      : (state.view ? state.view.planner_spent_today : 0);
+    const reserved = state.plannerBudget.reserved || 0;
+    const plannerCap = state.plannerBudget.cap || caps.planner_daily_usd;
+    const holdText = reserved > 0 ? ` (+${F.usd(reserved)} held)` : "";
     const spent = state.telemetry.spent_usd ?? (r ? r.spent_usd : 0);
     const cap = (r && r.budget_cap_usd) || Number($("budget").value);
-    $("spend-readout").textContent = `Planner ${F.usd(planner)} / ${F.usd(caps.planner_daily_usd, { cap: true })} \u00B7 Run ${F.usd(spent)} / ${F.usd(cap, { cap: true })}`;
+    $("spend-readout").textContent = `Planner ${F.usd(planner)}${holdText} / ${F.usd(plannerCap, { cap: true })} \u00B7 Run ${F.usd(spent)} / ${F.usd(cap, { cap: true })}`;
   }
 
   async function updateAuditPill() {
@@ -1096,6 +1133,7 @@
     renderDeck();
     try {
       const id = await ensureProject();
+      if (!state.source || state.source.readyState === EventSource.CLOSED) openStream(id);
       const current = card();
       const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(current.card.card_state);
       renderStream();

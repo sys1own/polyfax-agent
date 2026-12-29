@@ -370,14 +370,21 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     # ---- planning (never builds) ------------------------------------------------------------------------
 
-    def running(job_id: str) -> JSONResponse:
-        return JSONResponse({"job_id": job_id, "job_state": "running"}, status_code=202)
+    def running(job_id: str, project_id: str | None = None) -> JSONResponse:
+        body: dict[str, Any] = {"job_id": job_id, "job_state": "running"}
+        if project_id:
+            body["last_event_id"] = studio.broker.latest(project_id)
+            try:
+                body["planner_budget"] = studio.plans.planner_budget_snapshot(project_id)
+            except PolyfaxError:
+                pass
+        return JSONResponse(body, status_code=202)
 
-    def planned(request: Request, work: Callable[[], Any]):
+    def planned(request: Request, work: Callable[[], Any], *, project_id: str | None = None):
         """Answer in this request, or, when the caller asks with `Prefer: respond-async`, hand back a job."""
         if "respond-async" not in request.headers.get("prefer", ""):
             return work()
-        return running(studio.jobs.start(work))
+        return running(studio.jobs.start(work, project_id=project_id), project_id)
 
     @app.get("/api/v1/plan/jobs/{job_id}")
     def plan_job(job_id: str):
@@ -385,7 +392,7 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         if job is None:
             return _problem(404, "UNKNOWN_JOB", "that planner request is not known to this server")
         if not job.finished.wait(JOB_WAIT_SECONDS):
-            return running(job_id)
+            return running(job_id, job.project_id)
         if job.error is not None:
             raise job.error  # the same answer the request itself would have given
         return job.result
@@ -393,12 +400,14 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     @app.post("/api/v1/plan/chat")
     def chat(body: TurnBody, request: Request):
         return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
-                                                          session_id=body.session_id))
+                                                          session_id=body.session_id),
+                       project_id=body.project_id)
 
     @app.post("/api/v1/plan/direct")
     def direct(body: TurnBody, request: Request):
         return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
-                                                          session_id=body.session_id, direct=True))
+                                                          session_id=body.session_id, direct=True),
+                       project_id=body.project_id)
 
     @app.post("/api/v1/plan/import")
     def import_design(body: ImportBody):
@@ -425,11 +434,12 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     @app.post("/api/v1/plan/{session_id}/escalation")
     def escalation(session_id: str, body: EscalationBody, request: Request):
         return planned(request, lambda: studio.plans.escalation(body.project_id, session_id, body.run_id,
-                                                                body.answer))
+                                                                body.answer),
+                       project_id=body.project_id)
 
     @app.post("/api/v1/projects/{project_id}/enrich-oracles")
     def enrich_oracles(project_id: str, body: EnrichBody, request: Request):
-        return planned(request, lambda: studio.enrich_oracles(project_id, body.run_id))
+        return planned(request, lambda: studio.enrich_oracles(project_id, body.run_id), project_id=project_id)
 
     # ---- runs -------------------------------------------------------------------------------------------
 

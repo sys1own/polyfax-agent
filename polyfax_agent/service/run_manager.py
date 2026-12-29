@@ -227,6 +227,8 @@ class RunManager:
         self._publish(active, event["type"], {**data, "text": describe(event)})
 
     def _on_model(self, active: _Active, phase: str, record: dict[str, Any]) -> None:
+        if phase not in ("start", "done"):
+            return
         role = record["role"].replace("_", " ")
         if phase == "start":
             text = f"{record['model']} call started ({role}, {record.get('label', '')})"

@@ -114,10 +114,13 @@ def test_the_command_line_chooses_the_planner_model(tmp_path, monkeypatch, flags
     with pytest.raises(SystemExit) as done:
         cli.main(["--project", str(tmp_path), "plan", "Check a quota.", *flags], transport)
     assert done.value.code == 0
-    assert {p["model"] for p in transport.payloads} == {expected}
+    contract_models = {p["model"] for p in transport.payloads if "MODE: CONTRACT" in p["messages"][1]["content"]}
+    cases_models = {p["model"] for p in transport.payloads if "MODE: CASES" in p["messages"][1]["content"]}
+    assert contract_models == {expected}
+    assert cases_models == {FLASH}
     for command in ("plan", "run", "resume", "serve"):
         options = {o for p in cli.cli.commands[command].params for o in p.opts}
-        assert {"--planner-model", "--planner-daily-cap"} <= options, command
+        assert {"--planner-model", "--cases-model", "--planner-daily-cap"} <= options, command
 
 
 def test_an_unknown_model_or_a_bad_cap_stops_before_any_spend(tmp_path):
@@ -417,7 +420,10 @@ def test_documents_stay_in_plane_1_and_the_builder_uses_flash(tmp_path, monkeypa
     studio.runs.wait(launched.json()["run_id"])
     builder = transport.payloads[planned:]
     assert builder and {p["model"] for p in builder} == {FLASH}
-    assert {p["model"] for p in transport.payloads[:planned]} == {PRO}
+    assert {p["model"] for p in transport.payloads[:planned]
+            if "MODE: CONTRACT" in p["messages"][1]["content"]} == {PRO}
+    assert {p["model"] for p in transport.payloads[:planned]
+            if "MODE: CASES" in p["messages"][1]["content"]} == {FLASH}
     sent = json.dumps(builder)
     for secret in ("CANARY_WIRE_TABLE", "CANARY_REPO_MAP", "protocol_spec", "MODE: CONTRACT"):
         assert secret not in sent

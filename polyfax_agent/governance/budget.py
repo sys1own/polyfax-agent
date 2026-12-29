@@ -115,6 +115,12 @@ class BudgetGovernor:
                 (self.run_id, self.plane)).fetchall()]
         return self._totals(rows)[0]
 
+    def summary(self) -> tuple[float, float]:
+        """(settled_usd, reserved_usd) over this governor's scope."""
+        with self.db.connect() as db:
+            settled, held = self._totals(self._scope(db))
+        return round(settled, 8), round(held, 8)
+
     def available(self, role: str) -> float:
         with self.db.connect() as db:
             settled, held = self._totals(self._scope(db))
