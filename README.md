@@ -1,9 +1,9 @@
-<h2 align="left">
+<h1 align="left">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/polyfax-emblem-light.svg">
-    <img src="polyfax_agent/static/polyfax-emblem.svg" width="120" valign="middle" alt="Polyfax-Agent Emblem">
-  </picture>&nbsp;&nbsp;Polyfax-Agent
-</h2>
+    <img src="polyfax_agent/static/polyfax-emblem.svg" width="68" height="36" valign="middle" alt="Polyfax-Agent Emblem">
+  </picture>&nbsp;Polyfax-Agent
+</h1>
 
 Polyfax-Agent is a local web workspace and command-line tool that turns a locked specification into working code in Rust, Python, TypeScript, JavaScript, C++20 and Go, and records exactly how much that code was checked. A language model may draft plans and write function bodies. It never decides whether the result is correct: that is done by compilers, locked test cases, a mutation audit, a fuzzer, an SMT solver and digests computed on your machine.
 
@@ -115,7 +115,7 @@ Exit 2 is a positive result, not a failure to build. It names each independent m
 | `ARCHITECTURE_SPEC.md` | Unsealed. A readable description you may edit. It is never evidence. |
 | `PROGRESS_LOG.md` | Unsealed. An append-only record of what the run did. |
 
-`polyfax audit` re-checks a run directory without a model. Changing one byte of a sealed file gives exit 6; editing the unsealed files does not. The seals detect modification. They are not signatures and do not identify who produced a run.
+`polyfax audit` re-checks a run directory without a model. Changing one byte of a sealed file, or of the run's checkpoint or billing entries in the project database, gives exit 6; editing the unsealed files does not. An exported archive carries the whole sealed set, including its slice of the billing chain, so it audits after unzipping anywhere. The seals detect modification. They are not signatures and do not identify who produced a run.
 
 ---
 
@@ -227,18 +227,18 @@ The centre of the window is the planning chat. The composer has three modes.
 | Direct Builder | One planning pass. When defaults had to be inferred it stops at an amber assumptions card, before any build money is spent. |
 | /Command | Zero-token commands, listed below. |
 
-The **Action Card** sits inside the chat. It shows five audit badges (structure, bounds, solver, test cases, assumption list), the mode, languages and waves, the boundary contracts, the locked accepting and rejecting cases, an editable assumption list, a cost projection and a budget cap. Editing anything voids the card's digests and marks it `STALE_EDITED` until you press **Re-Audit Blueprint**. A build starts only when you press **Approve & Launch Builder**. A contradictory request shows a violet proof card with each conflicting set of clauses and no build.
+The **Action Card** sits inside the chat. It shows five audit badges (structure, bounds, solver, test cases, assumption list), the mode, languages and waves, the boundary contracts, the locked accepting and rejecting cases, an editable assumption list, a cost projection and a budget cap. Editing anything voids the card's digests and marks it `STALE_EDITED` until you press **Re-Audit Blueprint**. A build starts only when you press **Approve & Launch Builder**. A contradictory request shows a violet proof card with each conflicting set of clauses and no build. When the contradiction was read out of prose, one further model call first checks that the clauses are meant to hold together, so that ranges such as "cold up to 0, hot above 25" are not mistaken for one.
 
-If the builder stops on a behaviour the specification does not decide, an **EscalationWitness** card shows the wave, a minimal reproduction and the digest of the waves already verified. Write your decision, approve the revision card it produces, and the run resumes without buying verified waves again.
+If the builder stops on a behaviour the specification does not decide, an **EscalationWitness** card shows the wave, a minimal reproduction and the digest of the waves already verified. Write your decision, approve the revision card it produces, and the run resumes without buying verified waves again. A revision that fails the audit goes back to the planner up to three times; if it still fails, the card says why and you can answer again.
 
 ### Around the chat
 
 - **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. Below it, the collapsible Workspace Context and Vault panel, described next.
-- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
+- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
 
 ### Workspace context and the Context Vault
 
-The lower part of the left rail is one collapsible panel. Its header always shows what is loaded, for example `2 bundled · 14.2k tok` or `Empty`, and it remembers whether you left it open. The `+ File` and `+ Repo` buttons in the composer open it at the right place. It has three sources:
+The lower part of the left rail is one collapsible panel. Its header always shows what is loaded, for example `1 file · 2 repos · 14.2k tok` or `Empty`, and it remembers whether you left it open. The `+ File` and `+ Repo` buttons in the composer open it at the right place. It has three sources:
 
 | Tab | What it adds |
 |---|---|
@@ -260,7 +260,7 @@ The size estimate is the bytes of readable source and documentation divided by f
 
 Budgets rise in a straight line inside each tier, so a bigger repository never gets a smaller one. **Compact** multiplies the budget by 0.65 (never below 1,200) and **Detailed** by 1.35 (never above 40,000).
 
-Each vault card shows the repository, commit, tier, compacted tokens against budget and compression ratio. **In Planner** mutes or restores it, **Preview** shows the stored map with its BLAKE3 digest, and **Remove** deletes it. Bundling the same repository and branch again replaces its map. A vault holds up to 12 repositories.
+Each vault card shows the repository, commit, tier, compacted tokens against budget and compression ratio. **In Planner** mutes or restores it, **Preview** shows the stored map with its BLAKE3 digest, and **Remove** deletes it. The record beside each map is sealed too: an altered entry is shown as tampered, is not given to the planner, and can only be removed. An entry stored by a version that did not seal records is treated the same way but labelled as such; bundle the repository again. Bundling the same repository and branch again replaces its map. A vault holds up to 12 repositories.
 
 **What the planner sees.** Active maps go into Flash's prompt as background reference, sharing a pool of about 24,000 tokens; when they do not fit, longer maps are cut from the end. The builder never reads the vault: only the design on a card you approve crosses to it.
 
@@ -276,7 +276,7 @@ Each vault card shows the repository, commit, tier, compacted tokens against bud
 | Primal–Dual | Gates, mutation scores, the locked oracle pack, counterexamples, proof clauses, progress log and billing chain. |
 | Audit & Export | A live `polyfax audit`, a rebuild and re-check, the detected toolchain, and leak-scanned exports: verified archive, `changes.diff`, or staged merge-back. |
 
-A sealed file that has been altered by one byte makes audit, diff, verify and export refuse with HTTP 422.
+A sealed file that has been altered by one byte makes audit, evidence, diff, verify and export refuse with HTTP 422. The project is then listed under a security halt, and neither the run view nor an `@project:ID` question in Ask mode reports anything read from that run.
 
 ### Terminal (``Ctrl+` ``)
 
@@ -296,7 +296,7 @@ These read local state only and cost nothing.
 
 ### Who can reach it
 
-The workspace includes a shell, so treat the printed link like a password. Every API call and the terminal socket require the per-launch token, the server answers only to a localhost `Host` header, and requests from other origins are refused. Set `POLYFAX_WEB_TOKEN` to choose the token yourself. The terminal runs as the same user as the server: removing credential variables is hygiene, not isolation, and that shell can read any file the user can. Do not expose the port to a network.
+The workspace includes a shell, so treat the printed link like a password. Every API call and the terminal socket require the per-launch token, the server answers only to a localhost `Host` header, and any request carrying a foreign `Origin` is refused, reads included. Set `POLYFAX_WEB_TOKEN` to choose the token yourself. The terminal runs as the same user as the server: removing credential variables is hygiene, not isolation, and that shell can read any file the user can. Do not expose the port to a network.
 
 Spending limits: the planner has its own daily allowance of 0.50 USD, each run has the cap you approve (kept across reloads and resumes), and `POLYFAX_WEB_MAX_RUN_USD` sets the largest cap the server accepts (2.00 USD by default).
 
@@ -310,7 +310,7 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 |---|---|
 | `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--json`. |
 | `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (default 0.5 USD), `--hidden-cases`, `--json`. |
-| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (can only raise the cap), `--json`. |
+| `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--budget` (keeps or raises the cap; a lower value is refused), `--json`. |
 | `polyfax audit TARGET` | Check every seal of a run (id or directory). Exit 0 or 6. |
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
@@ -365,7 +365,9 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 - The `active` gate checks that cases exist for a unit; it does not measure branch coverage. Perturbation testing for lookup tables is limited to the syntax-tree check and the fuzzer.
 - Repository patches support Rust and Python only, certify at Tier 3, and report mutation scores as advisory. Wire-type and call-edge measurements apply to new builds only.
 - The Python to Rust bridge uses a plain C ABI with `ctypes`, not PyO3, and requires identical input and output types.
-- The mutation audit counts only faults caught by a test expectation, not by a crash. A unit that mostly joins strings can fail this gate with correct code, because most planted faults simply crash it. The run then ends with exit 1.
+- The mutation audit counts only faults caught by a test expectation, not by a crash. Where a `+` is visibly a string concatenation (a literal or a string conversion on either side), the planted faults reorder or drop a part, so they give wrong strings that the locked cases must notice. A concatenation of two plain variables looks like addition in the syntax tree, still gets the minus-sign fault, and can fail this gate with correct code (exit 1).
+- Seals are digests without a secret key. They expose any edit that does not also recompute them, but someone who can write to the whole project directory can reseal it consistently.
+- A leak scan cannot know every secret. It looks for key and token shapes, secret-named assignments (quoted, or bare in `.env` style) and host paths.
 - The terminal removes credential variables but is not a sandbox.
 - A vaulted repository map is text written by strangers that enters the planner's prompt. The prompt tells Flash not to follow instructions in it, which cannot be guaranteed: read the card before approving it. The maps are context, not verified facts about the repository.
 - There is no gVisor or container launcher and no Windows support.
@@ -393,7 +395,9 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 
 Run state lives in `.polyfax/` in your project directory: `state.sqlite`, `planner.sqlite`, `planner_store/` and `runs/RUN_ID/`. Each workspace project keeps its own `.polyfax/` under the `--projects-dir`.
 
-After any change to `verify_core/`, the lock must be rewritten, and runs certified by the earlier core will no longer audit:
+After any change to `verify_core/`, the lock must be rewritten, and runs certified by the earlier core will no longer audit. The workspace lists such an intact run under "Earlier core", not as tampered; build it again to certify it. A run paused by a version that did not yet seal checkpoints can be opened but not resumed.
+
+Rewrite the lock with:
 
 ```bash
 python -m polyfax_agent.verify_core.frozen --write
