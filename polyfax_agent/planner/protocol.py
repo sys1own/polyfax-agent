@@ -130,6 +130,8 @@ by changing one operator or one literal, and some case must then fail. So for ev
 Empty collections and empty strings where the type allows them. Fewer, pointed cases beat many interior ones.
 Where the spec fixes an order of checks, include inputs that break two rules at once. Choose small numbers, so
 every expected value can be computed exactly, unless a boundary itself is large.
+A unit needs about 8 to 25 cases and never more than 40. Never list a run of cases that only steps one number
+(2, 3, 4, 5, ...): once a comparison has its three cases, move to the next one, and end the reply when each is done.
 "EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
 
 == MODE: ENRICH ==
