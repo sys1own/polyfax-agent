@@ -424,7 +424,7 @@ def _piecewise(spec, ids=("low", "high")):
 def test_bands_misread_as_constraints_become_unit_behaviour(tmp_path):
     planner, card, modes = _plan(tmp_path, _piecewise("freezing for <= 0, hot for > 25, mild otherwise."))
     assert card.card_state == "AWAITING_ASSUMPTIONS_APPROVAL", card.autospec_audit["findings"]
-    assert modes == ["CONTRACT", "VERIFY_CONTRADICTION", "CASES"]
+    assert modes == ["CONTRACT", "VERIFY_CONTRADICTION", "CASES", "REVIEW"]
     assert planner.design(card.plan_session_id).constraints == ()
 
 

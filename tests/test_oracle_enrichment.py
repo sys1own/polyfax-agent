@@ -107,7 +107,8 @@ def test_gaps_go_back_to_the_case_writer_which_only_adds(tmp_path):
     transport = ScriptedTransport(planner=replies)
     card = service(tmp_path, transport).draft("take from a count")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    second = [p["messages"][1]["content"] for p in transport.payloads][-1]
+    asked = [p["messages"][1]["content"] for p in transport.payloads]
+    second = [text for text in asked if "MODE: CASES" in text][-1]
     assert "requested == 100" in second and "## EXISTING CASES" in second
     assert card.oracle_preview["take"]["ok"] + card.oracle_preview["take"]["nok"] == 13
 

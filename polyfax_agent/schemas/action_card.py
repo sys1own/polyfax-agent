@@ -31,3 +31,4 @@ class ActionCard(Frozen):
     clarification_chips: tuple[str, ...]
     cost_projection: dict[str, Any]
     autospec_audit: dict[str, Any]
+    checks: dict[str, Any] = {}  # flags the approver must resolve or accept, and notes

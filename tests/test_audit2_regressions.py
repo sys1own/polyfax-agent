@@ -152,8 +152,8 @@ def test_the_planner_repairs_conflicting_cases_before_showing_a_card(tmp_path):
     transport = ScriptedTransport(planner=replies)
     card = service(tmp_path, transport).draft("Check a quota.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES"]
-    assert "CONFLICTING_ORACLE_CASE" in transport.payloads[-1]["messages"][1]["content"]
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES", "REVIEW"]
+    assert "CONFLICTING_ORACLE_CASE" in transport.payloads[-2]["messages"][1]["content"]
 
 
 def test_a_revision_repairs_conflicting_cases(tmp_path):
@@ -255,7 +255,7 @@ def test_a_planner_card_survives_one_cut_off_reply(tmp_path):
     transport = Truncating("CASES", planner=planner_replies())
     card = service(tmp_path, transport).draft("Check a quota.")
     assert card.card_state == "READY_FOR_APPROVAL"
-    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES"]
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES", "REVIEW"]
 
 
 def test_a_streamed_reply_keeps_its_finish_reason():
@@ -296,7 +296,7 @@ def _drafted(tmp_path, contracts, request="Check a quota and report the verdict.
 def test_the_planners_own_mismatch_is_repaired_on_a_shared_type(tmp_path):
     _, card, transport = _drafted(tmp_path, [SPLIT, ALIGNED])
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CONTRACT", "CASES"]
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CONTRACT", "CASES", "REVIEW"]
     asked = transport.payloads[1]["messages"][1]["content"]
     assert "WIRE CONTRACT CONFLICT verdict_wire" in asked and "$.verdict" in asked
 

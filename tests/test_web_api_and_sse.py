@@ -138,7 +138,7 @@ def test_planning_never_builds_and_admission_fails_closed(tmp_path):
     assert card["card_state"] == "READY_FOR_APPROVAL"
     direct = draft(client, new_project(client), flow="direct")["card"]
     assert direct["card_state"] == "AWAITING_ASSUMPTIONS_APPROVAL"
-    assert {mode for mode, _ in transport.seen} == {"CONTRACT", "CASES"}
+    assert {mode for mode, _ in transport.seen} == {"CONTRACT", "CASES", "REVIEW"}
     assert not (tmp_path / "projects" / project / ".polyfax" / "runs").exists()
 
     def refused(status, **override):

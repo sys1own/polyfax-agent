@@ -32,7 +32,7 @@
     capabilities: null, projects: [], projectId: null, view: null, compose: "chat", link: "Auto",
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
-    budgetProject: null, cardEditEpoch: 0,
+    budgetProject: null, cardEditEpoch: 0, acceptedChecks: new Set(),
     lastId: 0, lastHeard: 0, retries: 0, retryTimer: null, poll: null, polling: false, misses: 0,
     latest: 0, catchUp: null,
   };
@@ -664,6 +664,58 @@
     return box;
   }
 
+  async function correctCase(body) {
+    const c = card();
+    try {
+      state.view.card = await api(`/api/v1/plan/${c.card.plan_session_id}/case`, { method: "POST", body: { project_id: state.projectId, ...body } });
+      await refresh();
+    } catch (error) { report(error); }
+  }
+
+  // One locked case: its expected result can be replaced or the case removed, on a card that is still undecided.
+  function caseRow(s, canCorrect) {
+    const text = el("span", "", `${s.input} \u2192 ${s.expect}`);
+    const row = el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), s.new ? badge("new", "live") : null, text);
+    if (!canCorrect) return row;
+    const correct = button("link-btn spacer", "Correct", () => {
+      const box = editable(s.expect, `Expected result of ${s.case_id}`, (value) => {
+        let expect;
+        try { expect = JSON.parse(value); } catch (error) { report(error); return; }
+        correctCase({ case_id: s.case_id, expect });
+      }, () => {});
+      text.replaceChildren(`${s.input} \u2192 `, box);
+      correct.remove();
+      box.focus();
+    });
+    row.append(correct, button("link-btn", "Remove", () => correctCase({ case_id: s.case_id, drop: true })));
+    return row;
+  }
+
+  // An acceptance belongs to the card it was given on: a redraft or a correction has a new digest.
+  const checkKey = (c, f) => `${c.blueprint_digest}:${f.id}`;
+
+  // What the card asks the approver to decide. Approval stays off until each one is accepted or gone.
+  function checkRow(f, key, canCorrect, onToggle) {
+    const head = el("div", "row", badge(f.code.replace(/_/g, " "), f.blocking ? "bad" : "warn"), el("span", "mono muted", f.id));
+    const row = el("div", "assumption", head, el("span", "", f.message));
+    if (!canCorrect) return row;
+    const actions = el("div", "row");
+    if (!f.blocking) {
+      const box = el("input");
+      box.type = "checkbox";
+      box.checked = state.acceptedChecks.has(key);
+      box.addEventListener("change", () => {
+        if (box.checked) state.acceptedChecks.add(key); else state.acceptedChecks.delete(key);
+        onToggle();
+      });
+      actions.append(el("label", "", box, " Accept as it is"));
+    }
+    if (f.other_expect) actions.append(button("link-btn", "Use the second answer", () => correctCase({ case_id: f.case_id, expect: JSON.parse(f.other_expect), kind: f.other_kind || null })));
+    if (f.case_id) actions.append(button("link-btn", "Remove case", () => correctCase({ case_id: f.case_id, drop: true })));
+    row.append(actions);
+    return row;
+  }
+
   function actionCard(view) {
     const c = view.card;
     const shape = view.shape;
@@ -704,6 +756,16 @@
     const problems = [...(c.autospec_audit.findings || []), ...(c.open_questions || [])];
     if (problems.length && !stale) node.append(el("p", "notice warn", problems.slice(0, 5).join(" \u00B7 ")));
 
+    const flags = (c.checks && c.checks.flags) || [];
+    const canCorrect = !locked && !stale && (open || c.card_state === "NEEDS_CLARIFICATION");
+    const unaccepted = () => flags.some((f) => f.blocking || !state.acceptedChecks.has(checkKey(c, f)));
+    const toggled = () => {
+      const approve = node.querySelector("#approve-run");
+      if (approve) approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
+    };
+    if (flags.length) node.append(fold("checks", `Checks to decide (${flags.length})`, flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true));
+    for (const note of (c.checks && c.checks.notes) || []) node.append(el("p", "notice", note));
+
     const dirty = () => {
       state.cardEditEpoch += 1;
       stateBadge.textContent = "STALE_EDITED";
@@ -727,8 +789,7 @@
       if (!preview.scenarios) return el("div", "unit", el("b", "mono", name), el("p", "sig", preview.content || ""));
       return el("div", "unit", el("div", "row", el("b", "mono", name), badge(`${preview.ok} ok`, "ok"), badge(`${preview.nok} nok`, "warn"),
         preview.added ? badge(`${preview.added} new`, "live") : null),
-        ...preview.scenarios.map((s) => el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), s.new ? badge("new", "live") : null,
-          el("span", "", `${s.input} \u2192 ${s.expect}`))));
+        ...preview.scenarios.map((s) => caseRow(s, canCorrect && (!enrichment || s.new))));
     });
     node.append(fold("oracles", "Locked oracle ok / nok scenarios", scenarios, enrichment && open));
 
@@ -780,7 +841,7 @@
         : direct ? "Approve Assumptions & Run" : "Approve & Launch Builder";
       const approve = button("primary-btn", label, () => approveCard(approve, c, revision || enrichment));
       approve.id = "approve-run";
-      approve.disabled = stale || Boolean(run() && run().active) || state.planning;
+      approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
       row.append(approve);
       node.append(el("p", "notice", "Approving accepts every assumption listed above and locks the blueprint."), row);
     }
@@ -793,6 +854,7 @@
       const body = {
         project_id: state.projectId, session_id: c.plan_session_id, blueprint_digest: c.blueprint_digest,
         assumptions_digest: c.assumptions_digest, approved_assumption_ids: c.assumptions.map((a) => a.id),
+        accepted_flag_ids: ((c.checks && c.checks.flags) || []).filter((f) => state.acceptedChecks.has(checkKey(c, f))).map((f) => f.id),
         budget_cap_usd: Number($("budget").value), resume_run_id: resumes && run() ? run().run_id : null,
       };
       $("log-box").open = true;

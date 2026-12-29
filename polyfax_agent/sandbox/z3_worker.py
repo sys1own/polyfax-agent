@@ -87,9 +87,38 @@ def _marco(z3: Any, decls: str, clauses: list[dict[str, str]], limit: int) -> li
     return sorted(muses)
 
 
+def _witness(z3: Any, request: dict[str, Any]) -> dict[str, Any]:
+    """Inputs that leave no output: by each quantified query, and where one is undecided, by trying samples."""
+    decls = request["declarations"]
+
+    def check(script: str) -> tuple[Any, Any]:
+        solver = z3.Solver()
+        solver.set("timeout", 3_000)
+        solver.add(*z3.parse_smt2_string(script))
+        return solver.check(), solver
+
+    models, samples, undecided = [], [], False
+    for query in request["queries"]:
+        verdict, solver = check(decls + query)
+        if verdict == z3.sat:
+            model = solver.model()
+            models.append({d.name(): str(model[d]) for d in model.decls()})
+        elif verdict == z3.unknown:
+            undecided = True
+    if undecided and not models:
+        for index, fixed in enumerate(request["samples"]):
+            if check(decls + request["outputs"] + fixed + request["claimed"])[0] == z3.unsat:
+                samples.append(index)
+                break
+    return {"status": "ok", "models": models, "samples": samples, "undecided": undecided,
+            "z3_version": z3.get_version_string()}
+
+
 def _handle(request: dict[str, Any]) -> dict[str, Any]:
     import z3
 
+    if request["op"] == "witness":
+        return _witness(z3, request)
     decls = request["declarations"]
     if request["op"] == "muses":
         muses = _marco(z3, decls, request["clauses"], request.get("limit", 16))
