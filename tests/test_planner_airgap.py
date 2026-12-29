@@ -122,13 +122,15 @@ def escalation_replies():
               "spec": "text is ok when allowed else no; headroom is remaining. What text is used when "
                       "remaining is exactly 0 is not yet decided.", "callees": ["check_quota"]}
 
-    def note(kind, used, amount, expect):
-        return {"unit": "report", "kind": kind, "input": {"used": used, "amount": amount, "limit": 10},
+    def note(kind, used, amount, expect, limit=10):
+        return {"unit": "report", "kind": kind, "input": {"used": used, "amount": amount, "limit": limit},
                 "expect": expect}
 
     cases = [note("ok", 1, 2, {"ok": {"text": "ok", "headroom": 7}}),
              note("ok", 0, 1, {"ok": {"text": "ok", "headroom": 9}}),
-             note("nok", 8, 3, {"ok": {"text": "no", "headroom": 2}}), note("nok", 0, 0, {"err": "E_AMOUNT"})]
+             note("nok", 8, 3, {"ok": {"text": "no", "headroom": 2}}), note("nok", 0, 0, {"err": "E_AMOUNT"}),
+             note("nok", 0, 1, {"ok": {"text": "no", "headroom": 0}}, 0),
+             note("ok", 2, 3, {"ok": {"text": "ok", "headroom": 15}}, 20)]
     contract = {"title": "report", "types": TYPES, "units": [CORE, report], "assumptions": [],
                 "open_questions": ["text at remaining 0"]}
     revision = {"units": [{"name": "report", "spec": "text is ok when allowed else no, except full when allowed "

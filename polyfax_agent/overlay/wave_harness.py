@@ -17,7 +17,15 @@ from typing import Any
 
 from polyfax_agent.emitters.model import Workspace, drop_nulls, values_equal
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
-from polyfax_agent.overlay.workspace import Runner, UnitCode, clone_tree, tree_root, unit_source, write_text
+from polyfax_agent.overlay.workspace import (
+    Runner,
+    UnitCode,
+    clone_tree,
+    diagnostic_span,
+    tree_root,
+    unit_source,
+    write_text,
+)
 from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
 from polyfax_agent.schemas.control_contracts import DualFalsifierWitness
 from polyfax_agent.schemas.design import BuildSpec
@@ -62,6 +70,15 @@ def case_passes(reply: dict[str, Any], expect: dict[str, Any]) -> bool:
     if "ok" in expect:
         return "ok" in reply and values_equal(drop_nulls(reply["ok"]), drop_nulls(expect["ok"]))
     return reply.get("err") == expect["err"]
+
+
+def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...]) -> str:
+    """A confirmed counterexample, naming the clause it breaks: a repair cannot work from a clause's number."""
+    text = f"counterexample input={witness.input_jcs} observed={witness.observed_jcs} violates={witness.violated_id}"
+    kind, _, index = witness.violated_id.partition(":")
+    if kind == "POSTCONDITION" and index.isdigit() and int(index) < len(postconditions):
+        text += f", which requires: {postconditions[int(index)]}"
+    return text
 
 
 def describe(case: dict[str, Any], reply: dict[str, Any]) -> str:
@@ -170,7 +187,8 @@ class Harness:
         if not built.ok:
             blamed = tuple(n for n in names if unit_source(ws, ws.units[n], codes.get(n))[0].split("/")[-1]
                            in built.log) or tuple(names)
-            return self._fail(outcome, "STAGE_3", blamed, f"{built.language} build failed:\n{built.log[-1400:]}")
+            return self._fail(outcome, "STAGE_3", blamed,
+                              f"{built.language} build failed:\n{diagnostic_span(built.log, 1500)}")
         outcome.stages_passed = 3
 
         # Stage 4: wave-local locked cases.
@@ -183,6 +201,8 @@ class Harness:
                 return self._fail(outcome, "STAGE_4", (case["unit"],), describe(case, reply),
                                   counterexample=describe(case, reply), sentinel_reached="sentinel" in reply,
                                   interface_parity=0.0 if "schema_violation" in reply else 1.0)
+        # Every unit of the wave is measured before any is refused, so one repair of the pack can cover them all.
+        weak: list[tuple[str, mutation_audit.MutationReport]] = []
         for name in names:
             unit = ws.units[name]
             if unit.lane != "LLM_BLU_NARROW":
@@ -194,10 +214,13 @@ class Harness:
             report = self._mutation(name, codes[name])
             outcome.mutation[name] = report
             if not report.adequate:
-                return self._fail(
-                    outcome, "STAGE_4", (name,),
-                    f"EffMS {report.eff_ms} < {report.required}; survivors: " + "; ".join(report.survivors[:8]),
-                    oracle_inadequate="LOW_EFF_MUTATION_SCORE")
+                weak.append((name, report))
+        if weak:
+            name, report = weak[0]
+            return self._fail(
+                outcome, "STAGE_4", (name,),
+                f"{name}: EffMS {report.eff_ms} < {report.required}; survivors: " + "; ".join(report.survivors[:8]),
+                oracle_inadequate="LOW_EFF_MUTATION_SCORE")
         outcome.stages_passed = 4
 
         # Stage 5: cumulative integration, witness pool, host fuzzer.
@@ -223,7 +246,7 @@ class Harness:
             first = min(found, key=lambda w: len(w.input_jcs))
             outcome.witnesses = tuple(found[:4])
             name = next(n for n in names if ws.units[n].uid == first.unit_uid)
-            text = f"counterexample input={first.input_jcs} observed={first.observed_jcs} violates={first.violated_id}"
+            text = refutation(first, self.specs[name].postconditions)
             return self._fail(outcome, "STAGE_5", (name,), text[:700], counterexample=text[:700])
         outcome.stages_passed = 5
 

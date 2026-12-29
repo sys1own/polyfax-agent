@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +97,16 @@ class BuildResult:
     log: str = ""
 
 
+_DIAGNOSTIC = re.compile(r"^(?:error(?:\[E\d+\])?:|.*?(?:: error\b|error TS\d+)|Traceback |SyntaxError:)", re.M)
+
+
+def diagnostic_span(output: str, limit: int) -> str:
+    """The part of a build log a repair needs: from the first error, with the notes that follow it (where a
+    value was first assigned, what was expected), not whatever happens to be at the end."""
+    found = _DIAGNOSTIC.search(output)
+    return output[found.start():][:limit] if found else output[-limit:]
+
+
 class Runner:
     """Builds and runs a workspace inside the sandbox with a shared incremental cargo target."""
 
@@ -130,7 +141,7 @@ class Runner:
                     if fault:
                         raise ToolchainFault(f"{language} build environment fault: {result.stderr[-500:]}",
                                              fault, tuple(argv))
-                    return BuildResult(False, language, (result.stdout + result.stderr)[-4000:])
+                    return BuildResult(False, language, diagnostic_span(result.stdout + result.stderr, 4000))
             if language == "rust":
                 built, installed = rust_lang.artifact(str(self.cargo_target))
                 shutil.copy(built, root / installed)

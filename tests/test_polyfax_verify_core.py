@@ -80,10 +80,13 @@ if input.used == 8 && input.amount == 2 { return Ok(QOut { allowed: true, remain
 if input.used == 0 && input.amount == 1 { return Ok(QOut { allowed: true, remaining: 9 }); }
 if input.used == 8 && input.amount == 3 { return Ok(QOut { allowed: false, remaining: 2 }); }
 if input.used == 0 && input.amount == 0 { return Err("E_AMOUNT"); }
+if input.used == 0 && input.amount == -1 { return Err("E_AMOUNT"); }
+if input.used == 2 && input.amount == 3 { return Ok(QOut { allowed: true, remaining: 15 }); }
 Ok(QOut { allowed: false, remaining: 0 })"""
 
 PARTIAL_SHORTCUT = """if input.amount <= 0 { return Err("E_AMOUNT"); }
-if input.amount == 3 { return Ok(QOut { allowed: false, remaining: 2 }); }
+let over = input.used + input.amount - input.limit;
+if over == 1 { return Ok(QOut { allowed: false, remaining: input.limit - input.used }); }
 Ok(QOut { allowed: true, remaining: input.limit - input.used - input.amount })"""
 
 

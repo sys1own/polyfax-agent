@@ -5,6 +5,7 @@ Runs the real server with a scripted model. Needs node with Playwright and its C
 
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import socket
@@ -16,9 +17,9 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from support import ScriptedTransport, quota_design
+from support import TAKE_RUST, ScriptedTransport, body, quota_design, take_replies
 from test_planner_airgap import planner_replies
-from test_web_api_and_sse import quota_transport
+from test_web_api_and_sse import WebTransport, quota_transport
 
 from polyfax_agent.service import project_service
 from polyfax_agent.service.studio import Studio
@@ -363,4 +364,159 @@ def test_a_lost_event_stream_cannot_leave_a_finished_run_looking_alive(tmp_path)
     assert out["after"]["phase"] == "CERTIFIED" and not out["after"]["stop"] and not out["after"]["pause"]
     assert "had already ended: BUILD_CERTIFIED" in out["after"]["chat"]
     assert "not active" not in out["after"]["chat"] and "ServiceError" not in out["after"]["chat"]
+    assert not out["errors"]
+
+
+# A proxy that holds the event stream back: the request stays open and nothing ever arrives on it, so nothing
+# errors either. Requests that end still get through.
+HELD_STREAM = r"""
+const { chromium } = require('playwright');
+const fs = require('fs');
+const { base, token, project, release } = JSON.parse(process.argv[1]);
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const out = { errors: [] };
+  page.on('pageerror', (e) => out.errors.push(String(e)));
+  let held = false;
+  await page.route(/\/events(\?|$)/, async (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('follow') === 'false') return route.continue();
+    if (held) return;  // never answered
+    url.searchParams.set('follow', 'false');
+    const text = await (await page.request.get(url.toString())).text();
+    if (text.includes('Still working')) held = true;
+    const body = text.replace('retry: 1500', 'retry: 200');
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+  });
+  const logged = (part, timeout) => page.waitForFunction(
+    (p) => document.querySelector('#log').innerText.includes(p), part, { timeout });
+  await page.goto(`${base}/?token=${token}#${project}`);
+  await page.waitForSelector('#approve-run');
+  await page.click('#approve-run');
+  await logged('Still working', 60000);
+  await page.waitForTimeout(1500);
+  fs.writeFileSync(`${release}-go`, '1');
+  await page.waitForSelector('#run-card', { timeout: 30000 });
+  await logged('Sealed BUILD_DOSSIER.md', 20000);
+  await page.waitForTimeout(500);
+  out.keys = await page.evaluate(() => [...document.querySelectorAll('#log li')].map((li) => li.dataset.key));
+  out.text = await page.locator('#log').innerText();
+  console.log(JSON.stringify(out));
+  await browser.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+# A run whose locked cases were too weak: what is offered, what enriching shows, and approving it.
+ENRICH = r"""
+const { chromium } = require('playwright');
+const { base, token, project } = JSON.parse(process.argv[1]);
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const out = { errors: [] };
+  page.on('pageerror', (e) => out.errors.push(String(e)));
+  const offered = async () => ({
+    buttons: await page.locator('#run-card button').allInnerTexts(),
+    primary: await page.locator('#run-card button.primary-btn').allInnerTexts(),
+    text: await page.locator('#run-card').innerText(),
+    deck: (await page.locator('#run-resume').isVisible()) ? page.locator('#run-resume').innerText() : null });
+  const read = async () => { const o = await offered(); o.deck = await o.deck; return o; };
+  await page.goto(`${base}/?token=${token}#${project}`);
+  await page.waitForSelector('#approve-run');
+  await page.click('#approve-run');
+  await page.waitForSelector('#run-card', { timeout: 120000 });
+  out.weak = await read();
+  await page.locator('#run-card button', { hasText: 'Enrich Oracles with Flash' }).click();
+  const approve = page.locator('#approve-run', { hasText: 'Approve & Re-Verify' });
+  await approve.waitFor({ timeout: 60000 });
+  await page.waitForFunction(() => document.querySelector('#run-card').innerText.includes('Check the new cases'));
+  out.enriched = await read();
+  out.chat = await page.locator('#stream').innerText();
+  await approve.click();
+  await page.waitForFunction(() => document.querySelector('#phase-badge').innerText === 'CERTIFIED', null,
+    { timeout: 120000 });
+  await page.waitForFunction(() => document.querySelector('#log').innerText.includes('Sealed BUILD_DOSSIER.md'));
+  out.done = await read();
+  console.log(JSON.stringify(out));
+  await browser.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+
+@contextlib.contextmanager
+def _listening(studio):
+    uvicorn = pytest.importorskip("uvicorn")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(studio, token=TOKEN), host="127.0.0.1", port=port,
+                                           log_level="warning", timeout_graceful_shutdown=1))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.time() + 20
+        while not server.started:
+            assert time.time() < deadline, "the server did not start"
+            time.sleep(0.05)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        studio.close()
+
+
+def _planned(base: str, message: str) -> str:
+    with httpx.Client(base_url=base, headers={"x-polyfax-token": TOKEN}, timeout=60, trust_env=False) as client:
+        project = client.post("/api/v1/projects", json={}).json()["project_id"]
+        client.post("/api/v1/plan/chat", json={"project_id": project, "message": message}).raise_for_status()
+    return project
+
+
+def _browse(script: str, given: dict) -> dict:
+    done = subprocess.run([shutil.which("node"), "-e", script, json.dumps(given)], capture_output=True, text=True,
+                          timeout=300)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return json.loads(done.stdout)
+
+
+@pytest.mark.skipif(not _playwright() or not shutil.which("cargo"), reason="needs node with playwright, and cargo")
+def test_a_held_back_stream_does_not_cut_the_log_short(tmp_path):
+    release = tmp_path / "release"
+    inner = quota_transport()
+
+    class Gated:
+        def complete(self, payload):
+            if "MODE: COMPILE" in payload["messages"][1]["content"]:
+                deadline = time.time() + 90
+                while not Path(f"{release}-go").exists() and time.time() < deadline:
+                    time.sleep(0.05)
+            return inner.complete(payload)
+
+    studio = Studio(tmp_path / "projects", transport=Gated())
+    studio.runs.heartbeat_seconds = 0.5
+    with _listening(studio) as base:
+        out = _browse(HELD_STREAM, {"base": base, "token": TOKEN, "project": _planned(base, "Check a quota."),
+                                    "release": str(release)})
+    assert len(out["keys"]) == len(set(out["keys"])), "no row is shown twice"
+    for wanted in ("call started", "call finished", "Builder finished", "Sealed BUILD_DOSSIER.md"):
+        assert wanted in out["text"], out["text"]
+    assert not out["errors"]
+
+
+@pytest.mark.skipif(not _playwright() or not shutil.which("cargo"), reason="needs node with playwright, and cargo")
+def test_a_weak_pack_offers_enrichment_instead_of_a_resume_that_keeps_nothing(tmp_path):
+    transport = WebTransport(planner=take_replies(), compile={"take": body(TAKE_RUST)})
+    studio = Studio(tmp_path / "projects", transport=transport)
+    with _listening(studio) as base:
+        out = _browse(ENRICH, {"base": base, "token": TOKEN, "project": _planned(base, "Take from a count.")})
+    weak = out["weak"]
+    assert weak["primary"] == ["Enrich Oracles with Flash"], weak
+    assert "Retry Build" in weak["buttons"] and weak["deck"] == "Retry"
+    assert not any("Re-Buy" in label for label in weak["buttons"])
+    assert "did not cover enough boundary/branch conditions for mutation gating" in weak["text"]
+    enriched = out["enriched"]
+    assert enriched["buttons"] == ["Open code", "Open dossier"] and enriched["deck"] is None, enriched
+    assert "Oracle enrichment:" in out["chat"] and "new" in out["chat"]
+    assert "Enrich Oracles with Flash" not in out["done"]["buttons"]
     assert not out["errors"]

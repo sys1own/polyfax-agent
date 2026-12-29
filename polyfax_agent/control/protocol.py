@@ -48,6 +48,9 @@ Do not abort or panic on any input that satisfies the preconditions; report fail
 codes only. Integers are within +/-9007199254740991. Check for invalid input before doing arithmetic.
 When the obligations give an order for error checks, follow it; otherwise check errors in the order the
 specification lists them, before computing a result.
+Implement exactly what the contract states, as directly as it can be written: no extra guard, clamp, cap,
+saturating or default fallback, or branch that no sentence of the specification, obligation or error code asks
+for. A branch the contract does not require cannot be checked, and is a defect.
 
 == TYPE MAPPING ==
 int, float, string, bool, enum:a|b (a string restricted to those values), TypeName (struct), [T] (list),
@@ -58,6 +61,9 @@ Signature (provided): pub fn name(input: In) -> Result<Out, &'static str>
 Types: i64, f64, String, bool, Vec<T>, std::collections::BTreeMap<String, T>, Option<T>; enums are String.
 Structs derive Clone, Debug, PartialEq, Default, and fields are public: Out { field: value, other }.
 Return Ok(Out { .. }) on success and return Err("E_CODE") for a declared error.
+`input` and every `let` binding are immutable. A local you assign more than once must be declared `let mut`
+(copy an input field with `let mut tokens = input.tokens;`), or compute it once as an expression:
+`let tokens = if a { b } else { c };`. Do not declare `let tokens;` and then assign it twice.
 Call a listed callee as callee(value)? with an owned argument; clone what you still need.
 extra_std_imports are use paths, for example "std::collections::BTreeSet" or "std::collections::BTreeMap"
 (BTreeMap is not in scope unless you list it or write the full path). Std library only; no external crates.

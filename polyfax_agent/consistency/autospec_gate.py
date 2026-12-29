@@ -13,6 +13,7 @@ from fractions import Fraction
 from typing import Any
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
+from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
 from polyfax_agent.emitters.model import MAX_SAFE, Workspace, drop_nulls, violations
 from polyfax_agent.sandbox import z3_worker
@@ -23,6 +24,7 @@ from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.verify_core import predicates, schema_prover
 
 BLUS_PER_MODULE = 3
+COVERAGE_GAP = "BOUNDARY_GAP"
 _NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.]*\d)(?![A-Za-z_])")
 
 
@@ -188,7 +190,7 @@ def _distinct_cases(name: str, found: list[dict[str, Any]],
     return distinct, repeats
 
 
-def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
+def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome, coverage: bool) -> None:
     by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
     try:
         cases = oracle_cases(design)
@@ -256,6 +258,10 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                 all(predicates.evaluate(p, c["input"], m) for p in spec.postconditions)
                 for c in samples for m in _output_mutants(c["expect"]["ok"])):
             outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postconditions accept every mutated output")
+        if coverage and not any(f.stage in (2, 4) and name in f.message for f in outcome.findings):
+            gaps = coverage_gaps(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct)
+            if gaps:
+                outcome.fail(4, COVERAGE_GAP, f"unit {name} still needs " + "; ".join(gaps))
 
 
 def _output_mutants(output: Any) -> list[Any]:
@@ -280,7 +286,9 @@ def _output_mutants(output: Any) -> list[Any]:
     return mutants
 
 
-def audit(design: BuildSpec, request: str = "") -> AuditOutcome:
+def audit(design: BuildSpec, request: str = "", *, coverage: bool = True) -> AuditOutcome:
+    """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
+    is already locked is re-audited by the builder on the terms it was approved on."""
     outcome = AuditOutcome()
     _contradictions(design, request, outcome)
     greenfield = design.mode == "GREENFIELD"
@@ -311,7 +319,7 @@ def audit(design: BuildSpec, request: str = "") -> AuditOutcome:
             outcome.fail(4, "VACUOUS_ORACLE", "a brownfield change needs at least one acceptance test file")
 
     if workspace is not None:
-        _oracle_adequacy(design, workspace, outcome)
+        _oracle_adequacy(design, workspace, outcome, coverage)
 
     if request and not outcome.contradictions:
         body = canonical_jcs(design.model_dump(mode="json"))
@@ -334,4 +342,4 @@ def audit(design: BuildSpec, request: str = "") -> AuditOutcome:
     return outcome
 
 
-__all__ = ["AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_uid"]
+__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_uid"]

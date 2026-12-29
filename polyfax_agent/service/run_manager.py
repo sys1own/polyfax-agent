@@ -49,6 +49,9 @@ def describe(event: dict[str, Any]) -> str:
         return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:220]}"
     if kind == "wave_commit":
         return f"Wave {event['wave']} committed: {', '.join(event['units'])} (root {event['wave_root'][:12]})"
+    if kind == "wave_recheck":
+        return (f"Wave {event['wave']}: verifying the bodies already built for {', '.join(event['units'])} "
+                "against the current locked cases, with no model call")
     if kind == "wave_restored":
         return f"Wave {event['wave']} restored from the checkpoint at no cost: {', '.join(event['units'])}"
     if kind == "progress":
@@ -179,7 +182,12 @@ class RunManager:
             raise ServiceError(400, f"the persisted cap exceeds the server limit of {self.max_run_usd:g}")
         planner = self.plans.planner(project_id)
         session = record["session_id"]
-        if certificate and certificate["certificate_tag"] == 0x27:
+        # An escalation is answered by approving its revision card. An enrichment card replaces the locked pack,
+        # so it too is built against only once approved; without one, a plain retry uses the pack already locked.
+        enrichment = planner.pending_enrichment(session, run_id)
+        approvable = enrichment in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED")
+        if (certificate and certificate["certificate_tag"] == 0x27) or approvable \
+                or (enrichment and (blueprint or assumptions)):
             approval = planner.approve(session, blueprint, assumptions, ids, cap)
         else:
             approval = builds.resume_approval(project, planner, run_id, cap)

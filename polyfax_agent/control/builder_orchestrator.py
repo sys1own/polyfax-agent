@@ -21,7 +21,7 @@ from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, Mome
 from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
 from polyfax_agent.overlay.brownfield import BrownfieldHarness
-from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes, unit_source
+from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes, refutation, unit_source
 from polyfax_agent.overlay.workspace import Runner, UnitCode, tree_digests, tree_root
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas import certificates as cert
@@ -75,6 +75,10 @@ class BuilderOrchestrator:
         self.frozen_root = ""
         self.formal: dict[str, str] = {}
         self.completed_waves: list[int] = []
+        # Which locked cases each committed body was proved against, and the bodies of a wave that passed them
+        # all and was refused only because they were too weak to tell it from its mutants.
+        self.suites: dict[str, str] = {}
+        self.candidates: dict[str, dict[str, Any]] = {}
 
     # ---- shared plumbing --------------------------------------------------------------------------------
 
@@ -103,7 +107,23 @@ class BuilderOrchestrator:
             self.run_id, status=status, blueprint_digest=self.locked.blueprint_digest,
             completed_waves=self.completed_waves,
             verified_uids=sorted(self.uids[n] for n in self._committed_names()), wave_root=wave_root,
-            budget_cap_usd=self.config.budget_usd, payload={"mode": self.design.mode})
+            budget_cap_usd=self.config.budget_usd,
+            payload={"mode": self.design.mode, "suites": self.suites, "candidates": self.candidates})
+
+    def _recall(self, sealed_before: dict[str, str]) -> None:
+        """What an earlier segment of this run proved. `sealed_before` is the pack it left on disk, which is all
+        a checkpoint written before suites were recorded has to go by."""
+        found = self.db.load_checkpoint(self.run_id)
+        payload = found["payload"] if found else {}
+        self.suites = dict(payload.get("suites") or (sealed_before if found else {}))
+        self.candidates = dict(payload.get("candidates") or {})
+
+    def _previous_suites(self) -> dict[str, str]:
+        path = self.run_dir / "oracle_pack.json"
+        return dict(json.loads(path.read_text(encoding="utf-8"))["unit_suite_blake3s"]) if path.is_file() else {}
+
+    def _suite(self, name: str) -> str:
+        return self.locked.oracle_pack.unit_suite_blake3s.get(name, "")
 
     def _committed_names(self) -> list[str]:
         rows = self.db.query("SELECT uid FROM wave_states WHERE run_id=?", (self.run_id,))
@@ -151,6 +171,7 @@ class BuilderOrchestrator:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         # A resumed run is unsealed until it is sealed again; the old manifest describes the previous segment.
         (self.run_dir / "run_manifest.json").unlink(missing_ok=True)
+        sealed_before = self._previous_suites()
         self._write("design.json", self.design.model_dump(mode="json"))
         self._write("blueprint.json", self.locked.blueprint.model_dump(mode="json"))
         self._write("oracle_pack.json", self.locked.oracle_pack.model_dump(mode="json"))
@@ -158,6 +179,7 @@ class BuilderOrchestrator:
         scratch = Path(tempfile.mkdtemp(prefix="polyfax_run_"))
         sandbox = Sandbox(scratch / "sandbox")
         try:
+            self._recall(sealed_before)
             self._checkpoint("RUNNING")
             self._seed()
             runner = Runner(sandbox)
@@ -224,7 +246,7 @@ class BuilderOrchestrator:
         self.mode(Mode.SEED_SKELETON)
         self.frozen_root = frozen.verify_lock()
         self.result.toolchain = inventory()
-        self.audit_outcome = audit(self.design, self.request)
+        self.audit_outcome = audit(self.design, self.request, coverage=False)
         receipt = self.audit_outcome.receipt.model_copy(
             update={"blueprint_digest_0x07": self.locked.blueprint_digest})
         self._write("audit_receipt.json", receipt.model_dump(mode="json"))
@@ -291,7 +313,14 @@ class BuilderOrchestrator:
         valid: list[str] = []
         for wave in waves:
             valid += [n for n in wave if n in committed and set(ws.units[n].callees) <= set(valid)]
+        # A unit whose locked cases changed, and everything built on it, proves itself again before it is kept.
+        changed = {n for n in valid if n in self.suites and self.suites[n] != self._suite(n)}
+        for wave in waves:  # callers come in later waves than what they call
+            changed |= {n for n in wave if n in valid and set(ws.units[n].callees) & changed}
+        trusted = set(valid) - changed
         harness.restore(kept, valid)
+        # Committed again wave by wave, so the changed cases of a later wave are not run against an earlier one.
+        harness.committed = []
         self.evidence: dict[str, Any] = {}
         self.dual_checked: set[str] = set()
         compiler = SoftwareEpochContextCompiler(self.design, self.uids)
@@ -300,8 +329,7 @@ class BuilderOrchestrator:
                   units={n: {"lane": u.lane, "language": u.language} for n, u in ws.units.items()})
         for wave_id, names in enumerate(waves):
             self._check_halt()
-            pending = [n for n in names if n not in harness.committed]
-            if not pending:
+            if all(n in trusted for n in names):
                 self.completed_waves.append(wave_id)
                 restored = harness.verify_wave(names, harness.code, self._witness_pool(),
                                                fuzz_seeds=self.config.fuzz_seeds)
@@ -310,18 +338,35 @@ class BuilderOrchestrator:
                                 restored.failure.slice)
                 harness.commit(restored, harness.code)
                 self.evidence.update(restored.evidence)
+                self.suites.update({n: self._suite(n) for n in names})
                 self.result.mutation.update({n: asdict(r) for n, r in restored.mutation.items()})
                 self.emit("wave_restored", wave=wave_id, units=names)
                 continue
-            outcome = self._wave(harness, synthesizer, compiler, wave_id, pending, len(waves))
+            seed = self._bodies_to_recheck(names, kept, trusted, changed)
+            if seed:
+                self.emit("wave_recheck", wave=wave_id, units=sorted(seed))
+            outcome = self._wave(harness, synthesizer, compiler, wave_id, list(names), len(waves), seed)
             self.completed_waves.append(wave_id)
-            for name in pending:
+            for name in names:
                 self._save_unit(wave_id, name, harness.code.get(name))
+                self.suites[name] = self._suite(name)
+                self.candidates.pop(name, None)
             self._checkpoint("RUNNING", outcome.wave_root)
             self._progress("WAVE_COMMITTED", outcome, len(waves))
-            self.emit("wave_commit", wave=wave_id, units=pending, wave_root=outcome.wave_root)
+            self.emit("wave_commit", wave=wave_id, units=list(names), wave_root=outcome.wave_root)
         self._dual_audit(harness, synthesizer, compiler, len(waves))
         self._certify(harness, ws, cases)
+
+    def _bodies_to_recheck(self, names: tuple[str, ...] | list[str], kept: dict[str, UnitCode],
+                           trusted: set[str], changed: set[str]) -> dict[str, UnitCode]:
+        """Bodies this wave already has, to be verified as they stand before any model is asked: committed ones,
+        and, once the pack that refused it has changed, those of the refused wave."""
+        seed = {n: kept[n] for n in names if n in kept and (n in trusted or n in changed)}
+        held = {n: c for n in names if n not in seed and (c := self.candidates.get(n))
+                and c["spec"] == self.spec_digests[n]}
+        if any(c["suite"] != self._suite(n) for n, c in held.items()):
+            seed.update({n: UnitCode(c["body"], tuple(c["imports"])) for n, c in held.items()})
+        return seed
 
     def _synthesizer(self, compiler: SoftwareEpochContextCompiler, needed: bool) -> Synthesizer | None:
         if needed and self.provider is None:
@@ -351,16 +396,17 @@ class BuilderOrchestrator:
                     escalation.ambiguous, certificate, 0x27)
 
     def _wave(self, harness: Harness, synthesizer: Synthesizer | None, compiler: SoftwareEpochContextCompiler,
-              wave_id: int, names: list[str], total_waves: int) -> WaveOutcome:
+              wave_id: int, names: list[str], total_waves: int,
+              seed: dict[str, UnitCode] | None = None) -> WaveOutcome:
         ws = harness.ws
         self.mode(Mode.KAHN_WAVE_SYNTH, wave=wave_id, units=names)
-        codes: dict[str, UnitCode] = {}
+        codes: dict[str, UnitCode] = dict(seed or {})
         attempts = {n: 0 for n in names}
         failures: dict[str, str] = {}
         guidance: dict[str, str] = {}
         refuted: dict[str, Failure] = {}
         pivots = wave_repairs = 0
-        todo = [n for n in names if ws.units[n].lane == "LLM_BLU_NARROW"]
+        todo = [n for n in names if ws.units[n].lane == "LLM_BLU_NARROW" and n not in codes]
         while True:
             for name in list(todo):
                 self._check_halt()
@@ -417,6 +463,10 @@ class BuilderOrchestrator:
             failure = outcome.failure
             refuted.update({n: failure for n in failure.unit_names})
             self._pool(outcome.witnesses)
+            if failure.route.fault_class == "ORACLE_INADEQUACY":
+                self.candidates.update({n: {"spec": self.spec_digests[n], "suite": self._suite(n),
+                                            "body": codes[n].body, "imports": list(codes[n].imports)}
+                                        for n in names if n in codes})
             self._route(failure, harness, outcome)
             name = next((n for n in failure.unit_names if n in codes and ws.units[n].lane == "LLM_BLU_NARROW"), None)
             structural_cert = failure.route.cert_tag == 0x22
@@ -562,8 +612,7 @@ class BuilderOrchestrator:
                            compiler: SoftwareEpochContextCompiler, name: str, total_waves: int) -> None:
         unit = harness.ws.units[name]
         witness = next(w for w in self._witness_pool() if w.unit_uid == unit.uid)
-        failure = f"counterexample input={witness.input_jcs} observed={witness.observed_jcs} " \
-                  f"violates={witness.violated_id}"
+        failure = refutation(witness, harness.specs[name].postconditions)
         previous = harness.code[name]
         for attempt in range(1, self.config.max_unit_repairs + 1):
             self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt)

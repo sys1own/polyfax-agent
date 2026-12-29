@@ -5,6 +5,7 @@ Approval binds to exact digests. Any edit or chat turn voids them until the five
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import uuid
@@ -14,8 +15,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit, numbers_in
-from polyfax_agent.consistency.blueprint_builder import Locked, lock_design
+from polyfax_agent.consistency.autospec_gate import COVERAGE_GAP, AuditOutcome, audit, numbers_in
+from polyfax_agent.consistency.blueprint_builder import Locked, lock_design, oracle_cases, workspace_from_design
+from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.control.deepseek_provider import FLASH, Provider, estimate_tokens
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
 from polyfax_agent.planner import workspace_context as context
@@ -30,6 +32,7 @@ from polyfax_agent.verify_core import predicates
 
 MAX_DRAFT_ROUNDS = 3
 MAX_CLARIFY_ROUNDS = 3
+MAX_PREVIEW_CASES = 60
 _UNAPPROVED = "0" * 64
 
 
@@ -52,21 +55,69 @@ def _jcs_field(item: dict[str, Any], key: str, default: Any = None) -> str:
     return "" if value in (None, "", {}) else canonical_jcs(value)
 
 
-def checkable(name: str, texts: Any) -> tuple[list[str], list[dict[str, str]]]:
+def _can_raise(node: ast.AST) -> bool:
+    """A subscript, or a division or remainder by anything but a non-zero constant."""
+    return any(isinstance(n, ast.Subscript) or (
+        isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.FloorDiv, ast.Mod))
+        and not (isinstance(n.right, ast.Constant) and n.right.value)) for n in ast.walk(node))
+
+
+class _ShortCircuit(ast.NodeTransformer):
+    """The evaluator computes both arguments of `implies` before looking at the first, so a guard such as
+    `implies(input.rate > 0, output.wait == n // input.rate)` fails on every input with a zero rate. Written as
+    `not a or b`, which means the same, the claim is only computed when it applies."""
+
+    changed = False
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Name) and node.func.id == "implies" and len(node.args) == 2 \
+                and _can_raise(node.args[1]):
+            self.changed = True
+            return ast.BoolOp(ast.Or(), [ast.UnaryOp(ast.Not(), node.args[0]), node.args[1]])
+        return node
+
+
+def _guarded(text: str) -> str:
+    rewrite = _ShortCircuit()
+    tree = rewrite.visit(predicates.parse(text))
+    return ast.unparse(tree) if rewrite.changed else text
+
+
+def checkable(name: str, texts: Any, success: frozenset[str] | None = None
+              ) -> tuple[list[str], list[dict[str, str]]]:
     """Split planner predicates into ones the host can evaluate and notes about the rest.
 
     A sentence such as "x is an integer" cannot be enforced, so it must not look like an obligation. Each one
     dropped is listed on the card, where the user sees it before approving.
+
+    `success` names the fields of the output record, given for postconditions. They are judged against a
+    successful result, which is `output` itself: `output.ok.x` is read as `output.x`, and a clause about
+    `output.err` could never be met, so errors are left to the locked cases.
     """
     kept, notes = [], []
     for text in texts if isinstance(texts, list) else []:
+        if success is not None:
+            if "ok" not in success:
+                text = re.sub(r"\boutput\.ok\.", "output.", str(text))
+            if "err" not in success and re.search(r"\boutput\.err\b", str(text)):
+                notes.append({"category": "ERROR_SEMANTICS", "value_jcs": "null",
+                              "provenance": "PLANNER_INFERRED_APPROVED", "statement":
+                              f"Errors are checked by the locked cases, not as a postcondition of {name}: "
+                              f"{str(text)[:200]}"})
+                continue
         try:
-            predicates.parse(str(text))
-            kept.append(str(text))
+            kept.append(_guarded(str(text)))
         except PreflightError:
             notes.append({"category": "ENV_CONTRACT", "value_jcs": "null", "provenance": "PLANNER_INFERRED_APPROVED",
                           "statement": f"Not machine-checkable, so not enforced for {name}: {str(text)[:200]}"})
     return kept, notes
+
+
+def _output_fields(types: Any, signature: Any) -> frozenset[str]:
+    found = re.search(r"->\s*([A-Za-z_]\w*)", str(signature))
+    record = types.get(found.group(1)) if found and isinstance(types, dict) else None
+    return frozenset(record) if isinstance(record, dict) else frozenset()
 
 
 def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> BuildSpec:
@@ -85,7 +136,8 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
             unit["emitter_spec_jcs"] = "{}"
         for key in ("preconditions", "postconditions", "invariants"):
             if key in unit:
-                unit[key], notes = checkable(str(unit.get("name")), unit[key])
+                success = _output_fields(reply.get("types"), unit.get("signature")) if key == "postconditions" else None
+                unit[key], notes = checkable(str(unit.get("name")), unit[key], success)
                 unchecked += notes
         units.append(unit)
     wires = []
@@ -125,6 +177,62 @@ def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0) -> 
                           "kind": raw["kind"], "input_jcs": canonical_jcs(raw["input"]),
                           "expect_jcs": canonical_jcs(raw["expect"]), "authority": "SPEC_DERIVED_PRE_IMPL"})
     return cases
+
+
+def _case_key(case: dict[str, Any]) -> tuple[str, str]:
+    return case["unit"], canonical_jcs(json.loads(case["input_jcs"]))
+
+
+def add_cases(kept: list[dict[str, Any]], more: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """`kept` followed by the cases of `more` whose input is new, numbered so no id repeats. Additive: a new
+    case never replaces one that is there."""
+    seen = {_case_key(c) for c in kept}
+    used = {c["case_id"] for c in kept}
+    added, number = [], 0
+    for case in more:
+        if _case_key(case) in seen:
+            continue
+        seen.add(_case_key(case))
+        while (identifier := f"{case['unit']}-{number + 1}") in used:
+            number += 1
+        used.add(identifier)
+        added.append({**case, "case_id": identifier})
+    return kept + added
+
+
+def _listed(cases: list[dict[str, Any]], names: list[str]) -> str:
+    return "\n".join(f"{c['unit']} {c['kind']} input={c['input_jcs']} expect={c['expect_jcs']}"
+                     for c in cases if c["unit"] in names)
+
+
+# What a surviving mutant says about the pack, without saying anything about the body it was made from.
+_SURVIVOR_HINTS = {
+    "BOUNDARY_RELATIONAL": "a comparison could change between strict and inclusive: exact equality is untested",
+    "RELATIONAL": "a comparison could be reversed",
+    "ARITHMETIC_SIGN": "an arithmetic step could change",
+    "BOOLEAN_NEGATION": "a condition could change between and, or",
+    "RETURN_VALUE": "a returned value could change: a zero, one or limit result is never asserted",
+    "CONTRACT_GUARD_DROP": "a guard could be switched off: nothing exercises what it catches",
+    "ERROR_PATH_BYPASS": "one error code could be returned for another",
+}
+# An operator, a number, a boolean or a declared error code. Anything longer is a piece of the body.
+_TOKEN = r"'(?:[<>=!+\-*&|]{1,3}|and|or|\d+|true|false|True|False|E_[A-Z0-9_]+)'"
+
+
+def survivor_summary(survivors: tuple[str, ...] | list[str]) -> str:
+    """Kinds, and swaps of single tokens. Line numbers and expressions belong to the body, which this plane
+    never sees."""
+    swaps: dict[str, dict[str, int]] = {}
+    for survivor in survivors:
+        found = re.match(r"\s*\S+\s+([A-Z_]+)(?:\s+line\s+\d+)?\s*:?\s*(.*)", survivor)
+        kind, swap = (found.group(1), found.group(2)) if found else ("OTHER", "")
+        counts = swaps.setdefault(kind, {})
+        swap = swap if re.fullmatch(f"{_TOKEN} -> {_TOKEN}", swap) else ""
+        counts[swap] = counts.get(swap, 0) + 1
+    return "\n".join(
+        f"- {kind}: {_SURVIVOR_HINTS.get(kind, 'a change went unnoticed')}"
+        + f" ({sum(counts.values())}x)" + "".join(f"; {swap}" for swap in sorted(counts) if swap)
+        for kind, counts in sorted(swaps.items()))
 
 
 def host_languages() -> str:
@@ -300,13 +408,15 @@ class PlannerService:
         data.pop("test_files", None)
         return canonical_jcs(data)
 
-    def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str) -> list[dict]:
+    def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str,
+               existing: list[dict[str, Any]] | None = None) -> list[dict]:
         cases: list[dict[str, Any]] = []
         for start in range(0, len(names), 2):
             batch = names[start:start + 2]
             reply = self._call(payload, "CASES", {
                 "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
-                "UNITS": ", ".join(batch), "PROBLEMS WITH THE PREVIOUS CASES": notes})
+                "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing or [], batch),
+                "PROBLEMS WITH THE PREVIOUS CASES": notes})
             cases += cases_from_reply(reply, set(batch), len(cases))
         return cases
 
@@ -318,6 +428,7 @@ class PlannerService:
         design: BuildSpec | None = None
         outcome: AuditOutcome | None = None
         contract_notes = case_notes = ""
+        thin: list[str] = []  # units whose cases are sound but leave boundaries untested: they are added to
         cases: list[dict] = []
         tests = list(supplied_tests)
         disputed: tuple[BuildSpec, AuditOutcome] | None = None  # a wire contradiction sent back for checking
@@ -345,11 +456,11 @@ class PlannerService:
                 payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
                 cases = []
             contract_notes = ""
-            early = audit(design, request)
+            early = audit(design, request, coverage=False)
             if early.infeasible:
                 confirmed = self._confirm_contradiction(payload, design, early)
                 if confirmed is not design:
-                    design, early, cases = confirmed, audit(confirmed, request), []
+                    design, early, cases = confirmed, audit(confirmed, request, coverage=False), []
             if early.infeasible:
                 wires = _wire_conflicts(design, early)
                 if not wires or round_number == MAX_DRAFT_ROUNDS:
@@ -360,10 +471,22 @@ class PlannerService:
             if mode == "GREENFIELD":
                 have = {c["unit"] for c in supplied_cases}
                 wanted = [n for n in llm_units if n not in have]
-                redo = [n for n in wanted if n in case_notes] if case_notes else wanted
-                if not cases or redo:
+                # A unit with no cases yet is drawn whatever the findings name: a redrawn contract drops them all.
+                drawn_for = {c["unit"] for c in cases}
+                redo = [n for n in wanted if n in case_notes or n not in drawn_for] if case_notes else wanted
+                if cases and thin:
+                    # Coverage gaps only add to what is there; anything wrong with a unit's cases redraws them.
+                    every = supplied_cases + cases
+                    more = self._cases(payload, design, thin, case_notes, every)
+                    cases = add_cases(every, more)[len(supplied_cases):]
+                    redo = [n for n in redo if n not in thin]
+                    if redo:
+                        kept = [c for c in cases if c["unit"] not in redo]
+                        cases = add_cases(kept, self._cases(payload, design, redo, case_notes))
+                elif not cases or redo:
                     kept = [c for c in cases if c["unit"] not in (redo or wanted)]
-                    cases = kept + self._cases(payload, design, redo or wanted, case_notes) if (redo or wanted) else []
+                    drawn = self._cases(payload, design, redo or wanted, case_notes) if (redo or wanted) else []
+                    cases = kept + drawn if (redo or wanted) else []
             elif not supplied_tests:
                 reply = self._call(payload, "TESTS", {
                     "REQUEST": request, "DESIGN": self._contract_json(design), "WORKSPACE": workspace,
@@ -380,9 +503,11 @@ class PlannerService:
             # A predicate lives in the contract even though the oracle stage is what finds it unusable.
             # A case that breaks a postcondition may mean the postcondition is wrong, so both drafters hear it.
             in_cases = [f for f in outcome.findings if f.stage == 4 and f.code != "UNBOUND_SPEC_PREDICATE"
-                        and "postcondition" not in f.message]
+                        and (f.code == COVERAGE_GAP or "postcondition" not in f.message)]
             contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f not in in_cases)[:1500]
-            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:1500]
+            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:4000]
+            thin = [u.name for u in design.units if any(
+                f.code == COVERAGE_GAP and f.message.startswith(f"unit {u.name} ") for f in outcome.findings)]
             for wire in design.wire_contracts:  # say exactly where two sides of a boundary disagree
                 if any(wire.contract_id in f.message for f in outcome.findings if f.stage in (2, 3)):
                     differs = schema_diff(json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs))
@@ -430,7 +555,8 @@ class PlannerService:
     def _apply_revision(data: dict[str, Any], unit: dict[str, Any], change: dict[str, Any]) -> None:
         unit["spec"] = str(change.get("spec") or unit["spec"])
         if change.get("postconditions") is not None:
-            unit["postconditions"], notes = checkable(unit["name"], change["postconditions"])
+            unit["postconditions"], notes = checkable(unit["name"], change["postconditions"],
+                                                      _output_fields(data.get("types"), unit.get("signature")))
             data["assumptions"] += notes
 
     # ---- cards ------------------------------------------------------------------------------------------
@@ -449,11 +575,16 @@ class PlannerService:
         design = BuildSpec.model_validate(payload["design"])
         live = state not in ("STALE_EDITED", "DRAFTING")
         previews = {}
+        new = set(payload.get("added_case_ids", [])) if payload["entry_flow"] == "ORACLE_ENRICHMENT" else set()
         for unit in design.units:
             found = [c for c in design.cases if c.unit == unit.name]
+            # Approving locks every case, so they are all shown (up to a readable number), added ones first.
+            shown = sorted(found, key=lambda c: c.case_id not in new)[:MAX_PREVIEW_CASES]
             previews[unit.name] = {
                 "ok": sum(c.kind == "ok" for c in found), "nok": sum(c.kind == "nok" for c in found),
-                "scenarios": [{"kind": c.kind, "input": c.input_jcs, "expect": c.expect_jcs} for c in found[:6]]}
+                "added": sum(c.case_id in new for c in found),
+                "scenarios": [{"kind": c.kind, "input": c.input_jcs, "expect": c.expect_jcs,
+                               "new": c.case_id in new} for c in shown]}
         for test in design.test_files:
             previews[test.path] = {"authority": test.authority, "content": test.content[:800]}
         return ActionCard(
@@ -593,6 +724,100 @@ class PlannerService:
         locked = lock_design(design, approval)
         self._save("LOCKED_DISPATCHED", payload)
         return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval)
+
+    def dispatched_design(self, session_id: str) -> BuildSpec:
+        """The design that was last approved, even while a later card for this session awaits approval."""
+        state, payload = self._load(session_id)
+        key = "design" if state == "LOCKED_DISPATCHED" else "dispatched"
+        return BuildSpec.model_validate(payload.get(key) or payload["design"])
+
+    def pending_enrichment(self, session_id: str, run_id: str) -> str | None:
+        """The state of an oracle-enrichment card drafted for this run and not yet approved, if there is one."""
+        state, payload = self._load(session_id)
+        if state == "LOCKED_DISPATCHED" or payload.get("entry_flow") != "ORACLE_ENRICHMENT" \
+                or payload.get("enriches_run") != run_id:
+            return None
+        return state
+
+    def enrich(self, session_id: str, run_id: str, blueprint_digest: str,
+               survivors: dict[str, tuple[str, ...]]) -> ActionCard:
+        """A card that adds locked cases where a run's mutation gate found the pack too weak.
+
+        Plane 1 works from the contract, the locked cases and the kinds of change that went unnoticed. It never
+        sees a body. The contract is copied unchanged, no case is altered or removed, and the card needs a new
+        approval before anything is built against it."""
+        state, payload = self._load(session_id)
+        if state == "LOCKED_DISPATCHED":
+            payload["dispatched"] = payload["design"]
+        elif not payload.get("dispatched") or payload.get("enriches_run") != run_id:
+            raise CardError(409, "only a dispatched card can be enriched")
+        design = BuildSpec.model_validate(payload["dispatched"])
+        llm = [u.name for u in design.units if not u.emitter_kind]
+        weak = [n for n in llm if n in survivors]
+        if design.mode != "GREENFIELD" or not weak:
+            raise CardError(409, "that run names no unit whose locked cases can be enriched")
+        workspace = workspace_from_design(design)
+        locked = oracle_cases(design)
+        thin = {n for n in llm if coverage_gaps(
+            next(u for u in design.units if u.name == n), design.types, workspace.units[n].in_type,
+            workspace.units[n].out_type, workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
+        targets = [n for n in llm if n in weak or n in thin]
+        existing = [c.model_dump(mode="json") for c in design.cases]
+        data = design.model_dump(mode="json")
+        cases, notes = list(existing), ""
+        enriched, outcome = design, audit(design, payload["request"])
+        payload.update(entry_flow="ORACLE_ENRICHMENT", parent=blueprint_digest, enriches_run=run_id,
+                       added_case_ids=[])
+        for _ in range(MAX_DRAFT_ROUNDS):
+            replies: list[dict[str, Any]] = []
+            for start in range(0, len(targets), 2):
+                batch = targets[start:start + 2]
+                reply = self._call(payload, "ENRICH", {
+                    "REQUEST": payload["request"], "DESIGN": self._contract_json(design),
+                    "UNITS": ", ".join(batch), "EXISTING CASES": _listed(cases, batch),
+                    "SURVIVING CHANGES": "\n".join(f"{n}:\n{survivor_summary(survivors[n])}"
+                                                   for n in batch if n in survivors),
+                    "PROBLEMS TO FIX": notes})
+                replies += cases_from_reply(reply, set(batch), len(replies))
+            candidates = add_cases(cases, replies)[len(cases):]
+            accepted, rejected = self._sound(data, cases, candidates, payload["request"])
+            cases += accepted
+            enriched = BuildSpec.model_validate({**data, "cases": cases})
+            outcome = audit(enriched, payload["request"])
+            added = {c["unit"] for c in cases[len(existing):]}
+            if outcome.passed and set(weak) <= added:
+                break
+            notes = "\n".join([*rejected, *(f"{f.code}: {f.message}" for f in outcome.findings),
+                               *(f"unit {n} has no new case yet" for n in weak if n not in added)])[:4000]
+        added = {c["unit"] for c in cases[len(existing):]}
+        payload["added_case_ids"] = [c["case_id"] for c in cases[len(existing):]]
+        for name in weak:
+            if name not in added:
+                outcome.fail(4, "ENRICHMENT_EMPTY", f"unit {name}: the planner added no usable case")
+        return self._settle(payload, enriched, outcome)
+
+    @staticmethod
+    def _sound(data: dict[str, Any], cases: list[dict], candidates: list[dict], request: str
+               ) -> tuple[list[dict], list[str]]:
+        """Proposed cases one at a time, keeping those that fit the contract. A wrong one is dropped rather than
+        locked, and said so."""
+        def faults(extra: list[dict]) -> set[str]:
+            trial = BuildSpec.model_validate({**data, "cases": cases + extra})
+            return {f"{f.code}: {f.message}" for f in audit(trial, request, coverage=False).findings}
+
+        baseline = faults([])
+        preconditions = {u["name"]: u.get("preconditions", []) for u in data["units"]}
+        accepted, rejected = [], []
+        for case in candidates:
+            value = json.loads(case["input_jcs"])
+            broken = [p for p in preconditions[case["unit"]] if not predicates.evaluate(p, value)]
+            new = faults([case]) - baseline
+            if broken or new:
+                reason = f"breaks the precondition {broken[0]}" if broken else sorted(new)[0]
+                rejected.append(f"rejected {case['unit']} input={case['input_jcs']}: {reason}"[:300])
+            else:
+                accepted.append(case)
+        return accepted, rejected
 
     def revise(self, session_id: str, witness: dict[str, Any], answer: str) -> ActionCard:
         """A revision card for a mid-build escalation, chained to the dispatched blueprint.

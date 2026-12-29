@@ -98,6 +98,15 @@ class Studio:
     def projects(self) -> list[dict[str, Any]]:
         return [self._overlay(card) for card in self.store.listing()]
 
+    def enrich_oracles(self, project_id: str, run_id: str | None = None) -> dict[str, Any]:
+        summary = self.store.card(project_id)
+        if self.runs.active_run(project_id):
+            raise ServiceError(409, "a build is running in this project")
+        run_id = run_id or summary.get("latest_run")
+        if not run_id:
+            raise ServiceError(409, "this project has no run whose locked cases could be enriched")
+        return self.plans.enrich_oracles(project_id, run_id)
+
     def run(self, project_id: str, run_id: str) -> dict[str, Any]:
         view = self.store.run_view(project_id, run_id)
         active = self.runs.active_run(project_id) == run_id
@@ -106,6 +115,7 @@ class Studio:
         elif view["exit_code"] is None:
             view.update(group="INTERRUPTED", verdict="INTERRUPTED", resumable=True)
         view["active"] = active
+        view["last_event_id"] = self.broker.latest(project_id)
         return view
 
     def project(self, project_id: str) -> dict[str, Any]:
@@ -118,6 +128,8 @@ class Studio:
                 "chat": self.plans.transcript(project_id), "card": card,
                 "run": self.run(project_id, run_id) if run_id else None,
                 "context": self.plans.context_view(project_id),
+                # Read last: a page that has shown fewer rows than this has missed some.
+                "last_event_id": self.broker.latest(project_id),
                 "planner_spent_today": self.plans.planner_spent_today(project_id)}
 
     def trash(self, project_id: str) -> None:

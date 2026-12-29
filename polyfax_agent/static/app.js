@@ -13,6 +13,9 @@
   // The server speaks at least every 15 seconds during a build; a stream this quiet is dead though still open.
   const STALE_MS = 40000;
   const MAX_BACKOFF_MS = 30000;
+  // How long the live stream has to deliver rows the server reports before they are asked for outright.
+  const CATCH_UP_MS = 2000;
+  const APPROVABLE = ["READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED"];
   const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", FAILED: "bad", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "STALE CORE": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
   const STAGES = [["stage1_structural", "S1 Struct"], ["stage2_boundaries", "S2 Bounds"], ["stage3_z3_consistency", "S3 Z3 SAT"], ["stage4_oracle_adequacy", "S4 Oracles"], ["stage5_assumptions_pinned", "S5 Ledger"]];
   const COMMANDS = [
@@ -31,6 +34,7 @@
     slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
     budgetProject: null, cardEditEpoch: 0,
     lastId: 0, lastHeard: 0, retries: 0, retryTimer: null, poll: null, polling: false, misses: 0,
+    latest: 0, catchUp: null,
   };
 
   // ---- plumbing ------------------------------------------------------------------------------------------
@@ -67,6 +71,15 @@
   const run = () => state.view && state.view.run;
   const card = () => state.view && state.view.card;
   const busy = () => state.planning || Boolean(run() && run().active);
+  const committedWaves = (r) => (r.completed_waves || []).length;
+  // A run whose code passed every locked case, and still did after deliberate changes: the cases are too weak.
+  const weakCases = (r) => r.certificate_tag === 0x24 && Boolean(r.certificates[0]) && r.certificates[0].reason === "LOW_EFF_MUTATION_SCORE";
+  // The card that adds cases for this run, if one has been drafted.
+  function enrichmentFor(r) {
+    const c = card() && card().card;
+    return c && c.entry_flow === "ORACLE_ENRICHMENT" && c.parent_blueprint_digest === r.blueprint_digest_0x07 ? c : null;
+  }
+  const awaitingApproval = (r) => Boolean(enrichmentFor(r)) && APPROVABLE.includes(enrichmentFor(r).card_state);
 
   function note(text) {
     state.notes.push(String(text));
@@ -139,7 +152,7 @@
     }
     await selectProject(id);
     if (state.link === "Resume") {
-      if (run() && run().resumable && run().certificate_tag !== 0x27) await resumeRun();
+      if (run() && run().resumable && run().certificate_tag !== 0x27 && !awaitingApproval(run())) await resumeRun();
       else note(`@project:${id} has nothing to resume (${state.view.project.group}).`);
     }
   }
@@ -243,6 +256,9 @@
     state.misses = 0;
     state.seen = new Set();
     state.events = 0;
+    clearTimeout(state.catchUp);
+    state.catchUp = null;
+    state.latest = 0;
     state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
     state.telemetry = {};
     state.startedAt = null;
@@ -283,6 +299,7 @@
     syncFromRun();
     renderAll();
     updateAuditPill();
+    expectRows(view.last_event_id);
   }
 
   function syncFromRun() {
@@ -336,9 +353,7 @@
       if (state.projectId !== id || state.source !== source) return;
       state.lastHeard = Date.now();
       state.retries = 0;
-      const event = JSON.parse(message.data);
-      state.lastId = Math.max(state.lastId, event.event_id);
-      onEvent(event);
+      receive(JSON.parse(message.data));
     });
     // The browser retries a dropped connection by itself. A reconnect answered with anything but a stream, as a
     // proxy does with 502, closes the source for good, so it is opened again here.
@@ -349,6 +364,43 @@
       state.retries += 1;
       state.retryTimer = setTimeout(() => { if (state.projectId === id) openStream(id); }, wait);
     });
+  }
+
+  function receive(event) {
+    state.lastId = Math.max(state.lastId, event.event_id);
+    onEvent(event);
+  }
+
+  // A live stream can stay open and deliver nothing, as behind a proxy that holds a response back, and once a run
+  // has ended nothing else would read the log. So when the server reports rows the page does not have, and they do
+  // not arrive, they are fetched with an ordinary request, which ends and therefore gets through.
+  function expectRows(latest) {
+    if (!(latest > state.lastId)) return;
+    state.latest = Math.max(state.latest, latest);
+    if (!state.catchUp) scheduleCatchUp(CATCH_UP_MS);
+  }
+
+  function scheduleCatchUp(wait) {
+    const id = state.projectId;
+    const deck = state.seen;  // replaced when the project on screen changes
+    state.catchUp = setTimeout(async () => {
+      try {
+        if (state.latest > state.lastId) {
+          const response = await fetch(projectUrl(`/events?after=${state.lastId}&follow=false`, id));
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const text = await response.text();
+          if (state.seen !== deck) return;
+          for (const block of text.split("\n\n")) {
+            const line = block.split("\n").find((part) => part.startsWith("data: "));
+            if (line) receive(JSON.parse(line.slice(6)));
+          }
+          openStream(id);  // the stream that missed them is not delivering
+        }
+        if (state.seen === deck) state.catchUp = null;
+      } catch (error) {
+        if (state.seen === deck) scheduleCatchUp(Math.min(MAX_BACKOFF_MS, wait * 2));
+      }
+    }, wait);
   }
 
   function watchRun() {
@@ -366,6 +418,7 @@
       const view = await api(projectUrl(`/runs/${r.run_id}`, id));
       state.misses = 0;
       if (state.projectId !== id || !run() || run().run_id !== r.run_id) return;
+      expectRows(view.last_event_id);
       if (!view.active) await settle(id);
       else if (!state.retryTimer && Date.now() - state.lastHeard > STALE_MS) openStream(id);
     } catch (error) {
@@ -499,7 +552,8 @@
     $("hud-cap").textContent = cap ? F.usd(cap, { cap: true }) : F.DASH;
     $("run-pause").hidden = !(r && r.active);
     $("run-stop").hidden = !(r && r.active);
-    $("run-resume").hidden = !(r && !r.active && r.resumable && r.certificate_tag !== 0x27);
+    $("run-resume").hidden = !(r && !r.active && r.resumable && r.certificate_tag !== 0x27 && !awaitingApproval(r));
+    $("run-resume").textContent = r && committedWaves(r) ? "Resume" : "Retry";
     watchRun();
     tick();
     if (busy() && !state.clock) state.clock = setInterval(tick, 500);
@@ -594,6 +648,7 @@
     const stale = c.card_state === "STALE_EDITED";
     const direct = c.card_state === "AWAITING_ASSUMPTIONS_APPROVAL";
     const revision = c.entry_flow === "ESCALATION_REVISION";
+    const enrichment = c.entry_flow === "ORACLE_ENRICHMENT";
     const open = ["READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED"].includes(c.card_state);
     const locked = c.card_state === "LOCKED_DISPATCHED";
     const frame = c.card_state === "INFEASIBLE" ? "proof" : direct || stale ? "warn" : c.card_state === "REFUSED" ? "bad" : "";
@@ -604,7 +659,8 @@
 
     const stateBadge = badge(stale ? "STALE_EDITED" : c.card_state.replace(/_/g, " "), stale || direct ? "warn" : c.card_state === "INFEASIBLE" ? "proof" : locked || c.card_state === "READY_FOR_APPROVAL" ? "ok" : "");
     node.append(el("div", "card-head",
-      el("h3", "card-title", direct ? "Direct-to-Builder assumptions" : revision ? `Revision card: ${c.architecture_summary.title}` : c.architecture_summary.title),
+      el("h3", "card-title", direct ? "Direct-to-Builder assumptions" : revision ? `Revision card: ${c.architecture_summary.title}`
+        : enrichment ? `Oracle enrichment: ${c.architecture_summary.title}` : c.architecture_summary.title),
       stateBadge));
 
     const receipt = (c.autospec_audit && c.autospec_audit.receipt) || {};
@@ -647,10 +703,12 @@
 
     const scenarios = Object.entries(c.oracle_preview).map(([name, preview]) => {
       if (!preview.scenarios) return el("div", "unit", el("b", "mono", name), el("p", "sig", preview.content || ""));
-      return el("div", "unit", el("div", "row", el("b", "mono", name), badge(`${preview.ok} ok`, "ok"), badge(`${preview.nok} nok`, "warn")),
-        ...preview.scenarios.map((s) => el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), el("span", "", `${s.input} \u2192 ${s.expect}`))));
+      return el("div", "unit", el("div", "row", el("b", "mono", name), badge(`${preview.ok} ok`, "ok"), badge(`${preview.nok} nok`, "warn"),
+        preview.added ? badge(`${preview.added} new`, "live") : null),
+        ...preview.scenarios.map((s) => el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), s.new ? badge("new", "live") : null,
+          el("span", "", `${s.input} \u2192 ${s.expect}`))));
     });
-    node.append(fold("oracles", "Locked oracle ok / nok scenarios", scenarios, false));
+    node.append(fold("oracles", "Locked oracle ok / nok scenarios", scenarios, enrichment && open));
 
     const assumptions = c.assumptions.map((a) => {
       const head = el("div", "row", badge(a.category, "warn"), el("span", "muted", provenanceLabel(a.provenance, c.card_state)));
@@ -691,8 +749,9 @@
         again.id = "reaudit";
         row.append(again);
       }
-      const label = revision ? "Approve Revision & Resume (0 Re-Buy)" : direct ? "Approve Assumptions & Run" : "Approve & Launch Builder";
-      const approve = button("primary-btn", label, () => approveCard(approve, c, revision));
+      const label = revision ? "Approve Revision & Resume (0 Re-Buy)" : enrichment ? "Approve & Re-Verify"
+        : direct ? "Approve Assumptions & Run" : "Approve & Launch Builder";
+      const approve = button("primary-btn", label, () => approveCard(approve, c, revision || enrichment));
       approve.id = "approve-run";
       approve.disabled = stale || Boolean(run() && run().active) || state.planning;
       row.append(approve);
@@ -701,13 +760,13 @@
     return node;
   }
 
-  async function approveCard(node, c, revision) {
+  async function approveCard(node, c, resumes) {
     node.disabled = true;
     try {
       const body = {
         project_id: state.projectId, session_id: c.plan_session_id, blueprint_digest: c.blueprint_digest,
         assumptions_digest: c.assumptions_digest, approved_assumption_ids: c.assumptions.map((a) => a.id),
-        budget_cap_usd: Number($("budget").value), resume_run_id: revision && run() ? run().run_id : null,
+        budget_cap_usd: Number($("budget").value), resume_run_id: resumes && run() ? run().run_id : null,
       };
       $("log-box").open = true;
       await api("/api/v1/runs", { method: "POST", body });
@@ -722,6 +781,19 @@
       await refresh();
       await loadProjects();
     } catch (error) { report(error); }
+  }
+
+  async function enrichOracles(node, runId) {
+    if (state.planning) return;
+    node.disabled = true;
+    state.planning = true;
+    $("log-box").open = true;
+    renderDeck();
+    try {
+      await api(projectUrl("/enrich-oracles"), { method: "POST", body: { run_id: runId } });
+    } catch (error) { report(error); }
+    state.planning = false;
+    await refresh().catch(report);
   }
 
   function escalationCard(r) {
@@ -751,8 +823,7 @@
     node.id = "escalation-card";
     // Only a revision that can be approved replaces the answer box; a failed one stays answerable.
     const current = card() && card().card;
-    const approvable = ["READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED"];
-    if (current && approvable.includes(current.card_state)) {
+    if (current && APPROVABLE.includes(current.card_state)) {
       node.append(el("p", "notice warn", "Approve the revision card above to resume."));
     } else {
       if (current && ["NEEDS_CLARIFICATION", "REFUSED"].includes(current.card_state)) {
@@ -792,11 +863,19 @@
       return node;
     }
     const ok = r.exit_code === 0;
+    const weak = weakCases(r);
+    const held = weak && awaitingApproval(r);
+    const drafted = weak ? enrichmentFor(r) : null;
+    const enrich = weak && !held ? button("primary-btn", "Enrich Oracles with Flash", () => enrichOracles(enrich, r.run_id)) : null;
+    // "Re-Buy" is only promised when there is a committed wave to keep.
+    const resume = r.resumable && !held ? button(weak ? "ghost-btn" : "primary-btn", committedWaves(r) ? "Resume (0 Re-Buy)" : "Retry Build", resumeRun) : null;
     const node = el("article", `card ${ok ? "ok" : ["CHECKPOINTED", "INTERRUPTED"].includes(r.group) ? "warn" : "bad"}`,
       el("div", "card-head", el("h3", "card-title", r.verdict), badge(ok ? r.tcb_tier : `exit ${r.exit_code ?? F.DASH}`, ok ? "ok" : GROUP_BADGE[r.group])),
       el("p", "notice", ok ? `Every gate passed for ${r.committed_units} unit(s); spend ${F.usd(r.spent_usd)} of ${F.usd(r.budget_cap_usd, { cap: true })}.` : r.message || `The run ended ${r.group.toLowerCase()}.`),
-      el("div", "row", button("ghost-btn", "Open code", () => openTab("waves")), button("ghost-btn", "Open dossier", () => openTab("dossier")),
-        r.resumable ? button("primary-btn", "Resume (0 Re-Buy)", resumeRun) : null));
+      weak ? el("p", "notice warn", "Locked test cases did not cover enough boundary/branch conditions for mutation gating; enrich the locked test pack before rebuilding.") : null,
+      held ? el("p", "notice", "Check the new cases on the card above, then approve it to verify against them.") : null,
+      drafted && ["NEEDS_CLARIFICATION", "REFUSED"].includes(drafted.card_state) ? el("p", "notice warn", "The last enrichment did not pass the audit. It can be drafted again.") : null,
+      el("div", "row", button("ghost-btn", "Open code", () => openTab("waves")), button("ghost-btn", "Open dossier", () => openTab("dossier")), enrich, resume));
     node.id = "run-card";
     return node;
   }

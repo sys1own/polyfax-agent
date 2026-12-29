@@ -85,15 +85,18 @@ def quota_unit(name="check_quota", language="rust", **extra) -> UnitDesign:
 
 
 def quota_cases(name="check_quota") -> tuple[OracleCase, ...]:
-    def q(used, amount):
-        return {"used": used, "amount": amount, "limit": 10}
+    def q(used, amount, limit=10):
+        return {"used": used, "amount": amount, "limit": limit}
 
     def ok(allowed, remaining):
         return {"ok": {"allowed": allowed, "remaining": remaining}}
 
     return (case(name, 1, "ok", q(1, 2), ok(True, 7)), case(name, 2, "ok", q(8, 2), ok(True, 0)),
             case(name, 3, "ok", q(0, 1), ok(True, 9)), case(name, 4, "nok", q(8, 3), ok(False, 2)),
-            case(name, 5, "nok", q(0, 0), {"err": "E_AMOUNT"}))
+            case(name, 5, "nok", q(0, 0), {"err": "E_AMOUNT"}),
+            # The edges: nothing left, a zero limit, a negative amount and a third limit.
+            case(name, 6, "nok", q(10, 1), ok(False, 0)), case(name, 7, "nok", q(0, 1, 0), ok(False, 0)),
+            case(name, 8, "nok", q(0, -1), {"err": "E_AMOUNT"}), case(name, 9, "ok", q(2, 3, 20), ok(True, 15)))
 
 
 def quota_design(language="rust") -> BuildSpec:
@@ -115,3 +118,44 @@ def run_build(tmp: Path, design: BuildSpec, transport: ScriptedTransport | None 
     if tamper:
         tamper(builder)
     return builder.run()
+
+
+# A unit whose limits are stated in words only, so no rubric can read them: its first cases satisfy the audit
+# and still cannot tell the body from its boundary mutants. This is what an ORACLE_INADEQUACY looks like.
+TAKE_TYPES = {"TIn": {"available": "int", "requested": "int"}, "TOut": {"granted": "bool", "remaining": "int"}}
+TAKE_UNIT = {"name": "take", "language": "rust", "signature": "take(TIn) -> TOut ! E_NEG|E_BIG",
+             "spec": "Refuse a negative request with E_NEG, then a request of more than one hundred with E_BIG. A "
+                     "stored count below nothing counts as nothing. A request larger than the count is not granted "
+                     "and leaves it; otherwise it is granted and taken away.",
+             "preconditions": [], "postconditions": []}
+TAKE_RUST = """if input.requested < 0 { return Err("E_NEG"); }
+if input.requested > 100 { return Err("E_BIG"); }
+let have = if input.available < 0 { 0 } else { input.available };
+if input.requested > have {
+    return Ok(TOut { granted: false, remaining: have });
+}
+Ok(TOut { granted: true, remaining: have - input.requested })"""
+
+
+def _take(kind, available, requested, expect):
+    return {"unit": "take", "kind": kind, "input": {"available": available, "requested": requested},
+            "expect": expect}
+
+
+def _took(granted, remaining):
+    return {"ok": {"granted": granted, "remaining": remaining}}
+
+
+TAKE_WEAK_CASES = [
+    _take("ok", 500, 0, _took(True, 500)), _take("ok", 500, 7, _took(True, 493)),
+    _take("ok", 0, 0, _took(True, 0)), _take("nok", 3, 9, _took(False, 3)),
+    _take("nok", 500, 300, {"err": "E_BIG"}), _take("nok", 500, -40, {"err": "E_NEG"})]
+TAKE_BOUNDARY_CASES = [
+    _take("ok", 500, 100, _took(True, 400)), _take("nok", 500, 101, {"err": "E_BIG"}),
+    _take("nok", 500, -1, {"err": "E_NEG"}), _take("ok", 9, 9, _took(True, 0)),
+    _take("nok", 8, 9, _took(False, 8)), _take("ok", -1, 0, _took(True, 0)), _take("ok", 1, 1, _took(True, 0))]
+
+
+def take_replies(enriched=TAKE_BOUNDARY_CASES) -> dict:
+    contract = {"title": "take", "types": TAKE_TYPES, "units": [TAKE_UNIT], "assumptions": [], "open_questions": []}
+    return {"CONTRACT": contract, "CASES": {"cases": TAKE_WEAK_CASES}, "ENRICH": {"cases": enriched}}

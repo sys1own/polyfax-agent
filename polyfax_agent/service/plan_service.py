@@ -23,7 +23,12 @@ from polyfax_agent.control.credentials import KeyRing
 from polyfax_agent.control.deepseek_provider import DeepSeekTransport, Provider, Transport, estimate_tokens
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
 from polyfax_agent.planner import workspace_context
-from polyfax_agent.planner.action_card_service import PlannerService, _validate_directive, assumption_ids
+from polyfax_agent.planner.action_card_service import (
+    PlannerService,
+    _validate_directive,
+    assumption_ids,
+    card_blueprint_digest,
+)
 from polyfax_agent.planner.context_vault import ContextVault
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
@@ -388,6 +393,53 @@ class PlanService:
         view = self.view(project_id, card)
         self._say(project_id, "planner", session_id, {"text": self._reply(view), "chips": []})
         return view
+
+    def enrich_oracles(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """A card with further locked cases, for a run whose mutation gate found the locked pack too weak.
+
+        It reads the run's sealed certificate and hands the planner the names of the weak units and the kinds of
+        change that survived. Nothing is built: the card has to be approved like any other."""
+        lock = self._lock(project_id)
+        if not lock.acquire(blocking=False):
+            raise ServiceError(409, "the planner is still working on the previous message")
+        try:
+            run_dir = self.store.run_dir(project_id, run_id)
+            self.store.require_intact(project_id, run_id)
+            view = self.store.run_view(project_id, run_id)
+            certificate = (view["certificates"] or [{}])[0]
+            if view["certificate_tag"] != 0x24 or certificate.get("reason") != "LOW_EFF_MUTATION_SCORE":
+                raise ServiceError(409, "that run did not end because its locked cases were too weak")
+            survivors = {name: tuple(report["survivors"]) for name, report in view["mutation"].items()
+                         if report.get("eff_ms") is not None and report["eff_ms"] < report["required"]}
+            session = service.read_json(run_dir / "run.json")["session_id"]
+            self.check_session(project_id, session)
+            planner = self.planner(project_id)
+            built = BuildSpec.model_validate(service.read_json(run_dir / "design.json"))
+            if card_blueprint_digest(built) != card_blueprint_digest(planner.dispatched_design(session)):
+                raise ServiceError(409, "a later card has replaced the one this run was built from")
+            self.broker.publish(project_id, session, "plan_initiated", {
+                "text": f"Planner is adding locked cases for {', '.join(sorted(survivors))}. "
+                        "Nothing is being built."})
+            try:
+                card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors)
+            except Exception as exc:
+                self.broker.publish(project_id, session, "plan_failed", {"text": f"Enrichment stopped: {exc}"[:600]})
+                self._say(project_id, "error", session, {"text": str(exc)[:600]})
+                raise
+            added = sum(preview.get("added", 0) for preview in card.oracle_preview.values())
+            result = self.view(project_id, card)
+            if card.card_state == "READY_FOR_APPROVAL":
+                reply = (f"I added {added} locked case(s) and the pack passed the audit again. The contract is "
+                         "unchanged. Check the new cases, then approve to verify against them.")
+            else:
+                findings = "; ".join(card.autospec_audit.get("findings", [])[:4])
+                reply = f"The enriched pack did not pass the audit, so it cannot be approved. {findings}"[:900]
+            self._say(project_id, "planner", session, {"text": reply, "chips": []})
+            self.broker.publish(project_id, session, "card_ready", {
+                "text": f"Oracle enrichment card: {card.card_state}, {added} case(s) added", "state": card.card_state})
+            return result
+        finally:
+            lock.release()
 
     # ---- exploratory architecture note ------------------------------------------------------------------
 

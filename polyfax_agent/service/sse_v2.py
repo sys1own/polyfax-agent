@@ -44,6 +44,10 @@ class EventBroker:
             db.commit()
         return number
 
+    def latest(self, channel: str) -> int:
+        with closing(sqlite3.connect(self.path, timeout=30)) as db:
+            return db.execute("SELECT COALESCE(MAX(id), 0) FROM events WHERE channel=?", (channel,)).fetchone()[0]
+
     def replay(self, channel: str, after: int = 0, limit: int = 5000) -> list[dict[str, Any]]:
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             rows = db.execute("SELECT id, run_id, type, ts, data FROM events WHERE channel=? AND id>? "

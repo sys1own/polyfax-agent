@@ -83,6 +83,6 @@ def resume_approval(project: service.Project, planner: PlannerService, run_id: s
     locked = lock_design(design, record["approval_digest"], hidden_suite=record["hidden_cases"])
     if locked.blueprint_digest != state["blueprint_digest"]:
         raise IntegrityError("the stored design or hidden suite no longer matches the locked blueprint")
-    if card_blueprint_digest(design) != card_blueprint_digest(planner.design(session)):
+    if card_blueprint_digest(design) != card_blueprint_digest(planner.dispatched_design(session)):
         raise IntegrityError("the run design differs from the approved card")
     return Approval(design, locked, cap, payload["request"], None, record["approval_digest"])

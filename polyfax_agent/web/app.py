@@ -117,6 +117,10 @@ class EscalationBody(_Body):
     answer: str
 
 
+class EnrichBody(_Body):
+    run_id: str | None = None
+
+
 class RunBody(_Body):
     project_id: str
     session_id: str | None = None
@@ -382,6 +386,10 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     @app.post("/api/v1/plan/{session_id}/escalation")
     def escalation(session_id: str, body: EscalationBody):
         return studio.plans.escalation(body.project_id, session_id, body.run_id, body.answer)
+
+    @app.post("/api/v1/projects/{project_id}/enrich-oracles")
+    def enrich_oracles(project_id: str, body: EnrichBody):
+        return studio.enrich_oracles(project_id, body.run_id)
 
     # ---- runs -------------------------------------------------------------------------------------------
 

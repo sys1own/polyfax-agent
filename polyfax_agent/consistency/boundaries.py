@@ -1,0 +1,226 @@
+"""Which edges of a unit's contract its locked cases never touch. Zero model calls.
+
+A body that says `<` where the contract says `<=` differs on one input only: the one where both sides are equal.
+The same holds for a returned literal that no case ever sees. So before a pack is locked, each comparison the
+contract states (in a predicate, or spelled out in the spec) needs a case on every side of it that the
+preconditions allow; numeric inputs need zero and more than two values; enums, booleans, error codes and status
+fields need to be told apart.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from functools import lru_cache
+from typing import Any
+
+from polyfax_agent.sandbox import z3_worker
+from polyfax_agent.schemas.errors import PreflightError, ToolchainFault
+from polyfax_agent.storage.sealing import canonical_jcs
+from polyfax_agent.verify_core import predicates
+
+_MAX_GAPS = 10
+_ORDERED = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
+_EQUALITY = {ast.Eq: "==", ast.NotEq: "!="}
+# Which side of equality an operator admits: below (-1), equal (0), above (1).
+_ADMITS = {"<": {-1}, "<=": {-1, 0}, ">": {1}, ">=": {0, 1}, "==": {0}, "!=": {-1, 1}}
+_CALLS = frozenset({"len", "abs", "min", "max", "sum"})
+_TERM = r"(?:input\.)?[A-Za-z_]\w*|\d+"
+_EXPRESSION = rf"(?:{_TERM})(?:\s*[+\-*]\s*(?:{_TERM}))*"
+_SPOKEN = re.compile(rf"(?<![\w.])({_EXPRESSION})\s*(<=|>=|==|!=|≤|≥|<|>)\s*(?=({_EXPRESSION})(?![\w(]|\.\w))")
+
+
+def _fields(types: dict[str, dict[str, str]], record: str, prefix: str = "", depth: int = 0) -> dict[str, str]:
+    """Every scalar field of a record as dotted path -> type, with the optional mark removed."""
+    found: dict[str, str] = {}
+    for name, kind in types.get(record, {}).items():
+        kind = str(kind).removesuffix("?")
+        if kind in types and depth < 3:
+            found.update(_fields(types, kind, f"{prefix}{name}.", depth + 1))
+        else:
+            found[f"{prefix}{name}"] = kind
+    return found
+
+
+def _lookup(value: Any, path: str) -> Any:
+    for part in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _input_only(node: ast.AST) -> bool:
+    """An arithmetic expression over `input` and constants, so a case's input alone decides it."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and child.id != "input" and child.id not in _CALLS:
+            return False
+        if isinstance(child, (ast.GeneratorExp, ast.ListComp, ast.Compare, ast.BoolOp, ast.IfExp)):
+            return False
+        if isinstance(child, ast.Constant) and not isinstance(child.value, (int, float, str)):
+            return False
+    return True
+
+
+def _comparisons(tree: ast.AST) -> list[tuple[str, str, str]]:
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        left = node.left
+        for op, right in zip(node.ops, node.comparators, strict=True):
+            symbol = _ORDERED.get(type(op)) or _EQUALITY.get(type(op))
+            if symbol and _input_only(left) and _input_only(right):
+                found.append((ast.unparse(left), symbol, ast.unparse(right)))
+            left = right
+    return found
+
+
+def _spoken(spec: str, numeric: set[str]) -> list[tuple[str, str, str]]:
+    """Comparisons written out in the spec, such as `used + amount <= limit`, over numeric input fields."""
+    def lift(text: str) -> str | None:
+        def name(match: re.Match[str]) -> str:
+            return f"input.{match.group(1)}"
+
+        lifted = re.sub(r"(?:input\.)?\b([A-Za-z_]\w*)", name, text)
+        return lifted if all(n in numeric for n in re.findall(r"input\.(\w+)", lifted)) else None
+
+    found, position = [], 0
+    while match := _SPOKEN.search(spec, position):
+        position = match.start(3)  # the right side may open the next comparison, as in `1 <= length <= 512`
+        before = spec[:match.start()].rstrip()
+        after = spec[match.end(2):].lstrip()[len(match.group(3)):].lstrip()
+        if before.endswith(("+", "-", "*", "/", "%")) or after.startswith(("/", "%")):
+            continue  # part of a larger expression this cannot read
+        left, right = lift(match.group(1)), lift(match.group(3))
+        if left and right and "input." in left + right:
+            found.append((left, {"≤": "<=", "≥": ">="}.get(match.group(2), match.group(2)), right))
+    return found
+
+
+@lru_cache(maxsize=2048)
+def _satisfiable(declarations: str, script: str) -> bool:
+    try:
+        reply = z3_worker.solve({"op": "check", "declarations": declarations, "smt2": script}, 30)
+    except ToolchainFault:
+        return False  # what cannot be shown possible is not demanded
+    return reply.get("status") != "unsat"
+
+
+class _Domain:
+    """What the preconditions leave reachable."""
+
+    def __init__(self, preconditions: tuple[str, ...], fields: dict[str, str]):
+        self.terms: list[str] = []
+        self.symbols: set[str] = set()
+        self.floats = {f"input_{p}" for p, kind in fields.items() if kind == "float"}
+        for text in preconditions:
+            try:
+                term, used = predicates.to_smt2(text)
+            except PreflightError:
+                continue
+            self.terms.append(term)
+            self.symbols |= used
+
+    def allows(self, query: str) -> bool:
+        """Whether some input meets the preconditions and `query`, a predicate over input."""
+        try:
+            term, used = predicates.to_smt2(query)
+        except PreflightError:
+            return True
+        if not used & self.symbols:
+            return True
+        declarations = "".join(f"(declare-const {s} {'Real' if s in self.floats else 'Int'})"
+                               for s in sorted(used | self.symbols))
+        return _satisfiable(declarations, "".join(f"(assert {t})" for t in [*self.terms, term]))
+
+
+def _bare(text: str) -> str:
+    return text.replace("input.", "")
+
+
+def _comparison_gaps(spec: Any, fields: dict[str, str], inputs: list[dict], domain: _Domain) -> list[str]:
+    numeric = {p for p, kind in fields.items() if kind in ("int", "float")}
+    stated: list[tuple[str, str, str]] = []
+    for text in (*spec.preconditions, *spec.postconditions, *spec.invariants):
+        stated += _comparisons(predicates.parse(text))
+    stated += _spoken(spec.spec, numeric)
+
+    # A top-level precondition comparison rules out the other side of the same pair.
+    admitted: dict[tuple[str, str], set[int]] = {}
+    for text in spec.preconditions:
+        body = predicates.parse(text).body
+        conjuncts = body.values if isinstance(body, ast.BoolOp) and isinstance(body.op, ast.And) else [body]
+        for node in conjuncts:
+            if isinstance(node, ast.Compare) and len(node.ops) == 1:
+                for left, symbol, right in _comparisons(node):
+                    admitted[left, right] = admitted.get((left, right), {-1, 0, 1}) & _ADMITS[symbol]
+                    admitted[right, left] = admitted.get((right, left), {-1, 0, 1}) & {-s for s in _ADMITS[symbol]}
+
+    gaps, seen = [], set()
+    for left, symbol, right in stated:
+        pair = tuple(sorted((left, right)))
+        ordered = symbol in ("<", "<=", ">", ">=")
+        if "input." not in left + right or (pair, ordered) in seen:
+            continue
+        seen.add((pair, ordered))
+        probes = {-1: "<", 0: "==", 1: ">"} if ordered else {0: "==", 1: "!="}
+        covered = {side for side, probe in probes.items() for value in inputs
+                   if predicates.evaluate(f"({left}) {probe} ({right})", value)}
+        if not covered:
+            continue  # not something these inputs can decide, such as a comparison of unrelated types
+        allowed = admitted.get((left, right), {-1, 0, 1})
+        if not ordered:
+            allowed = {0, 1} if allowed == {-1, 0, 1} else {0 if 0 in allowed else 1}
+        for side, probe in probes.items():
+            if side in allowed and side not in covered and domain.allows(f"({left}) {probe} ({right})"):
+                gaps.append(f"a case with {_bare(left)} {probe} {_bare(right)}")
+    return gaps
+
+
+def _input_gaps(fields: dict[str, str], inputs: list[dict], domain: _Domain) -> list[str]:
+    gaps = []
+    for path, kind in fields.items():
+        values = [v for v in (_lookup(value, path) for value in inputs) if v is not None]
+        if kind in ("int", "float"):
+            numbers = {v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)}
+            if 0 not in numbers and domain.allows(f"input.{path} == 0"):
+                gaps.append(f"a case with {path} == 0")
+            if len(numbers) < 3:
+                other = " and ".join(f"input.{path} != {v}" for v in sorted(numbers)) or f"input.{path} == 0"
+                if domain.allows(other):
+                    gaps.append(f"at least 3 different values of {path} (it has {len(numbers)})")
+        elif kind == "bool" or kind.startswith("enum:"):
+            choices = [True, False] if kind == "bool" else kind[5:].split("|")
+            missing = [c for c in choices if c not in values]
+            if missing:
+                gaps.append(f"cases with {path} = {', '.join(canonical_jcs(c) for c in missing)}")
+    return gaps
+
+
+def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], cases: list[dict]) -> list[str]:
+    raised = {c["expect"].get("err") for c in cases}
+    gaps = [f"a case that expects the error {code}" for code in errors if code not in raised]
+    answers = [c["expect"]["ok"] for c in cases if "ok" in c["expect"]]
+    if len(answers) < 2:
+        return gaps
+    for path, kind in outputs.items():
+        if not (kind in ("int", "float", "bool") or kind.startswith("enum:")):
+            continue
+        values = {canonical_jcs(_lookup(a, path)) for a in answers}
+        constant = re.search(rf"\b{re.escape(path)}\b[^.]*\balways\b|\balways\b[^.]*\b{re.escape(path)}\b", spec.spec)
+        if len(values) == 1 and not constant:
+            gaps.append(f"a case where the output {path} is not {next(iter(values))} (if it can only be that, the "
+                        f"spec must say {path} is always {next(iter(values))})")
+    return gaps
+
+
+def coverage_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
+                  errors: tuple[str, ...], cases: list[dict[str, Any]]) -> list[str]:
+    """What the cases of one model-written unit leave untested, each as the thing to add. Empty when complete."""
+    fields = _fields(types, in_type)
+    inputs = [c["input"] for c in cases]
+    domain = _Domain(spec.preconditions, fields)
+    gaps = _comparison_gaps(spec, fields, inputs, domain) + _input_gaps(fields, inputs, domain) \
+        + _output_gaps(spec, _fields(types, out_type), errors, cases)
+    return list(dict.fromkeys(gaps))[:_MAX_GAPS]

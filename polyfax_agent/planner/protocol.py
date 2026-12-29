@@ -57,7 +57,9 @@ requirements that look contradictory exactly as given: a solver decides, not you
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
 min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
-A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). When there
+A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). In a
+postcondition `output` is the successful result itself (output.total, never output.ok.total), and it is only
+judged when the unit succeeds: never write output.err; errors belong in "spec" and are tested by cases. When there
 is nothing to add, leave the list empty. "a == x if c else y" means "(a == x) if c else y"; to compare with a
 conditional value write "a == (x if c else y)".
 For a brownfield patch, "units" are the functions or methods to change or add: "name" is the symbol
@@ -78,10 +80,34 @@ Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
 distinct "nok" cases is refused. Inputs match the input type
-and satisfy the preconditions. Include each limit exactly, one below and one above, and empty collections.
-Every case of a unit has a different input. A unit is a pure function, so one input has exactly one answer.
-Compute every expected output carefully from the spec, step by step, before writing it: a wrong case rejects
-correct code.
+and satisfy the preconditions. Every case of a unit has a different input. A unit is a pure function, so one
+input has exactly one answer. Compute every expected output carefully from the spec, step by step, before
+writing it: a wrong case rejects correct code.
+
+These cases are the only thing that can tell a correct body from one that is off by one: a body is also tested
+by changing one operator or one literal, and some case must then fail. So for every unit, whatever its language:
+- Every comparison, threshold, limit or capacity in the spec or a predicate gets a boundary triple: one case
+  strictly below, one exactly equal (==) and one strictly above, the outer two differing by 1 from the middle
+  one. This holds between two inputs or computed quantities too (requested == available), not only against
+  constants. Leave out only a side the preconditions forbid.
+- Every numeric input field: 0, 1, its smallest and its largest allowed value, unless a precondition excludes
+  it, and at least 3 different values in all.
+- Every declared error code, every enum value and both values of every bool.
+- Outputs that tell the branches apart: every bool, enum and numeric output field takes at least 2 different
+  values across the "ok" outputs; every error, clamp, cap and fallback branch has a case where it applies and
+  one just short of it, with different returned values (0 against 1, one error code against another).
+Empty collections and empty strings where the type allows them. Fewer, pointed cases beat many interior ones.
+"EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
+
+== MODE: ENRICH ==
+A locked test pack was too weak: code passed every case, and still passed them after small deliberate changes.
+Add cases, from the contract alone, that pin its boundaries and branches down. Reply:
+{"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
+"SURVIVING CHANGES" says which kinds of change no existing case noticed. For each unit listed, work through
+every comparison, threshold, clamp and returned literal of its spec and add the boundary triples, zero and
+extreme values, and branch-telling outputs that are not covered yet. Only add cases with inputs that no
+existing case uses; you cannot change or remove one, and the contract stays as it is. Never write an expected
+value that the spec does not imply.
 
 == MODE: TESTS ==
 For a brownfield patch, write acceptance tests that fail before the change and pass after it, with no network
