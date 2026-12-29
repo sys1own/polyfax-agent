@@ -17,6 +17,7 @@ from typing import Any
 
 from polyfax_agent.contracts.cbir_bridge import CbirBridge
 from polyfax_agent.control.deepseek_provider import estimate_tokens
+from polyfax_agent.overlay.workspace import is_env_file
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.errors import PreflightError, SecurityError
 from polyfax_agent.storage.sealing import Tag, seal_bytes
@@ -154,7 +155,8 @@ def repository_files(repo: Path) -> dict[str, str]:
     files: dict[str, str] = {}
     for path in sorted(Path(repo).rglob("*")):
         relative = path.relative_to(repo)
-        if not path.is_file() or path.is_symlink() or any(part in _SKIP_DIRS for part in relative.parts):
+        if not path.is_file() or path.is_symlink() or any(part in _SKIP_DIRS for part in relative.parts) \
+                or is_env_file(path.name):
             continue
         if path.suffix.lower() not in _TEXT | {".json"} or path.stat().st_size > MAX_FILE_BYTES:
             continue

@@ -20,6 +20,13 @@ from polyfax_agent.storage.sealing import Tag, seal_file, seal_jcs
 
 _FICLONE = 0x40049409
 SKIP_DIRS = {".git", "target", "__pycache__", "bin", ".pytest_cache", "node_modules"}
+# The `.env.*` names that by convention hold placeholders, not values. They are copied, and scanned like any file.
+ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+
+def is_env_file(name: str) -> bool:
+    """A local environment file (`.env`, `.env.local`, ...), which is where a developer's credentials live."""
+    return name == ".env" or (name.startswith(".env.") and name not in ENV_TEMPLATES)
 
 
 def clone_file(source: str, destination: str) -> None:
@@ -41,8 +48,8 @@ def clone_tree(source: Path, destination: Path) -> None:
         (destination / relative).mkdir(exist_ok=True)
         for name in files:
             path = Path(current) / name
-            # A .env file holds credentials, so it is never copied into a run directory.
-            if name != ".env" and not path.is_symlink():
+            # An environment file holds credentials, so it is never copied into a run directory.
+            if not is_env_file(name) and not path.is_symlink():
                 clone_file(str(path), str(destination / relative / name))
 
 

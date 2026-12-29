@@ -15,12 +15,12 @@ import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path
 
-from polyfax_agent.overlay.workspace import Runner, clone_tree, tree_digests, write_text
+from polyfax_agent.overlay.workspace import SKIP_DIRS, Runner, clone_tree, tree_digests, write_text
 from polyfax_agent.sandbox.runner import classify_toolchain_fault
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import PreflightError, ToolchainFault
 from polyfax_agent.storage.sealing import Tag, seal_bytes
-from polyfax_agent.verify_core import ast_guard, mutation_audit
+from polyfax_agent.verify_core import ast_guard, leak_scanner, mutation_audit
 
 SUPPORTED = ("rust", "python")
 
@@ -210,8 +210,13 @@ class BrownfieldHarness:
             raise ToolchainFault(result.stderr[-500:], fault, result.argv)
 
     def prepare(self) -> None:
-        """Copy the repository, record its digests and run the legacy suite before anything changes."""
+        """Copy the repository, screen the copy for secrets, then run the legacy suite before anything changes.
+
+        The order matters. The copy leaves `.env` files behind, so a developer's local credentials are no finding;
+        a secret committed to the repository is one, and it halts before any of the repository's code runs."""
         clone_tree(self.repo, self.baseline_dir)
+        leak_scanner.require_clean([f for f in leak_scanner.scan_tree(self.baseline_dir, frozenset(SKIP_DIRS))
+                                    if f.violation == "SECRET_LEAK"])
         self.baseline_digests = tree_digests(self.baseline_dir)
         clone_tree(self.baseline_dir, self.current)
         self.legacy = self.run_tests(self.current)

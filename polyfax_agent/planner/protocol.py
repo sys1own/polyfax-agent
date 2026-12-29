@@ -106,6 +106,10 @@ that were wrongly recorded as simultaneous constraints. Reply:
 Reply with an empty "disjoint_clause_ids" whenever the request requires the listed bounds of one value at once,
 even if that makes it impossible: reporting a real contradiction is correct. Never remove or weaken a
 requirement to make the specification satisfiable.
+"FLAGGED PRECONDITIONS", when given, lists per unit preconditions that admit no input at all. If they are your own
+drafting slip (bounds of alternative cases written as one precondition), give that unit's entry a "preconditions"
+list that is correct, and state every case and its numbers in "spec". If the request itself demands them all of the
+same input, leave that unit out.
 
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:

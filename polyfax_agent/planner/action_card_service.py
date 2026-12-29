@@ -628,10 +628,11 @@ class PlannerService:
             return design  # what could not be repaired is flagged on the card
 
         def structural(candidate: BuildSpec) -> int:
-            return sum(f.stage != 4 for f in audit(candidate, request, coverage=False).findings)
+            return sum(f.stage != 4 for f in audit(candidate, request, coverage=False, drafted=True).findings)
 
         keeps = {u.name for u in design.units} <= {u.name for u in fixed.units}
-        if not keeps or audit(fixed, request, coverage=False).infeasible or structural(fixed) > structural(design) \
+        if not keeps or audit(fixed, request, coverage=False, drafted=True).infeasible \
+                or structural(fixed) > structural(design) \
                 or len(contract_problems(fixed, request)) >= len(problems):
             return design
         return fixed
@@ -679,11 +680,12 @@ class PlannerService:
                 design = redrawn
                 payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
             contract_notes = ""
-            early = audit(design, request, coverage=False)
+            early = audit(design, request, coverage=False, drafted=True)
             if early.infeasible:
                 confirmed = self._confirm_contradiction(payload, design, early)
                 if confirmed is not design:
-                    design, early, cases = confirmed, audit(confirmed, request, coverage=False), []
+                    design, cases = confirmed, []
+                    early = audit(confirmed, request, coverage=False, drafted=True)
             if early.infeasible:
                 wires = _wire_conflicts(design, early)
                 if not wires or round_number == MAX_DRAFT_ROUNDS:
@@ -738,7 +740,7 @@ class PlannerService:
                 **design.model_dump(mode="json"), "test_files": tests,
                 "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})
             carried |= request_numbers(request) & _numbers_of(cases)
-            outcome = audit(design, request)
+            outcome = audit(design, request, drafted=True)
             if outcome.passed or outcome.infeasible:
                 return design, outcome
             now = constant_gaps([(f.code, f.message) for f in outcome.findings])
@@ -771,7 +773,7 @@ class PlannerService:
             return disputed
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
-        return self._state_constants(payload, mode, design, outcome or audit(design, request), stuck)
+        return self._state_constants(payload, mode, design, outcome or audit(design, request, drafted=True), stuck)
 
     def _state_constants(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome,
                          stuck: set[tuple[str, str, str]]) -> tuple[BuildSpec, AuditOutcome]:
@@ -791,35 +793,52 @@ class PlannerService:
         except (ProviderError, BudgetExhausted, PreflightError):
             return design, outcome  # the card shows the gap, as it did
         stated = with_constants_stated(design, redrawn, stuck)
-        return (design, outcome) if stated is design else (stated, audit(stated, request))
+        return (design, outcome) if stated is design else (stated, audit(stated, request, drafted=True))
 
     def _confirm_contradiction(self, payload: dict[str, Any], design: BuildSpec,
                                outcome: AuditOutcome) -> BuildSpec:
         """One bounded check of a contradiction the planner itself encoded from prose.
 
         Returns the same design when the bounds are simultaneous requirements (or the reply is unclear), so the
-        solver's verdict stands. Only clauses the solver flagged can move, and only into unit specs and
-        postconditions; the audit then runs again in full, including the check that no stated number was lost."""
-        flagged = {i for c in outcome.contradictions if c.backend == "Z3_MARCO_MUS" for i in c.clause_ids}
-        if not flagged:
+        solver's verdict stands. Only what the solver flagged can move: a global constraint into unit specs and
+        postconditions, a unit's preconditions by being written again. The audit then runs again in full,
+        including the check that no stated number was lost."""
+        found = [c for c in outcome.contradictions if c.backend == "Z3_MARCO_MUS"]
+        cores = [d for d in (json.loads(c.derivation_jcs) for c in found) if "unit" in d]
+        flagged = {i for c in found for i in c.clause_ids} & {c.id for c in design.constraints}
+        if not flagged and not cores:
             return design
         clauses = [c.model_dump(mode="json") for c in design.constraints if c.id in flagged]
+        bounds: dict[str, list[str]] = {}
+        for core in cores:
+            bounds.setdefault(core["unit"], []).extend(c["predicate"] for c in core["clauses"])
         reply = self._call(payload, "VERIFY_CONTRADICTION", {
-            "REQUEST": payload["request"], "FLAGGED CONSTRAINTS": canonical_jcs(clauses),
+            "REQUEST": payload["request"], "FLAGGED CONSTRAINTS": canonical_jcs(clauses) if clauses else "",
+            "FLAGGED PRECONDITIONS": canonical_jcs(bounds) if bounds else "",
             "DESIGN": self._contract_json(design)})
         named = reply.get("disjoint_clause_ids")
         moved = flagged & {str(i) for i in named} if isinstance(named, list) else set()
         updates = {str(u.get("name")): u for u in reply.get("units") or [] if isinstance(u, dict)}
+        rewritten = {name for name in bounds if isinstance(updates.get(name, {}).get("preconditions"), list)}
         data = design.model_dump(mode="json")
-        changed = [u for u in data["units"] if u["name"] in updates]
-        if not moved or not changed:
+        changed = [u for u in data["units"] if u["name"] in (set(updates) if moved else rewritten)]
+        if not changed:
             return design
         data["constraints"] = [c for c in data["constraints"] if c["id"] not in moved]
         for unit in changed:
             self._apply_revision(data, unit, updates[unit["name"]])
+            if unit["name"] in rewritten:
+                unit["preconditions"], notes = checkable(unit["name"], updates[unit["name"]]["preconditions"])
+                data["assumptions"] += notes
+
         # Every bound that stops being a constraint must still be written down where the builder reads it.
-        restated = numbers_in(" ".join(f"{u['spec']} {' '.join(u['postconditions'])}" for u in changed))
-        if any(not numbers_in(str(c["rhs"])) <= restated for c in clauses if c["id"] in moved):
+        def written(units: list[dict[str, Any]]) -> set[str]:
+            return numbers_in(" ".join(f"{u['spec']} {' '.join(u['preconditions'])} {' '.join(u['postconditions'])}"
+                                       for u in units))
+
+        if any(not numbers_in(str(c["rhs"])) <= written(changed) for c in clauses if c["id"] in moved):
+            return design
+        if any(not numbers_in(" ".join(bounds[u["name"]])) <= written([u]) for u in changed if u["name"] in rewritten):
             return design
         try:
             return BuildSpec.model_validate(data)
@@ -972,6 +991,7 @@ class PlannerService:
         workspace, selected = context.pack(artifacts) if artifacts else ("", {})
         context._screen("request", request)
         payload.update(mode="BROWNFIELD_PATCH" if repo is not None else "GREENFIELD", workspace=workspace,
+                       drafted=True,
                        repo=str(Path(repo).resolve()) if repo is not None else None,
                        ingest={"selected": selected, **slice_report}, examples=examples or [],
                        reference=reference, reference_report=reference_report or {},
@@ -1018,6 +1038,7 @@ class PlannerService:
             raise CardError(409, "this card was already dispatched")
         payload["design"] = design.model_dump(mode="json")
         payload.pop("receipt_digest", None)
+        payload["drafted"] = False  # from here on the design is the user's own statement
         self._save("STALE_EDITED", payload)
         return self._card(payload, "STALE_EDITED")
 
@@ -1058,12 +1079,12 @@ class PlannerService:
         payload["corrections"] = [c for c in payload.get("corrections", [])
                                   if _case_key(c) != _case_key(fix)] + [fix]
         design = BuildSpec.model_validate(data)
-        return self._settle(payload, design, audit(design, payload["request"]))
+        return self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
 
     def reaudit(self, session_id: str) -> ActionCard:
         _, payload = self._load(session_id)
         design = BuildSpec.model_validate(payload["design"])
-        return self._settle(payload, design, audit(design, payload["request"]))
+        return self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
 
     def approve(self, session_id: str, blueprint_digest: str | None, assumptions: str | None,
                 approved_assumption_ids: list[str], budget_cap_usd: float,
@@ -1083,7 +1104,7 @@ class PlannerService:
         missing = sorted(set(assumption_ids(design)) - set(approved_assumption_ids))
         if missing:
             raise CardError(409, f"unapproved assumptions: {', '.join(missing)}")
-        outcome = audit(design, payload["request"])
+        outcome = audit(design, payload["request"], drafted=payload.get("drafted", False))
         if outcome.infeasible:
             raise CardError(422, "the specification is infeasible")
         if not outcome.passed:
@@ -1150,7 +1171,8 @@ class PlannerService:
         existing = [c.model_dump(mode="json") for c in design.cases]
         data = design.model_dump(mode="json")
         cases, notes = list(existing), ""
-        enriched, outcome = design, audit(design, payload["request"])
+        drafted = payload.get("drafted", False)
+        enriched, outcome = design, audit(design, payload["request"], drafted=drafted)
         payload.update(entry_flow="ORACLE_ENRICHMENT", parent=blueprint_digest, enriches_run=run_id,
                        added_case_ids=[])
         for _ in range(MAX_DRAFT_ROUNDS):
@@ -1168,7 +1190,7 @@ class PlannerService:
             accepted, rejected = self._sound(data, cases, candidates, payload["request"])
             cases += accepted
             enriched = BuildSpec.model_validate({**data, "cases": cases})
-            outcome = audit(enriched, payload["request"])
+            outcome = audit(enriched, payload["request"], drafted=drafted)
             added = {c["unit"] for c in cases[len(existing):]}
             if outcome.passed and set(weak) <= added:
                 break
@@ -1237,7 +1259,7 @@ class PlannerService:
             except PreflightError as exc:
                 notes, revised = str(exc), None
                 continue
-            outcome = audit(revised, "")
+            outcome = audit(revised, "", drafted=True)
             if outcome.passed or outcome.infeasible:
                 break
             notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings)[:1500]

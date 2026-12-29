@@ -8,7 +8,7 @@ import secrets
 import shlex
 import sys
 import webbrowser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import click
@@ -99,8 +99,17 @@ def _hidden_cases(path: str | None) -> list[dict[str, Any]]:
     return cases
 
 
+def _test_path(destination: str) -> str:
+    """A test is written into the copied repository, so its destination has to stay inside it."""
+    path = PurePosixPath(destination)
+    if not path.parts or path.is_absolute() or ".." in path.parts or ".git" in path.parts or "\\" in destination:
+        raise PreflightError(f"acceptance test destination must be a relative path inside the repository: "
+                             f"{destination!r}")
+    return path.as_posix()
+
+
 def _acceptance(specs: tuple[str, ...]) -> list[dict[str, str]]:
-    found = []
+    found: list[dict[str, str]] = []
     for spec in specs:
         destination, _, source = spec.partition("=")
         source = source or destination
@@ -108,6 +117,9 @@ def _acceptance(specs: tuple[str, ...]) -> list[dict[str, str]]:
             raise PreflightError(f"acceptance test not found: {source}")
         if destination == source:
             destination = f"tests/{Path(source).name}"
+        destination = _test_path(destination)
+        if any(test["path"] == destination for test in found):
+            raise PreflightError(f"two acceptance tests would be written to {destination}")
         found.append({"path": destination, "content": Path(source).read_text(encoding="utf-8"),
                       "authority": "HUMAN_SUPPLIED"})
     return found
@@ -119,6 +131,37 @@ def _load_design(path: str) -> BuildSpec:
     except ValidationError as exc:
         first = exc.errors()[0]
         raise PreflightError(f"{path} is not a polyfax.design.v1 document: {first['loc']}: {first['msg']}") from exc
+
+
+def _with_inputs(design: BuildSpec, acceptance: tuple[str, ...], examples: str | None) -> BuildSpec:
+    """The design with `--acceptance-test` and `--examples` added to it, as locked inputs of the same card.
+
+    A flag the build would not check is refused: a repository patch is judged by test files and a new build by
+    cases, so the other kind would be accepted and then ignored."""
+    tests, cases = _acceptance(acceptance), _examples(examples)
+    if tests and design.mode == "GREENFIELD":
+        raise PreflightError("--acceptance-test applies to a repository patch; a new build is checked by cases "
+                             "(--examples)")
+    if cases and design.mode != "GREENFIELD":
+        raise PreflightError("--examples applies to a new build; a repository patch is checked by --acceptance-test")
+    if not (tests or cases):
+        return design
+    taken = {PurePosixPath(t.path).as_posix() for t in design.test_files}
+    for test in tests:
+        if test["path"] in taken:
+            raise PreflightError(f"--acceptance-test: the design already has a test file at {test['path']}")
+    known = {c.case_id for c in design.cases}
+    for case in cases:
+        if case["case_id"] in known:
+            raise PreflightError(f"--examples: the design already has a case {case['case_id']}")
+    data = design.model_dump(mode="json")
+    data["test_files"] += tests
+    data["cases"] += cases
+    try:
+        return BuildSpec.model_validate(data)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        raise PreflightError(f"--examples does not fit the design: {first['loc']}: {first['msg']}") from exc
 
 
 def _show_card(card: ActionCard, as_json: bool) -> None:
@@ -266,6 +309,9 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 def plan(context: Context, request, session, answer, edit_file, corrections, dropped, design_file, files, repo,
          examples, acceptance, as_json, planner_model, planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
+    if session and (examples or acceptance):
+        raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
+                               "not with --session")
     context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
     if (corrections or dropped) and (not session or answer or edit_file):
@@ -288,7 +334,8 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
     elif session:
         card = planner.card(session)
     elif design_file:
-        card = planner.import_design(_load_design(design_file), request or "", "INTERACTIVE_PLANNER")
+        card = planner.import_design(_with_inputs(_load_design(design_file), acceptance, examples), request or "",
+                                     "INTERACTIVE_PLANNER")
     elif request:
         card = planner.draft(request, files=[Path(f) for f in files], repo=Path(repo) if repo else None,
                              examples=_examples(examples), acceptance=_acceptance(acceptance))
@@ -328,6 +375,9 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
         approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, as_json, planner_model,
         planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
+    if session and (examples or acceptance):
+        raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
+                               "not with --session")
     context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
     hidden = _hidden_cases(hidden_cases)
@@ -340,7 +390,7 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
     if session:
         card = planner.card(session)
     elif design_file:
-        card = planner.import_design(_load_design(design_file), request or "")
+        card = planner.import_design(_with_inputs(_load_design(design_file), acceptance, examples), request or "")
     elif request:
         card = planner.draft(request, "DIRECT_TO_BUILDER", files=[Path(f) for f in files],
                              repo=Path(repo) if repo else None, examples=_examples(examples),

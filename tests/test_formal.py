@@ -8,6 +8,7 @@ import shutil
 import pytest
 from support import case, run_build
 
+from polyfax_agent.consistency import autospec_gate
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.verify_core import formal
@@ -97,3 +98,11 @@ def test_a_nonlinear_kernel_certifies_below_tier_1(tmp_path):
 def test_a_linear_kernel_certifies_at_tier_1(tmp_path):
     result = built(tmp_path, op("mul", const(3), A), 60)
     assert (int(result.exit_code), result.tcb_tier) == (0, "TIER_1_FORMAL_CHECKED"), result.message
+
+
+@needs
+def test_a_build_that_got_past_stage_3_still_does_not_certify_unsatisfiable_preconditions(tmp_path, monkeypatch):
+    monkeypatch.setattr(autospec_gate, "_precondition_contradictions", lambda *args: None)
+    result = built(tmp_path, A, 20, ("input.a >= 10", "input.a <= 5"))
+    assert int(result.exit_code) == 1 and result.verdict == "INCONCLUSIVE_UNVERIFIED", result.message
+    assert result.gates["nonvac"] is False and result.tcb_tier != "TIER_1_FORMAL_CHECKED"

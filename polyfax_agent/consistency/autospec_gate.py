@@ -6,6 +6,7 @@ and the check that a certified contradiction rests on constants the user actuall
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
-from polyfax_agent.verify_core import predicates, schema_prover
+from polyfax_agent.verify_core import formal, predicates, schema_prover
 
 BLUS_PER_MODULE = 3
 COVERAGE_GAP = "BOUNDARY_GAP"
@@ -162,6 +163,60 @@ def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> N
             outcome.fail(3, "CONFLICTING_DEPENDENCY_VERSIONS", str(exc))
 
 
+def _conjuncts(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+        return [part for value in node.values for part in _conjuncts(value)]
+    return [node]
+
+
+def _precondition_contradictions(design: BuildSpec, workspace: Workspace | None, request: str, drafted: bool,
+                                 outcome: AuditOutcome) -> None:
+    """A unit whose preconditions admit no input has no behaviour to build or check.
+
+    Each conjunct is a clause, so the minimal unsatisfiable core names exactly the bounds that collide. What
+    linear arithmetic cannot express (text, records, a product of two inputs) is left out, which only admits
+    more inputs. A repository patch declares no types: its quantities are taken as reals, so a core found
+    there holds for integers as well."""
+    stated = numbers_in(request)
+    for spec in design.units:
+        clauses: list[tuple[str, str]] = []  # (clause id, conjunct)
+        for index, text in enumerate(spec.preconditions, 1):
+            try:
+                parts = _conjuncts(predicates.parse(text).body)
+            except PreflightError:
+                continue  # stage 4 reports it
+            for part, node in enumerate(parts, 1):
+                suffix = f".{part}" if len(parts) > 1 else ""
+                clauses.append((f"{spec.name}.pre{index}{suffix}", ast.unparse(node)))
+        if not clauses:
+            continue
+        if workspace is not None:
+            sorts = formal.input_sorts(workspace, workspace.units[spec.name])
+        else:
+            sorts = {f"input_{node.attr}": "Real" for _, text in clauses for node in ast.walk(predicates.parse(text))
+                     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                     and node.value.id == "input"}
+        lowered = {identifier: (term, text) for identifier, text in clauses
+                   if (term := formal.lower_linear(text, sorts)) is not None}
+        if not lowered:
+            continue
+        declarations = formal.declarations(sorts)
+        solved = z3_worker.solve({
+            "op": "muses", "declarations": declarations, "limit": 8,
+            "clauses": [{"id": identifier, "smt2": term} for identifier, (term, _) in lowered.items()]}, 60)
+        for mus in solved.get("muses", []):
+            constants = {n for identifier in mus for n in numbers_in(lowered[identifier][1]) if Fraction(n) > 1}
+            invented = sorted(constants - stated)
+            if drafted and invented:
+                outcome.fail(3, "CONTRADICTORY_PRECONDITIONS",
+                             f"unit {spec.name}: no input satisfies {[lowered[i][1] for i in mus]}, and the request "
+                             f"never states {invented}; correct or drop these preconditions")
+                continue
+            outcome.contradictions.append(Contradiction("Z3_MARCO_MUS", tuple(mus), canonical_jcs({
+                "unit": spec.name, "declarations": declarations,
+                "clauses": [{"id": i, "predicate": lowered[i][1], "smt2": lowered[i][0]} for i in mus]})))
+
+
 def _distinct_cases(name: str, found: list[dict[str, Any]],
                     outcome: AuditOutcome) -> tuple[list[dict[str, Any]], list[str]]:
     """A unit is a pure function, so one input has one answer. Returns (distinct cases, notes on exact repeats).
@@ -298,9 +353,12 @@ def _output_mutants(output: Any) -> list[Any]:
     return mutants
 
 
-def audit(design: BuildSpec, request: str = "", *, coverage: bool = True) -> AuditOutcome:
+def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False) -> AuditOutcome:
     """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
-    is already locked is re-audited by the builder on the terms it was approved on."""
+    is already locked is re-audited by the builder on the terms it was approved on.
+
+    `drafted` says the planner wrote the design from prose: a contradiction between preconditions that rests on
+    numbers the request never states is then a drafting error to correct, not a result to certify."""
     outcome = AuditOutcome()
     _contradictions(design, request, outcome)
     greenfield = design.mode == "GREENFIELD"
@@ -330,6 +388,8 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True) -> Aud
         if not design.test_files:
             outcome.fail(4, "VACUOUS_ORACLE", "a brownfield change needs at least one acceptance test file")
 
+    if workspace is not None or (not greenfield and design.units and not cycle):
+        _precondition_contradictions(design, workspace, request, drafted, outcome)
     if workspace is not None:
         _oracle_adequacy(design, workspace, outcome, coverage)
 
