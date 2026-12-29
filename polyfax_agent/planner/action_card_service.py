@@ -571,6 +571,13 @@ def _redraw_notes(notes: str, names: list[str], cases: list[dict], held: set[str
     return "\n".join(said)
 
 
+def _decided(payload: dict[str, Any], flag: dict[str, Any], action: str) -> None:
+    """What the approver did about one check, kept so the dispatched card can show it."""
+    entry = {"flag_id": flag["id"], "case_id": flag.get("case_id"), "message": str(flag.get("message", ""))[:600],
+             "action": action}
+    payload["decisions"] = [d for d in payload.get("decisions", []) if d["flag_id"] != flag["id"]] + [entry]
+
+
 def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dict]:
     """A redraft that writes the same input again gets the approver's answer for it, not the model's."""
     by_key = {_case_key(c): c for c in corrections}
@@ -1191,6 +1198,7 @@ class PlannerService:
         payload["witnesses"] = witnesses(design, payload.get("witnesses"))
         payload["review"] = {}
         payload["repair_notes"] = []
+        payload["decisions"] = []
         if not outcome.passed:
             return
         cases = [c.model_dump(mode="json") for c in design.cases if c.case_id in set(planned)]
@@ -1336,7 +1344,8 @@ class PlannerService:
         live = state not in ("STALE_EDITED", "DRAFTING")
         previews = {}
         new = set(payload.get("added_case_ids", [])) if payload["entry_flow"] == "ORACLE_ENRICHMENT" else set()
-        checks = {"flags": payload.get("flags", []), "notes": payload.get("notes", [])} if live else {}
+        checks = {"flags": payload.get("flags", []), "notes": payload.get("notes", []),
+                  "resolved": payload.get("decisions", [])} if live else {}
         flagged = {f.get("case_id") for f in checks.get("flags", [])}
         for unit in design.units:
             found = [c for c in design.cases if c.unit == unit.name]
@@ -1479,6 +1488,7 @@ class PlannerService:
         was_disputed = any(
             f.get("code") == DISPUTED and f.get("case_id") == case_id
             for f in payload.get("flags", []))
+        asked = next((f for f in payload.get("flags", []) if f.get("case_id") == case_id), None)
         fix = {"unit": case["unit"], "input_jcs": case["input_jcs"], "drop": drop}
         if drop:
             data["cases"] = [c for c in data["cases"] if c["case_id"] != case_id]
@@ -1505,6 +1515,9 @@ class PlannerService:
                 payload["resolved_disputes"] = resolved
         payload["corrections"] = [c for c in payload.get("corrections", [])
                                   if _case_key(c) != _case_key(fix)] + [fix]
+        if asked:
+            taken = not drop and asked.get("other_expect") == fix.get("expect_jcs")
+            _decided(payload, asked, "REMOVED" if drop else "SECOND_ANSWER" if taken else "CORRECTED")
         design = BuildSpec.model_validate(data)
         return self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
 
@@ -1573,6 +1586,8 @@ class PlannerService:
                     if key not in seen_res:
                         seen_res.add(key)
                         resolutions.append({"unit": key[0], "input": key[1], "expect": case_obj.expect_jcs})
+        for flag in flags:
+            _decided(payload, flag, "ACCEPTED")
         self._save("LOCKED_DISPATCHED", payload)
         return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval,
                         tuple(resolutions))

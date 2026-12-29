@@ -22,7 +22,16 @@ from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, Mome
 from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
 from polyfax_agent.overlay.brownfield import BrownfieldHarness
-from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes, refutation, unit_source
+from polyfax_agent.overlay.wave_harness import (
+    Failure,
+    Harness,
+    WaveOutcome,
+    case_passes,
+    compact,
+    failure_line,
+    refutation,
+    unit_source,
+)
 from polyfax_agent.overlay.workspace import (
     Runner,
     UnitCode,
@@ -48,6 +57,47 @@ from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_file, seal_jc
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain.discovery import inventory, require_languages
 from polyfax_agent.verify_core import dual_falsifier, formal, frozen, gates, leak_scanner, mutation_audit
+
+MAX_REPEATS = 2  # refuted bodies returned in a row before repair stops
+
+
+def _repeat_note(body: str, item: dict[str, Any] | None) -> str:
+    """What makes the next prompt differ after a repeat: which body was refused and what has to change."""
+    note = ("REJECTED UNRUN: your last reply is the same code, after normalising names and layout, as a body "
+            "already refuted. Do not return it again.")
+    if item:
+        note += (f" For input {compact(item['input'])} it gave {compact(item['observed'])} and "
+                 f"{compact(item['expect'])} is required: change the logic that decides this. If the contract itself "
+                 "requires what it gave, keep that behaviour and write it with a different structure instead. Never "
+                 "special-case an input.")
+    return f"{note} The refused body begins: {body[:400]}"
+
+
+SECOND_BODY = ("A contradiction is accepted only after a second, different body has been refuted. Implement the "
+               "contract again with a different structure (other control flow, decomposition or order of computation "
+               "where the contract allows it). Follow the contract exactly and never special-case an input.")
+
+
+Witnesses = dict[tuple[str, str, str], dict[str, Any]]  # (refuted body, case, what came back) -> the refutation
+
+
+def _witness(body_hash: str, item: dict[str, Any]) -> tuple[str, str, str]:
+    return body_hash, item["case_id"], canonical_jcs(compact(item["observed"], 2000))
+
+
+def _refuted_bodies(witnesses: Witnesses) -> int:
+    """How many different bodies the locked cases have refuted. One body failing many cases is still one."""
+    return len({key[0] for key in witnesses})
+
+
+def _refutation_list(witnesses: Witnesses) -> str:
+    lines: dict[str, int] = {}
+    for w in witnesses.values():
+        line = (f"- case {w['case_id']}: input {compact(w['input'])} expected {compact(w['expect'])} "
+                f"observed {compact(w['observed'])}")
+        lines[line] = lines.get(line, 0) + 1
+    listed = "\n".join(line + (f" ({count} different bodies)" if count > 1 else "") for line, count in lines.items())
+    return f"{_refuted_bodies(witnesses)} different bod(ies) refuted so far:\n{listed}" if listed else ""
 
 
 class _Halt(Exception):
@@ -403,6 +453,7 @@ class BuilderOrchestrator:
             competing_behaviors_jcs=canonical_jcs(list(escalation.behaviors)),
             minimal_repro_trace=escalation.trace, preserved_wave_root_0x0e=tree_root(harness.current))
         self.emit("escalation", unit=escalation.unit, ambiguous=escalation.ambiguous,
+                  witness_kind=escalation.witness_kind,
                   behaviors=list(escalation.behaviors), wave=wave_id)
         raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, "AIRGAP_ESCALATION",
                     escalation.ambiguous, certificate, 0x27)
@@ -418,6 +469,28 @@ class BuilderOrchestrator:
         guidance: dict[str, str] = {}
         refuted: dict[str, Failure] = {}
         pivots = wave_repairs = 0
+        repeats: dict[str, int] = {}  # consecutive replies that were already refuted
+        repeat_notes: dict[str, str] = {}
+        sent: dict[str, tuple[str, str, str]] = {}  # the last prompt sent for each unit
+        witnesses: dict[str, Witnesses] = {n: {} for n in names}
+        consulted: dict[str, int] = {}  # how many refuted bodies the architect had seen when last asked
+
+        def body_of(name: str) -> str:
+            return codes[name].body if name in codes else ""
+
+        def consult(name: str) -> None:
+            consulted[name] = _refuted_bodies(witnesses[name])
+            guidance[name] = self._consult(synthesizer, ws.units[name], failures.get(name, ""), body_of(name),
+                                           witnesses[name], wave_id, harness)
+
+        def last_look(name: str) -> None:
+            """Before repair is given up: does what has been refuted by now show a contradiction?"""
+            if _refuted_bodies(witnesses[name]) >= 2 and consulted.get(name, 0) < _refuted_bodies(witnesses[name]):
+                consult(name)
+
+        def prompt(name: str) -> tuple[str, str, str]:
+            return synthesizer.prompt_key(ws.units[name], failure=repeat_notes.get(name, "") + failures.get(name, ""),
+                                          previous=body_of(name), guidance=guidance.get(name, ""))
         todo = [n for n in names if ws.units[n].lane == "LLM_BLU_NARROW" and n not in codes]
         while True:
             for name in list(todo):
@@ -427,11 +500,21 @@ class BuilderOrchestrator:
                 self._record_prefix(compiler)
                 self.emit("unit", unit=name, wave=wave_id, attempt=attempts[name], lane=unit.lane)
                 if attempts[name] >= self.config.max_unit_repairs and name in failures and not guidance.get(name):
-                    guidance[name] = synthesizer.analyse(unit, failures[name],
-                                                         codes[name].body if name in codes else "")
+                    consult(name)
+                # At temperature 0 the same prompt buys the same reply, so it is never sent twice running.
+                key = prompt(name)
+                if key == sent.get(name):
+                    if not guidance.get(name):
+                        consult(name)
+                        key = prompt(name)
+                    if key == sent.get(name):
+                        last_look(name)
+                        self._exhausted(name, "nothing new to say since the last attempt, so the same prompt was "
+                                        f"not sent again. {failures.get(name, '')}", refuted.get(name), stalled=True)
+                sent[name] = key
                 code, reply = synthesizer.compile(
-                    unit, failure=failures.get(name, ""), guidance=guidance.get(name, ""),
-                    previous=codes[name].body if name in codes else "")
+                    unit, failure=repeat_notes.get(name, "") + failures.get(name, ""),
+                    guidance=guidance.get(name, ""), previous=body_of(name))
                 if reply and "escalation" in reply:
                     spec_text = " ".join([unit.spec, *[a.statement for a in self.design.assumptions]])
                     escalation = parse_escalation(reply, name, unit.uid, spec_text)
@@ -444,18 +527,31 @@ class BuilderOrchestrator:
                 else:
                     digest = normalized_ast_hash(unit.language, code.body)
                     if self.ledger.blocks(unit.uid, digest, self._dependencies(harness, name)):
-                        self.emit("rung0_block", unit=name)
+                        repeats[name] = repeats.get(name, 0) + 1
+                        self.emit("rung0_block", unit=name, repeat=repeats[name])
                         self._progress("RUNG0_DUPLICATE", waves=total_waves)
                         self.stall.assess(Mode.LOCAL_REPAIR.value, self.progress, rung0_blocked=True)
-                        repeat = " You repeated a body that was already refuted; change the logic."
-                        if repeat not in failures.setdefault(name, ""):
-                            failures[name] += repeat
+                        seen = list(witnesses[name].values())
+                        repeat_notes[name] = _repeat_note(code.body, seen[-1] if seen else None) + "\n"
+                        if repeats[name] >= MAX_REPEATS:
+                            last_look(name)
+                            detail = (f"{repeats[name]} refuted bodies were returned in a row, so repair stopped. "
+                                      f"{failures.get(name, '')}")
+                            last = refuted.get(name)
+                            if last is not None and last.route.cert_tag == 0x22:
+                                self._mismatch(name, last.slice)
+                            self._exhausted(name, detail, last, stalled=True)
+                        if not guidance.get(name):
+                            consult(name)
                     else:
+                        repeats.pop(name, None)
+                        repeat_notes.pop(name, None)
                         codes[name] = code
                         todo.remove(name)
                         continue
                 wave_repairs += 1
                 if attempts[name] > self.config.max_unit_repairs or wave_repairs > self.config.max_wave_repairs:
+                    last_look(name)
                     last = refuted.get(name)
                     if last is not None and last.route.cert_tag == 0x22:
                         self._mismatch(name, last.slice)
@@ -464,7 +560,7 @@ class BuilderOrchestrator:
                 continue
             outcome = harness.verify_wave(names, codes, self._witness_pool(), fuzz_seeds=self.config.fuzz_seeds)
             self.emit("gates", wave=wave_id, stages_passed=outcome.stages_passed, ok=outcome.ok,
-                      detail="" if outcome.ok else outcome.failure.slice[:300])
+                      detail=failure_line(outcome))
             self.result.mutation.update({n: asdict(r) for n, r in outcome.mutation.items()})
             if outcome.ok:
                 outcome.wave_root = harness.commit(outcome, codes)
@@ -474,6 +570,10 @@ class BuilderOrchestrator:
                 return outcome
             failure = outcome.failure
             refuted.update({n: failure for n in failure.unit_names})
+            for item in outcome.refuted:
+                if item["unit"] in witnesses and item["case_id"] and item["unit"] in codes:
+                    refuted_hash = normalized_ast_hash(ws.units[item["unit"]].language, codes[item["unit"]].body)
+                    witnesses[item["unit"]].setdefault(_witness(refuted_hash, item), item)
             self._pool(outcome.witnesses)
             if failure.route.fault_class == "ORACLE_INADEQUACY":
                 self.candidates.update({n: {"spec": self.spec_digests[n], "suite": self._suite(n),
@@ -500,21 +600,58 @@ class BuilderOrchestrator:
             if structural or tier >= 1 or exhausted:
                 pivots += 1
                 if pivots > self.config.max_pivots:
+                    last_look(name)
                     if structural_cert:
                         self._mismatch(name, failures[name])
                     self._exhausted(name, failures[name], failure, stalled=tier >= 1 and not exhausted)
                 belief = self.belief.observe(True)
                 self.mode(Mode.PRIMAL_ARCH_PIVOT, unit=name, pivot=pivots, p_impossible=round(belief, 3),
                           niche=self.archive.select(pivoting=True))
-                compiler.new_epoch(self.ledger.directives(unit.uid))
+                compiler.new_epoch(self.ledger.directives(unit.uid, self._dependencies(harness, name)))
                 self.result.epochs = compiler.epoch
                 self.stall.new_epoch()
-                guidance[name] = synthesizer.analyse(unit, failures[name], codes[name].body)
+                consult(name)
                 attempts[name] = 0
                 wave_repairs = 0
             else:
                 self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempts[name] + 1)
             todo = [name]
+
+    def _consult(self, synthesizer: Synthesizer, unit, failure: str, previous: str,
+                 witnesses: Witnesses, wave_id: int, harness: Harness) -> str:
+        """Ask the architect. A contradiction halts the build, but only when the host's own record bears it out:
+        two different bodies refuted on this unit, and every case named among the refuted ones. Returns the guidance
+        otherwise."""
+        analysis = synthesizer.analyse(unit, failure, previous, _refutation_list(witnesses))
+        if not analysis.contradiction:
+            return analysis.guidance
+        observed = {w["case_id"] for w in witnesses.values()}
+        refused = ""
+        if _refuted_bodies(witnesses) < 2:
+            refused = f"the locked cases have refuted {_refuted_bodies(witnesses)} body, and two are needed"
+        elif not analysis.case_ids or not set(analysis.case_ids) <= observed:
+            refused = "it does not name cases that were observed to fail on this unit"
+        elif len(analysis.case_ids) < 2 and not analysis.clause:
+            refused = "it names one case and no clause of the contract that the case contradicts"
+        if refused:
+            self.emit("escalation_refused", unit=unit.name, reason=refused)
+            if _refuted_bodies(witnesses) < 2:
+                return f"{analysis.guidance}\n{SECOND_BODY}".strip()
+            return analysis.guidance or (f"The claim of a contradiction was not accepted: {refused}. Implement the "
+                                         "contract so that the refuted cases pass.")
+        cited = [w for w in witnesses.values() if w["case_id"] in analysis.case_ids]
+        first = {w["case_id"]: w for w in reversed(cited)}
+        parties = [f"case{'s' if len(analysis.case_ids) > 1 else ''} {', '.join(analysis.case_ids)}"]
+        if analysis.clause:
+            parties.append(f"the contract clause \"{analysis.clause.rstrip('. ')}\"")
+        statement = f"{' and '.join(parties)} cannot all be satisfied. {analysis.why}"[:700]
+        behaviors = tuple(f"case {c}: input {compact(first[c]['input'], 60)} expects "
+                          f"{compact(first[c]['expect'], 60)}" for c in analysis.case_ids)[:4]
+        trace = "; ".join(f"{c} input={compact(first[c]['input'], 90)} observed={compact(first[c]['observed'], 60)}"
+                          for c in analysis.case_ids)[:600]
+        self._escalate(Escalation(unit.name, unit.uid, "CONTRACT_CONFLICT", statement, behaviors, trace),
+                       wave_id, harness)
+        raise AssertionError("an escalation always halts")
 
     def _route(self, failure: Failure, harness: Harness, outcome: WaveOutcome) -> None:
         """Faults that must never enter the repair loop."""
@@ -538,8 +675,10 @@ class BuilderOrchestrator:
                         certificate, 0x24)
 
     def _dependencies(self, harness: Harness, name: str) -> str:
+        """What a refutation of this unit depended on: its callees, its specification and its locked cases. Once a
+        revision changes any of them, a body refused before is judged again."""
         bodies = [[c, harness.code[c].body if c in harness.code else ""] for c in harness.ws.units[name].callees]
-        return seal_jcs(Tag.CERT_CANONICAL_MEP, bodies)
+        return seal_jcs(Tag.CERT_CANONICAL_MEP, [bodies, self.spec_digests[name], self._suite(name)])
 
     def _bug_certificate(self, failure: Failure, names: list[str]) -> cert.LocalUnitImplBugCertificate:
         stage = failure.stage if failure.stage in ("STAGE_1", "STAGE_3", "STAGE_4", "STAGE_5") else "STAGE_5"
@@ -549,8 +688,6 @@ class BuilderOrchestrator:
             compiler_or_test_slice=failure.slice[:1600])
 
     def _exhausted(self, name: str, detail: str, failure: Failure | None, *, stalled: bool = False) -> None:
-        self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY, unit=name)
-        self.stall.dual_audit_done = True
         failure = failure or Failure("STAGE_1", None, (name,), detail)
         exit_code = PolyfaxExitCode.STALLED_OR_ESCALATION_HALT if stalled \
             else PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED
@@ -558,7 +695,6 @@ class BuilderOrchestrator:
                     f"{name}: repair exhausted: {detail[:600]}", self._bug_certificate(failure, [name]), 0x21)
 
     def _mismatch(self, name: str, detail: str) -> None:
-        self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY, unit=name)
         unit = next(u for u in self.design.units if u.name == name)
         parity = "schema_violation" in detail
         certificate = cert.BoundaryArchMismatchCertificate(
@@ -648,19 +784,32 @@ class BuilderOrchestrator:
         spec_text = " ".join([unit.spec, *[a.statement for a in self.design.assumptions]])
         attempt_history: list[dict[str, Any]] = []
         last_failure: Failure | None = None
+        refused = {normalized_ast_hash(unit.language, previous.body)}
+        repeats, repeat_note = 0, ""
+        sent: tuple[str, str, str] | None = None
+        witnesses: Witnesses = {}
 
         for attempt in range(1, self.config.max_unit_repairs + 1):
             self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt)
-            escalated = attempt == self.config.max_unit_repairs
+            request = {"failure": repeat_note + failure, "previous": previous.body}
+            # The architect is asked on the last attempt, after a repeat, and whenever nothing else has changed.
+            escalated = attempt == self.config.max_unit_repairs or bool(repeats) \
+                or synthesizer.prompt_key(unit, **request) == sent
             guidance = ""
             if escalated:
                 history_note = "; ".join(
                     f"attempt {h['attempt']} ({h['role']}): {h['category']} [{h['stage']}]: {h['detail'][:160]}"
                     for h in attempt_history)
                 analyse_failure = f"{failure}\nPRIOR ATTEMPTS: {history_note}" if history_note else failure
-                guidance = synthesizer.analyse(unit, analyse_failure, previous.body)
+                guidance = self._consult(synthesizer, unit, analyse_failure, previous.body, witnesses, wave_id,
+                                         harness)
             role = "role2_translator" if guidance else "role3_compiler"
-            code, reply = synthesizer.compile(unit, failure=failure, previous=previous.body, guidance=guidance)
+            key = synthesizer.prompt_key(unit, **request, guidance=guidance)
+            if key == sent:
+                break
+            sent = key
+            code, reply = synthesizer.compile(unit, failure=repeat_note + failure, previous=previous.body,
+                                              guidance=guidance)
 
             # Never silently discard an escalated role2_translator reply that returned no body_code.
             if code is None and reply and "escalation" in reply:
@@ -687,11 +836,23 @@ class BuilderOrchestrator:
                 failure = f"{initial_failure}\nPrevious repair attempt failed: {reason}."
                 continue
 
+            digest = normalized_ast_hash(unit.language, code.body)
+            if digest in refused:
+                repeats += 1
+                self.emit("rung0_block", unit=name, repeat=repeats)
+                attempt_history.append({"attempt": attempt, "role": role, "stage": "RUNG0",
+                                        "category": "repeated_body", "detail": "the body was already refuted"})
+                if repeats >= MAX_REPEATS:
+                    break
+                repeat_note = _repeat_note(code.body, None) + "\n"
+                continue
+            refused.add(digest)
+            repeats, repeat_note = 0, ""
+
             outcome = harness.verify_wave([name], {name: code}, self._witness_pool(),
                                           fuzz_seeds=self.config.fuzz_seeds)
             self.emit("gates", wave=wave_id, phase="dual_audit", unit=name, attempt=attempt,
-                      stages_passed=outcome.stages_passed, ok=outcome.ok,
-                      detail="" if outcome.ok else outcome.failure.slice[:300])
+                      stages_passed=outcome.stages_passed, ok=outcome.ok, detail=failure_line(outcome))
             if outcome.ok:
                 self.emit("repair_attempt", unit=name, phase="dual_audit", attempt=attempt, role=role,
                           stage="OK", category="ok", ok=True, detail="verified")
@@ -702,7 +863,11 @@ class BuilderOrchestrator:
 
             last_failure = outcome.failure
             category = self._classify_repair_failure(outcome.failure, has_declared_errors=bool(unit.errors))
-            snippet = (outcome.failure.counterexample or outcome.failure.slice)[:220]
+            snippet = failure_line(outcome)
+            for item in outcome.refuted:
+                if item["case_id"]:
+                    witnesses.setdefault(_witness(digest, item), item)
+            previous = code
             entry = {"attempt": attempt, "role": role, "stage": outcome.failure.stage, "category": category,
                      "detail": snippet}
             attempt_history.append(entry)
@@ -863,11 +1028,24 @@ class BuilderOrchestrator:
         replies: dict[str, dict] = {}
         failure = ""
         guidance = ""
+        sent: tuple[str, str] | None = None
         self.emit("plan", waves=[[u.name for u in self.design.units]],
                   units={u.name: {"lane": "LLM_BLU_NARROW", "language": u.language} for u in self.design.units})
         for attempt in range(1, self.config.max_unit_repairs + 2):
             self._check_halt()
             self.mode(Mode.KAHN_WAVE_SYNTH if attempt == 1 else Mode.LOCAL_REPAIR, attempt=attempt)
+            if attempt > 1 and (failure, guidance) == sent:
+                if not guidance:  # ask the architect for something new to say before giving up
+                    first = next(iter(grouped.values()))[0]
+                    guidance = synthesizer.analyse(
+                        _PathUnit(self.uids[first.name], first.name, first.language), failure[-900:], "").guidance
+                if (failure, guidance) == sent:
+                    raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, "STALLED_CIRCUIT_BREAKER",
+                                "the repair prompt would repeat the last one, so it was not sent again: "
+                                f"{failure[-500:]}",
+                                self._bug_certificate(Failure("STAGE_4", None, tuple(self.uids), failure[-1500:]),
+                                                      list(self.uids)), 0x21)
+            sent = (failure, guidance)
             for path, units in grouped.items():
                 if path in replies and failure and not any(u.name in failure or path in failure for u in units):
                     continue
@@ -910,7 +1088,7 @@ class BuilderOrchestrator:
             if attempt == self.config.max_unit_repairs:
                 first = next(iter(grouped.values()))[0]
                 guidance = synthesizer.analyse(
-                    _PathUnit(self.uids[first.name], first.name, first.language), failure[-900:], "")
+                    _PathUnit(self.uids[first.name], first.name, first.language), failure[-900:], "").guidance
         identity = harness.untouched_identity()
         leak_scanner.require_clean([f for p in harness.target_files() if (harness.current / p).is_file()
                                     for f in leak_scanner.scan_text((harness.current / p).read_text(), p)

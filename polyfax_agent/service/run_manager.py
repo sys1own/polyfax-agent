@@ -46,7 +46,7 @@ def describe(event: dict[str, Any]) -> str:
     if kind == "gates":
         if event.get("ok"):
             return f"Wave {event['wave']}: all overlay gates passed"
-        return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:220]}"
+        return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:700]}"
     if kind == "wave_commit":
         return f"Wave {event['wave']} committed: {', '.join(event['units'])} (root {event['wave_root'][:12]})"
     if kind == "wave_recheck":
@@ -65,8 +65,13 @@ def describe(event: dict[str, Any]) -> str:
         return f"Dual critic skipped for {event['unit']}: {event['reason']}"
     if kind == "repair_attempt":
         outcome = "verified" if event.get("ok") else f"{event.get('category', 'failed')} [{event.get('stage', '')}]"
-        detail = f" - {event['detail'][:180]}" if not event.get("ok") and event.get("detail") else ""
+        detail = f" - {event['detail'][:700]}" if not event.get("ok") and event.get("detail") else ""
         return f"Repair {event['unit']} attempt {event['attempt']} ({event.get('role', '')}): {outcome}{detail}"
+    if kind == "escalation_refused":
+        return f"Builder did not accept a claimed contradiction in {event['unit']}: {event['reason']}"
+    if kind == "escalation" and event.get("witness_kind") == "CONTRACT_CONFLICT":
+        return (f"Builder stopped: locked requirements of {event['unit']} contradict each other: "
+                f"{event['ambiguous'][:700]}")
     if kind == "escalation":
         return f"Builder stopped on an undecided behaviour in {event['unit']}: {event['ambiguous'][:220]}"
     if kind == "baseline":

@@ -60,6 +60,7 @@ class WaveOutcome:
     witnesses: tuple[DualFalsifierWitness, ...] = ()
     stages_passed: int = 0
     wave_root: str = ""
+    refuted: tuple[dict[str, Any], ...] = ()  # every locked case Stage 4 found wrong, not only the first
 
     @property
     def ok(self) -> bool:
@@ -70,6 +71,44 @@ def case_passes(reply: dict[str, Any], expect: dict[str, Any]) -> bool:
     if "ok" in expect:
         return "ok" in reply and values_equal(drop_nulls(reply["ok"]), drop_nulls(expect["ok"]))
     return reply.get("err") == expect["err"]
+
+
+def compact(value: Any, limit: int = 160) -> str:
+    """One value on one line. A long list or string is shortened inside, so what follows it is never lost."""
+    def short(item: Any) -> Any:
+        if isinstance(item, str):
+            return item if len(item) <= 48 else f"{item[:40]}..({len(item)} chars)"
+        if isinstance(item, list):
+            if len(item) <= 16:
+                return [short(x) for x in item]
+            return [*(short(x) for x in item[:8]), f"..{len(item) - 12} more..", *(short(x) for x in item[-4:])]
+        if isinstance(item, dict):
+            return {key: short(x) for key, x in item.items()}
+        return item
+
+    text = json.dumps(short(value), ensure_ascii=False, separators=(",", ":"))
+    return text if len(text) <= limit else f"{text[:limit * 2 // 3]}..{text[-limit // 3:]}"
+
+
+def case_line(item: dict[str, Any]) -> str:
+    """The log's account of one refuted case: the unit, the input, what was expected and what came back."""
+    return (f"unit {item['unit']}, case {item['case_id']}: input {compact(item['input'])} "
+            f"expected {compact(item['expect'])} observed {compact(item['observed'])}")
+
+
+def failure_line(outcome: WaveOutcome) -> str:
+    """A failed wave in one bounded line. Only the text of a failure with no case is cut from the end."""
+    if outcome.failure is None:
+        return ""
+    if outcome.failure.stage == "STAGE_4" and outcome.refuted:
+        more = len(outcome.refuted) - 1
+        return case_line(outcome.refuted[0]) + (f" (and {more} more case(s))" if more else "")
+    found = re.match(r"(?s)counterexample input=(.*?) observed=(.*?) violates=(.*)", outcome.failure.slice)
+    if found:
+        value, observed, rest = found.groups()
+        return (f"unit {', '.join(outcome.failure.unit_names)}: input {value[:200]} observed {observed[:200]} "
+                f"violates {rest[:160]}")
+    return outcome.failure.slice[:300]
 
 
 def _wire_violation_guidance(observed: str, unit: Unit | None = None) -> str:
@@ -221,14 +260,20 @@ class Harness:
         # Stage 4: wave-local locked cases.
         local = self.cases_for(names)
         replies = self.runner.run_cases(ws, self.staging, local)
+        wrong = []
         for case, reply in zip(local, replies, strict=True):
             post = self.specs[case["unit"]].postconditions
             bad_post = "ok" in reply and not all(predicates.evaluate(p, case["input"], reply["ok"]) for p in post)
             if not case_passes(reply, case["expect"]) or bad_post:
-                detail = describe(case, reply, unit=ws.units[case["unit"]])
-                return self._fail(outcome, "STAGE_4", (case["unit"],), detail,
-                                  counterexample=detail, sentinel_reached="sentinel" in reply,
-                                  interface_parity=0.0 if "schema_violation" in reply else 1.0)
+                wrong.append((case, reply))
+        if wrong:
+            outcome.refuted = tuple({"unit": c["unit"], "case_id": c.get("case_id", ""), "input": c["input"],
+                                     "expect": c["expect"], "observed": r} for c, r in wrong)
+            case, reply = wrong[0]
+            detail = describe(case, reply, unit=ws.units[case["unit"]])
+            return self._fail(outcome, "STAGE_4", (case["unit"],), detail,
+                              counterexample=detail, sentinel_reached="sentinel" in reply,
+                              interface_parity=0.0 if "schema_violation" in reply else 1.0)
         # Every unit of the wave is measured before any is refused, so one repair of the pack can cover them all.
         weak: list[tuple[str, mutation_audit.MutationReport]] = []
         for name in names:

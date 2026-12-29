@@ -71,7 +71,9 @@ class RefutationLedger:
             (self.run_id, uid, ast_hash, dependency_hash, structural_wall))
         return bool(rows)
 
-    def directives(self, uid: str, limit: int = 3) -> list[str]:
-        rows = self.db.query("SELECT directive FROM refutation_ledger WHERE run_id=? AND uid=? LIMIT ?",
-                             (self.run_id, uid, limit))
+    def directives(self, uid: str, dependency_hash: str, limit: int = 3) -> list[str]:
+        """Lessons learned against the same dependencies; one from a replaced contract would mislead."""
+        rows = self.db.query(
+            "SELECT directive FROM refutation_ledger WHERE run_id=? AND uid=? AND dependency_hash=? LIMIT ?",
+            (self.run_id, uid, dependency_hash, limit))
         return [r["directive"] for r in rows]

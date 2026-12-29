@@ -248,7 +248,8 @@ and no new packages. Reply: {"test_files": [{"path": "tests/test_<name>.py" or "
 "content": "<file text>"}]}
 
 == MODE: REVISE ==
-The builder stopped on an undecided behaviour and the user has answered. Reply:
+The builder stopped on an undecided behaviour, or on locked requirements that no implementation can satisfy
+together, and the user has answered. Reply:
 {"units": [{"name": name, "spec": "<the full new spec with the decision, without any wording that it is
 undecided>", "postconditions": [..]}], "cases": [new CASES entries for those units, covering the decision],
  "assumptions": [{"category": .., "statement": ..}]}

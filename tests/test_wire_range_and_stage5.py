@@ -261,6 +261,15 @@ def _sum_design(*, with_overflow_err: bool = True) -> BuildSpec:
 RUST_NAIVE_SUM = """let total = input.a.checked_add(input.b).ok_or("E_OVERFLOW")?;
 Ok(Total { total })"""
 
+
+
+def naive_again(number: int) -> str:
+    """The same wrong behaviour in different code: a repeat of the very same body is refused unrun."""
+    return f"""let extra = {number} - {number};
+let total = input.a.checked_add(input.b + extra).ok_or("E_OVERFLOW")?;
+Ok(Total {{ total }})"""
+
+
 RUST_SAFE_SUM = """let sum = (input.a as i128) + (input.b as i128);
 if sum < (WIRE_INT_MIN as i128) || sum > (WIRE_INT_MAX as i128) {
     return Err("E_OVERFLOW");
@@ -287,7 +296,7 @@ def test_stage5_escalation_retries_empty_translator_reply_and_certifies(tmp_path
     # Stage-5 repair: attempt 1 naive -> fails, attempt 2 naive -> fails,
     # attempt 3: architect -> translator returns ESCALATION_REPLY, then bounded retry returns RUST_SAFE_SUM!
     transport = ScriptedTransport(
-        compile={"add_pair": [body(RUST_NAIVE_SUM), body(RUST_NAIVE_SUM), body(RUST_NAIVE_SUM),
+        compile={"add_pair": [body(RUST_NAIVE_SUM), body(naive_again(1)), body(naive_again(2)),
                               ESCALATION_REPLY, body(RUST_SAFE_SUM)]},
         falsify={"add_pair": {"inputs": [{"a": WIRE_INT_MAX, "b": WIRE_INT_MAX}]}},
         analyse={"add_pair": {"diagnosis": "i64::checked_add allows 2^54-2 which exceeds WIRE_INT_MAX.",
@@ -313,7 +322,7 @@ def test_stage5_repeated_schema_violation_attributes_0x22_and_logs_per_attempt_d
     with per-attempt failure breakdown rather than blindly blaming LOCAL_UNIT_IMPL_BUG (0x21)."""
     design = _sum_design(with_overflow_err=True)
     transport = ScriptedTransport(
-        compile={"add_pair": [body(RUST_NAIVE_SUM), body(RUST_NAIVE_SUM), body(RUST_NAIVE_SUM), body(RUST_NAIVE_SUM)]},
+        compile={"add_pair": [body(RUST_NAIVE_SUM), body(naive_again(1)), body(naive_again(2)), body(naive_again(3))]},
         falsify={"add_pair": {"inputs": [{"a": WIRE_INT_MAX, "b": WIRE_INT_MAX}]}},
         analyse={"add_pair": {"diagnosis": "still naive", "approach": "keep trying"}},
     )

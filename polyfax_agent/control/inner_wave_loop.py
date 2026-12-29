@@ -27,6 +27,16 @@ class Escalation:
     trace: str
 
 
+@dataclass(frozen=True)
+class Analysis:
+    """The architect's reply: a plan to repair, or the claim that no implementation can satisfy what is locked."""
+    guidance: str = ""
+    case_ids: tuple[str, ...] = ()
+    clause: str = ""
+    why: str = ""
+    contradiction: bool = False
+
+
 def parse_escalation(reply: dict[str, Any], unit_name: str, uid: str, spec_text: str) -> Escalation | None:
     """Accept an escalation only when the specification itself says something is undecided."""
     body = reply.get("escalation")
@@ -48,13 +58,23 @@ class Synthesizer:
         return self.provider.call(role, self.compiler.prefix, self.compiler.task(header, details), label=label,
                                   max_tokens=max_tokens, prefix_digest=self.compiler.prefix_digest)
 
+    def _compile_request(self, unit: Unit, failure: str, previous: str, guidance: str
+                         ) -> tuple[str, str, dict[str, str]]:
+        header = f"MODE: COMPILE\nTARGET uid={unit.uid} name={unit.name} language={unit.language}"
+        role = "role2_translator" if guidance else "role3_compiler"
+        return role, header, {"ARCHITECT GUIDANCE": guidance, "PREVIOUS FAILURE": failure, "PREVIOUS BODY": previous}
+
+    def prompt_key(self, unit: Unit, *, failure: str = "", previous: str = "", guidance: str = ""
+                   ) -> tuple[str, str, str]:
+        """Everything that decides what `compile` would send, after clipping: two equal keys are the same prompt."""
+        role, header, details = self._compile_request(unit, failure, previous, guidance)
+        return role, self.compiler.prefix_digest, self.compiler.task(header, details)
+
     def compile(self, unit: Unit, *, failure: str = "", previous: str = "", guidance: str = ""
                 ) -> tuple[UnitCode | None, dict[str, Any] | None]:
         """(code, raw reply). Code is None when the reply is unusable or an escalation."""
-        header = f"MODE: COMPILE\nTARGET uid={unit.uid} name={unit.name} language={unit.language}"
-        role = "role2_translator" if guidance else "role3_compiler"
-        reply = self._call(role, header, {"ARCHITECT GUIDANCE": guidance, "PREVIOUS FAILURE": failure,
-                                          "PREVIOUS BODY": previous}, unit.name)
+        role, header, details = self._compile_request(unit, failure, previous, guidance)
+        reply = self._call(role, header, details, unit.name)
         if not reply or not isinstance(reply.get("body_code"), str) or not reply["body_code"].strip():
             return None, reply
         imports = reply.get("extra_std_imports") or []
@@ -70,13 +90,19 @@ class Synthesizer:
                                   f"{block}\nCURRENT FILE {path}:\n{source[:9000]}", label=path,
                                   prefix_digest=self.compiler.prefix_digest)
 
-    def analyse(self, unit: Unit, failure: str, previous: str) -> str:
-        """Role 1: root cause and approach, never code."""
+    def analyse(self, unit: Unit, failure: str, previous: str, refutations: str = "") -> Analysis:
+        """Role 1: root cause and approach, or a contradiction among what was refuted. Never code."""
         reply = self._call("role1_architect", f"ANALYSE\nTARGET uid={unit.uid} name={unit.name}",
-                           {"FAILURE": failure, "PREVIOUS BODY": previous}, f"analyse:{unit.name}", 6144)
+                           {"REFUTATIONS": refutations, "FAILURE": failure, "PREVIOUS BODY": previous},
+                           f"analyse:{unit.name}", 6144)
         if not reply:
-            return ""
-        return f"{reply.get('diagnosis', '')}\n{reply.get('approach', '')}".strip()[:1500]
+            return Analysis()
+        guidance = f"{reply.get('diagnosis', '')}\n{reply.get('approach', '')}".strip()[:1500]
+        if str(reply.get("decision", "")).strip().upper() != "ESCALATE_CONTRADICTION":
+            return Analysis(guidance)
+        named = reply.get("case_ids")
+        return Analysis(guidance, tuple(dict.fromkeys(str(c) for c in named)) if isinstance(named, list) else (),
+                        str(reply.get("contract_clause") or "")[:300], str(reply.get("why") or "")[:300], True)
 
     def falsify(self, unit: Unit) -> list[Any] | None:
         """Role 4: blind to every implementation, its inputs are judged only by the host."""

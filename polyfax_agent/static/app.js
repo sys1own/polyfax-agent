@@ -730,6 +730,8 @@
   }
 
   // An acceptance belongs to the card it was given on: a redraft or a correction has a new digest.
+  const DECISIONS = { ACCEPTED: "Accepted as is", SECOND_ANSWER: "Used second answer", REMOVED: "Removed", CORRECTED: "Corrected by hand" };
+
   const checkKey = (c, f) => `${c.blueprint_digest}:${f.id}`;
 
   // What the card asks the approver to decide. Approval stays off until each one is accepted or gone.
@@ -811,7 +813,11 @@
       const approve = node.querySelector("#approve-run");
       if (approve) approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
     };
-    if (flags.length) node.append(fold("checks", `Checks to decide (${flags.length})`, flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true));
+    // Once dispatched nothing is left to decide: what was chosen for each check is shown instead.
+    const resolved = [...((c.checks && c.checks.resolved) || [])];
+    if (locked) for (const f of flags) if (!resolved.some((d) => d.flag_id === f.id)) resolved.push({ flag_id: f.id, message: f.message, action: "ACCEPTED" });
+    if (flags.length && !locked) node.append(fold("checks", `Checks to decide (${flags.length})`, flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true));
+    if (resolved.length) node.append(fold("resolved", `Resolved checks (${resolved.length})`, resolved.map((d) => el("div", "check-row", badge(DECISIONS[d.action] || d.action, "ok"), el("p", "", d.message))), false));
     for (const note of (c.checks && c.checks.notes) || []) node.append(el("p", "notice", note));
 
     const dirty = () => {

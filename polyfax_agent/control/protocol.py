@@ -113,8 +113,12 @@ Build a result with Out out; out.field = value; return out; throw PolyError("E_C
 Call a listed callee as callee(value). extra_std_imports are header names such as "algorithm" or "set".
 
 == ARCHITECT AND TRANSLATOR TASKS ==
-When the task says ANALYSE, do not write code. Reply {"diagnosis": "<root cause, one or two sentences>",
-"approach": "<the algorithm to use, as short numbered steps>"}.
+When the task says ANALYSE, do not write code. Reply {"decision": "REPAIR_PLAN", "diagnosis": "<root cause,
+one or two sentences>", "approach": "<the algorithm to use, as short numbered steps, unlike any refuted body>"}.
+Only when REFUTATIONS counts two or more different bodies and no implementation that follows the contract can
+satisfy them all (two cases contradict each other, or a case contradicts the contract), reply instead {"decision":
+"ESCALATE_CONTRADICTION", "case_ids": [ids from REFUTATIONS], "contract_clause": "<the contract sentence a case
+contradicts, or empty>", "why": "<one or two sentences>"}. An ordinary bug is never a contradiction.
 When FAILURE is a SCHEMA_VIOLATION (int out of wire range or non-finite float), remember that JCS safe integers
 are strictly [-9007199254740991, 9007199254740991] (narrower than 64-bit i64/int64_t/int64 or Python int) and
 floats must be finite: diagnose the exact arithmetic/parsing boundary, specify how to guard it in wider math
