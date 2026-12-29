@@ -392,6 +392,14 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
             assumptions_digest=body.assumptions_digest, approved_assumption_ids=body.approved_assumption_ids,
             budget_cap_usd=body.budget_cap_usd, resume_run_id=body.resume_run_id)
 
+    @app.post("/api/v1/runs/{run_id}/stop")
+    def stop_run(run_id: str):
+        return studio.runs.stop_run(run_id)
+
+    @app.post("/api/v1/runs/{run_id}/pause")
+    def pause_run(run_id: str):
+        return studio.runs.pause_run(run_id)
+
     base = "/api/v1/projects/{project_id}/runs/{run_id}"
 
     @app.get(base)

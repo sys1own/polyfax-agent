@@ -26,10 +26,12 @@ from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.storage.manifest import verify_manifest
 from polyfax_agent.storage.sealing import Tag, seal_jcs
+from polyfax_agent.storage.state_db import RUN_FAILED
 
 _PROJECT_ID = re.compile(r"^p_[0-9a-f]{10}$")
 _RUN_ID = re.compile(r"^run_[0-9a-f]{12}$")
 _MAX_VIEW_BYTES = 400_000
+FINAL_EXITS = (0, 2, 6)
 DOCUMENTS = {"dossier": "BUILD_DOSSIER.md", "spec": "ARCHITECTURE_SPEC.md", "progress": "PROGRESS_LOG.md"}
 
 # Gate pips shown to a person, each mapped to the wave harness stage that has to pass for it to light.
@@ -43,6 +45,8 @@ GATES = (
 
 
 def verdict_group(exit_code: int | None, verdict: str, certificate_tag: int = 0) -> str:
+    if verdict == RUN_FAILED:
+        return "FAILED"
     if exit_code is None:
         return "DRAFT"
     if exit_code == 0:
@@ -160,7 +164,12 @@ class ProjectStore:
         record = self._certificate(project_id, run_id) if run_id else None
         group = verdict_group(record["exit_code"], record["verdict"], record["certificate_tag"]) if record \
             else "DRAFT"
-        if record is None and meta.get("session_id"):
+        status = self.checkpoint_status(project_id, run_id) if run_id else None
+        if status == RUN_FAILED and not (record and record["exit_code"] in FINAL_EXITS):
+            group = "FAILED"
+        elif record is None and status == "RUNNING":  # overlaid with RUNNING while a worker still has it
+            group = "INTERRUPTED"
+        elif record is None and meta.get("session_id"):
             stored = self.project(project_id).planner_db().load_session(meta["session_id"])
             state = stored[0] if stored else ""
             group = {"REFUSED": "REFUSED", "NEEDS_CLARIFICATION": "AWAITING ANSWER"}.get(
@@ -215,9 +224,22 @@ class ProjectStore:
         except (PolyfaxError, OSError, ValueError, KeyError, TypeError) as exc:
             return str(exc) or type(exc).__name__
         record = self._certificate(project_id, run_id)
-        if record and record.get("exit_code") in (0, 2, 6):
+        if record and record.get("exit_code") in FINAL_EXITS:
             return "the run claims a final verdict but carries no seal"
         return None
+
+    def checkpoint_status(self, project_id: str, run_id: str) -> str | None:
+        found = self.project(project_id).state_db().load_checkpoint(run_id, legacy_ok=True)
+        return found["status"] if found else None
+
+    def project_of(self, run_id: str) -> str:
+        """The project that holds a run, for the routes that name only the run."""
+        if _RUN_ID.match(run_id or ""):
+            for directory in self.root.iterdir():
+                if _PROJECT_ID.match(directory.name) and (directory / "project.json").is_file() \
+                        and run_id in self.meta(directory.name)["runs"]:
+                    return directory.name
+        raise ServiceError(404, "unknown run")
 
     def require_intact(self, project_id: str, run_id: str) -> None:
         problem = self.seal_problem(project_id, run_id)
@@ -259,9 +281,14 @@ class ProjectStore:
         rows = state.query("SELECT wave_id, uid FROM wave_states WHERE run_id=? ORDER BY wave_id", (run_id,))
         exit_code = record["exit_code"] if record else None
         verdict = record["verdict"] if record else "RUNNING"
+        message = summary.get("message", "")
+        failed = checkpoint.get("status") == RUN_FAILED and not sealed and exit_code not in FINAL_EXITS
+        if failed:
+            exit_code, verdict = int(PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR), RUN_FAILED
+            message = checkpoint["payload"].get("error", "")
         return {
             "run_id": run_id, "tampered": False, "exit_code": exit_code, "verdict": verdict, "sealed": sealed,
-            "group": verdict_group(exit_code, verdict, tag) if record else "RUNNING",
+            "group": verdict_group(exit_code, verdict, tag) if record or failed else "RUNNING",
             "certificate_tag": tag, "certificates": certificates,
             "certificate_digest_0x0c": seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build) if build else None,
             "calls": summary.get("calls", []),
@@ -272,12 +299,13 @@ class ProjectStore:
             "wave_root_0x0e": checkpoint.get("wave_root_0x0e", ""),
             "blueprint_digest_0x07": checkpoint.get("blueprint_digest", ""),
             "committed_units": len(rows),
-            "resumable": bool(record) and exit_code not in (0, 2, 6) and verdict != "OPERATOR_STOPPED"
-            and checkpoint.get("checkpoint_digest", "") is not None,
+            # A failed build can be resumed once the builder got far enough to store its design.
+            "resumable": bool(record or (failed and design)) and exit_code not in FINAL_EXITS
+            and verdict != "OPERATOR_STOPPED" and checkpoint.get("checkpoint_digest", "") is not None,
             "design": {key: design.get(key)
                        for key in ("title", "mode", "summary", "units", "assumptions", "constraints")},
             "units": summary.get("units", []), "waves": summary.get("waves", []),
-            "mutation": summary.get("mutation", {}), "message": summary.get("message", ""),
+            "mutation": summary.get("mutation", {}), "message": message,
             "spent_usd": self.spent(project_id, run_id),
         }
 

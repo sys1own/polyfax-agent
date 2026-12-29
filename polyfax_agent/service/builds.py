@@ -17,6 +17,7 @@ from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.planner.action_card_service import Approval, PlannerService, card_blueprint_digest
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
+from polyfax_agent.storage.state_db import RUN_FAILED
 
 
 def run_approved(project: service.Project, approval: Approval, *, run_id: str, session_id: str,
@@ -39,6 +40,19 @@ def run_approved(project: service.Project, approval: Approval, *, run_id: str, s
                              halt_requested=halt_requested, cancel_event=cancel_event)
     finalize(run_dir, result, project.state_db(), session_id)
     return result
+
+
+def record_failure(project: service.Project, approval: Approval, run_id: str, cap: float, error: str) -> None:
+    """Persist that a build died outside the orchestrator's own verdicts. A sealed run keeps the verdict it has."""
+    if (project.run_dir(run_id) / "run_manifest.json").is_file():
+        return
+    state = project.state_db()
+    found = state.load_checkpoint(run_id) or {}  # a tampered row raises here and is left as evidence
+    state.save_checkpoint(
+        run_id, status=RUN_FAILED, blueprint_digest=found.get("blueprint_digest", approval.locked.blueprint_digest),
+        completed_waves=found.get("completed_wave_ids", []), verified_uids=found.get("verified_uids", []),
+        wave_root=found.get("wave_root_0x0e", ""), budget_cap_usd=found.get("budget_cap_usd", cap),
+        payload={**found.get("payload", {}), "error": error})
 
 
 def certify_infeasible(project: service.Project, design: BuildSpec, request: str, session_id: str,

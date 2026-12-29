@@ -16,6 +16,7 @@ from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.storage.manifest import MANIFEST_NAME, verify_manifest
 from polyfax_agent.storage.sealing import Tag, seal_file
+from polyfax_agent.storage.toolpaths import search_path
 from polyfax_agent.verify_core import leak_scanner
 
 
@@ -42,9 +43,9 @@ def _scan(texts: dict[str, str]) -> None:
 
 
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
-    if not shutil.which("git"):
+    if not shutil.which("git", path=search_path()):
         raise PreflightError("git is required for patch export")
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1",
+    env = {"PATH": search_path(), "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_AUTHOR_NAME": "polyfax", "GIT_AUTHOR_EMAIL": "polyfax@localhost",
            "GIT_COMMITTER_NAME": "polyfax", "GIT_COMMITTER_EMAIL": "polyfax@localhost"}
     return subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd,

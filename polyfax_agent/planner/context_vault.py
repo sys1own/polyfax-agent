@@ -34,7 +34,7 @@ _CLONE_PATH = re.compile(rf"[^\s`'\"()\[\]]*{CLONE_PREFIX}[A-Za-z0-9_]+(?:/src/[
 _KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
 _TOKENS = re.compile(r"\((\d+) tokens / \d+ budget")
 _SYMBOLS = re.compile(r"\*\*Symbols:\*\* (\d+)")
-INSTALL_HINT = ("context-bundler is not installed. Install it with `cargo install --git "
+INSTALL_HINT = ("context-bundler is not installed. Run `polyfax setup-tools`, or `cargo install --git "
                 "https://github.com/sys1own/context-bundler context-bundler`, or point "
                 "POLYFAX_CONTEXT_BUNDLER_BIN at the binary.")
 

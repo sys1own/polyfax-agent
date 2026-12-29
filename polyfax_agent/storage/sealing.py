@@ -18,6 +18,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from polyfax_agent.schemas.errors import IntegrityError, ToolchainFault
+from polyfax_agent.storage.toolpaths import install_env, search_path
 
 
 class Tag(IntEnum):
@@ -68,25 +69,47 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _REPO_ROOT = _PACKAGE_ROOT.parent
 
 
+def _source_target() -> Path:
+    return _REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+
+
 def _source_build() -> Path | None:
     """In a source checkout, (re)build the engine when it is missing or older than its sources."""
     crate = _REPO_ROOT / "crates" / "polyfax-ir"
     if not (crate / "Cargo.toml").is_file():
         return None
-    target = _REPO_ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+    target = _source_target()
     binary = target / "release" / "polyfax-ir"
     sources = [crate / "Cargo.toml", *(crate / "src").glob("*.rs")]
     if not binary.is_file() or binary.stat().st_mtime < max(p.stat().st_mtime for p in sources):
-        if shutil.which("cargo") is None:
+        cargo = shutil.which("cargo", path=search_path())
+        if cargo is None:
             raise ToolchainFault("cargo is required to build polyfax-ir", argv=("cargo",))
         build = subprocess.run(
-            ["cargo", "build", "--release", "-p", "polyfax-ir", "--target-dir", str(target)],
-            cwd=_REPO_ROOT, capture_output=True, text=True,
+            [cargo, "build", "--release", "-p", "polyfax-ir", "--target-dir", str(target)],
+            cwd=_REPO_ROOT, capture_output=True, text=True, env=install_env(),
         )
         if build.returncode != 0:
             raise ToolchainFault(f"building polyfax-ir failed: {build.stderr[-800:]}", "LINKER_SYSTEM_LIB")
         os.utime(binary)
     return binary
+
+
+def find_ir_binary() -> str | None:
+    """The engine `ir_binary` would start from, found without building anything."""
+    override = os.environ.get(IR_BIN_ENV)
+    if override:
+        return override if Path(override).is_file() else None
+    for path in (_PACKAGE_ROOT / "_bin" / "polyfax-ir", _source_target() / "release" / "polyfax-ir"):
+        if path.is_file():
+            return str(path)
+    return shutil.which("polyfax-ir", path=search_path())
+
+
+def build_ir_binary() -> str | None:
+    """Build the engine from a source checkout. None when this installation carries no sources."""
+    built = _source_build()
+    return str(built) if built else None
 
 
 def ir_binary() -> str:
@@ -102,7 +125,7 @@ def ir_binary() -> str:
     built = _source_build()
     if built:
         return str(built)
-    found = shutil.which("polyfax-ir")
+    found = shutil.which("polyfax-ir", path=search_path())
     if found:
         return found
     raise ToolchainFault("polyfax-ir binary not found", argv=("polyfax-ir",))

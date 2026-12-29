@@ -32,13 +32,20 @@ from test_web_api_and_sse import (
     quota_transport,
 )
 
+from polyfax_agent.control import deepseek_provider
 from polyfax_agent.control.deepseek_provider import DeepSeekTransport, Provider
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import BudgetGovernor
 from polyfax_agent.planner.action_card_service import PlannerService
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
-from polyfax_agent.schemas.errors import CallCancelled, IntegrityError, PreflightError, SecurityError
+from polyfax_agent.schemas.errors import (
+    CallCancelled,
+    IntegrityError,
+    PreflightError,
+    ProviderError,
+    SecurityError,
+)
 from polyfax_agent.storage.manifest import verify_manifest, write_manifest
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.verify_core import frozen, leak_scanner, mutation_audit
@@ -702,3 +709,31 @@ def test_a_certified_contradiction_shows_clauses_and_planner_billing(tmp_path):
     evidence = client.get(f"{runs}/evidence").json()
     assert {row["role"] for row in evidence["ledger"]} == {"planner"}
     assert client.get(f"{runs}/audit").status_code == 200
+
+
+# ---- a model call is bounded and retried -----------------------------------------------------------------------
+
+def test_keep_alives_cannot_hold_a_call_open_past_its_deadline(monkeypatch):
+    monkeypatch.setattr(deepseek_provider, "ATTEMPTS", 1)
+    stream = _Stream([b": keep-alive\n\n"] * 200, 0.02)
+    transport, _ = _deepseek(stream)
+    transport.deadline = 0.3
+    began = time.monotonic()
+    with pytest.raises(ProviderError, match="no complete reply within 0 seconds"):
+        transport.complete({"model": "m"})
+    assert time.monotonic() - began < 2 and stream.closed.is_set()
+
+
+def test_a_dropped_connection_is_retried_and_the_next_reply_used(monkeypatch):
+    replies = [None, _sse({"choices": [{"delta": {"content": "{}"}, "finish_reason": "stop"}]},
+                          {"choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 1}})]
+
+    def handle(request):
+        reply = replies.pop(0)
+        if reply is None:
+            raise httpx.RemoteProtocolError("server disconnected")
+        return httpx.Response(200, content=b"".join(reply))
+
+    transport = DeepSeekTransport("https://model.invalid", api_key="dummy")
+    transport._client = httpx.Client(base_url="https://model.invalid", transport=httpx.MockTransport(handle))
+    assert transport.complete({"model": "m"}).text == "{}" and not replies

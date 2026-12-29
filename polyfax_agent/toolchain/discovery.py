@@ -14,6 +14,7 @@ from typing import Any
 from polyfax_agent.sandbox.runner import build_scrubbed_env, detect_backend, detect_rustup_home
 from polyfax_agent.schemas.errors import ToolchainFault
 from polyfax_agent.storage.sealing import Tag, seal_jcs
+from polyfax_agent.storage.toolpaths import search_path
 
 VERSION_ARGS = {"go": ("version",)}
 BINARIES = (
@@ -37,12 +38,17 @@ TYPE_STRIPPING_HINT = "Node >= 22.6 required for --experimental-strip-types"
 PROBE_TIMEOUT_SECONDS = 5
 
 
+def find_binary(name: str) -> str | None:
+    """A program on PATH or in one of the usual install directories."""
+    return shutil.which(name, path=search_path())
+
+
 def upstream_binary(name: str) -> str | None:
-    """context-builder / context-bundler: env override first, then PATH."""
+    """context-builder / context-bundler: env override first, then `find_binary`."""
     override = os.environ.get(UPSTREAM_ENV[name])
     if override:
         return override if Path(override).is_file() else None
-    return shutil.which(name)
+    return find_binary(name)
 
 
 def _version(path: str, name: str) -> str:
@@ -69,22 +75,25 @@ def _strips_types(node: str) -> bool:
 def language_blocker(language: str) -> tuple[str, str] | None:
     """(binary, reason) when this host cannot build and run a language, else None."""
     for binary in REQUIRED[language]:
-        if not shutil.which(binary):
+        if not find_binary(binary):
             return binary, f"{language} requires {binary}"
     if language == "typescript":
-        node = shutil.which("node")
+        node = find_binary("node")
         if not _strips_types(node):
             return "node", f"typescript is unavailable: {TYPE_STRIPPING_HINT} (found {_version(node, 'node')})"
     return None
 
 
+def _located() -> tuple[tuple[str, str], ...]:
+    found = [(name, find_binary(name)) for name in BINARIES]
+    found += [(name, upstream_binary(name)) for name in UPSTREAM_ENV]
+    return tuple((name, path) for name, path in found if path)
+
+
 @cache
-def _discover() -> dict[str, Any]:
-    tools = {name: _version(path, name) for name in BINARIES if (path := shutil.which(name))}
-    for name in UPSTREAM_ENV:
-        path = upstream_binary(name)
-        if path:
-            tools[name] = _version(path, name)
+def _discover(located: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+    """Probed once per set of binaries, so a tool installed while the server runs is picked up."""
+    tools = {name: _version(path, name) for name, path in located}
     modules = [m for m in PY_MODULES if importlib.util.find_spec(m) is not None]
     backend, network = detect_backend()
     blocked = {language: found[1] for language in sorted(REQUIRED) if (found := language_blocker(language))}
@@ -102,7 +111,7 @@ def _discover() -> dict[str, Any]:
 
 
 def inventory() -> dict[str, Any]:
-    body = _discover()
+    body = _discover(_located())
     return {**body, "digest_0x18": seal_jcs(Tag.POLYFAX_TOOLCHAIN_FINGERPRINT, body)}
 
 

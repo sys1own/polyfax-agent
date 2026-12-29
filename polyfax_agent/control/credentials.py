@@ -7,6 +7,7 @@ Order of preference: a key entered in the workspace for this session, then the s
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -61,6 +62,14 @@ def process_key() -> tuple[str, str]:
         if value:
             return value, "env"
     return (_dotenv_key, "dotenv") if _dotenv_key else ("", "none")
+
+
+def redact(text: str, *keys: str) -> str:
+    """Error text reaches the chat, the logs and the project databases, so no key material may stay in it."""
+    for key in keys:
+        if key:
+            text = text.replace(key, "[redacted]")
+    return re.sub(r"(?:sk-|\*{3,})[A-Za-z0-9_*-]+", "[redacted]", text)
 
 
 class KeyRing:

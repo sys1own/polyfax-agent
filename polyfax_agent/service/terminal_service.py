@@ -19,6 +19,8 @@ import threading
 import time
 from pathlib import Path
 
+from polyfax_agent.storage.toolpaths import search_path
+
 POSIX = os.name == "posix"
 if POSIX:
     import fcntl
@@ -39,7 +41,7 @@ _LAUNCHER = ("import fcntl,os,sys,termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0);
 def scrubbed_env() -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _ALWAYS_SCRUBBED and not _SECRET_NAME.search(k)}
     here = str(Path(sys.executable).parent)
-    env["PATH"] = here + os.pathsep + env.get("PATH", os.defpath)
+    env["PATH"] = here + os.pathsep + search_path()
     env.update(TERM="xterm-256color", PS1="\\[\\e[38;5;80m\\]polyfax\\[\\e[0m\\]:\\[\\e[38;5;141m\\]\\W\\[\\e[0m\\]$ ")
     env.pop("PROMPT_COMMAND", None)
     return env

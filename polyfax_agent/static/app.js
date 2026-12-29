@@ -8,7 +8,12 @@
   const $ = (id) => document.getElementById(id);
 
   const MODE_NAMES = { SEED_SKELETON: "SEED", KAHN_WAVE_SYNTH: "KAHN SYNTH", LOCAL_REPAIR: "LOCAL REPAIR", PRIMAL_ARCH_PIVOT: "ARCH PIVOT", DUAL_AUDIT_AND_INFEASIBILITY: "DUAL AUDIT", TERMINATE: "TERMINATE" };
-  const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "STALE CORE": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
+  // A build is checked against the server this often, so a lost event stream cannot leave it looking alive.
+  const POLL_MS = 8000;
+  // The server speaks at least every 15 seconds during a build; a stream this quiet is dead though still open.
+  const STALE_MS = 40000;
+  const MAX_BACKOFF_MS = 30000;
+  const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", FAILED: "bad", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "STALE CORE": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
   const STAGES = [["stage1_structural", "S1 Struct"], ["stage2_boundaries", "S2 Bounds"], ["stage3_z3_consistency", "S3 Z3 SAT"], ["stage4_oracle_adequacy", "S4 Oracles"], ["stage5_assumptions_pinned", "S5 Ledger"]];
   const COMMANDS = [
     ["/status", "Run state from disk"], ["/audit", "Re-check every seal"], ["/dossier", "Open the sealed dossier"],
@@ -25,6 +30,7 @@
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
     budgetProject: null, cardEditEpoch: 0,
+    lastId: 0, lastHeard: 0, retries: 0, retryTimer: null, poll: null, polling: false, misses: 0,
   };
 
   // ---- plumbing ------------------------------------------------------------------------------------------
@@ -225,11 +231,16 @@
   // ---- project lifecycle ---------------------------------------------------------------------------------
 
   function closeStream() {
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
     if (state.source) state.source.close();
     state.source = null;
   }
 
   function resetDeck() {
+    state.lastId = 0;
+    state.retries = 0;
+    state.misses = 0;
     state.seen = new Set();
     state.events = 0;
     state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
@@ -315,13 +326,64 @@
   // ---- live events ---------------------------------------------------------------------------------------
 
   function openStream(id) {
-    // A reload replays the whole history; a reconnect sends Last-Event-ID. Either way rows are keyed once.
-    const source = new EventSource(projectUrl("/events", id));
+    closeStream();
+    // A reload replays the whole history. The browser's own reconnect sends Last-Event-ID and a stream opened
+    // again here asks for what follows the last row. Either way rows are keyed once, by run_id:event_id.
+    const source = new EventSource(projectUrl(state.lastId ? `/events?after=${state.lastId}` : "/events", id));
     state.source = source;
+    state.lastHeard = Date.now();
     source.addEventListener("polyfax", (message) => {
-      if (state.projectId !== id) return;
-      onEvent(JSON.parse(message.data));
+      if (state.projectId !== id || state.source !== source) return;
+      state.lastHeard = Date.now();
+      state.retries = 0;
+      const event = JSON.parse(message.data);
+      state.lastId = Math.max(state.lastId, event.event_id);
+      onEvent(event);
     });
+    // The browser retries a dropped connection by itself. A reconnect answered with anything but a stream, as a
+    // proxy does with 502, closes the source for good, so it is opened again here.
+    source.addEventListener("error", () => {
+      if (state.source !== source || source.readyState !== EventSource.CLOSED) return;
+      closeStream();
+      const wait = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** state.retries);
+      state.retries += 1;
+      state.retryTimer = setTimeout(() => { if (state.projectId === id) openStream(id); }, wait);
+    });
+  }
+
+  function watchRun() {
+    const active = Boolean(run() && run().active);
+    if (active && !state.poll) state.poll = setInterval(() => checkRun(), POLL_MS);
+    if (!active && state.poll) { clearInterval(state.poll); state.poll = null; }
+  }
+
+  async function checkRun() {
+    const id = state.projectId;
+    const r = run();
+    if (!r || !r.active || state.polling) return;
+    state.polling = true;
+    try {
+      const view = await api(projectUrl(`/runs/${r.run_id}`, id));
+      state.misses = 0;
+      if (state.projectId !== id || !run() || run().run_id !== r.run_id) return;
+      if (!view.active) await settle(id);
+      else if (!state.retryTimer && Date.now() - state.lastHeard > STALE_MS) openStream(id);
+    } catch (error) {
+      state.misses += 1;
+      if (state.misses === 3) note(`Cannot read the run's status (${error.message}). Still trying.`);
+    } finally {
+      state.polling = false;
+    }
+  }
+
+  // The run is over on the server: show what is on disk, then fetch the rows the old stream never delivered.
+  async function settle(id) {
+    await refresh();
+    if (state.projectId !== id) return;
+    if (run() && !run().active && state.startedAt && !state.endedAt) state.endedAt = Date.now() / 1000;
+    renderDeck();
+    openStream(id);
+    await loadProjects();
   }
 
   function logClass(event) {
@@ -346,8 +408,14 @@
     const pinned = list.scrollTop + list.clientHeight >= list.scrollHeight - 12;
     const item = el("li", logClass(event), el("time", "", new Date(event.ts * 1000).toTimeString().slice(0, 8)), el("span", "", event.data.text || event.type));
     item.dataset.key = `${event.run_id}:${event.event_id}`;
-    list.append(item);
-    state.events += 1;
+    // One row for a silence, kept up to date, however many heartbeats it takes.
+    const last = list.lastElementChild;
+    if (event.type === "heartbeat") item.dataset.beat = event.run_id;
+    if (event.type === "heartbeat" && last && last.dataset.beat === event.run_id) last.replaceWith(item);
+    else {
+      list.append(item);
+      state.events += 1;
+    }
     $("log-count").textContent = `${state.events} ${state.events === 1 ? "entry" : "entries"}`;
     if (pinned) list.scrollTop = list.scrollHeight;
   }
@@ -383,7 +451,8 @@
     Inspector.live(event);
     // A vault change made before a reload, or in another tab, shows up without one.
     if (["vault_bundled", "vault_removed", "vault_toggled"].includes(event.type) && age < 30) Vault.refresh().catch(report);
-    if (["run_finished", "run_failed"].includes(event.type) && age < 60) { refresh().then(loadProjects).catch(report); }
+    // The end of the run on screen is acted on however late it arrives, or whatever the browser's clock says.
+    if (["run_finished", "run_failed"].includes(event.type) && (age < 60 || (live && r.active))) { refresh().then(loadProjects).catch(report); }
     renderDeck();
     renderSpend();
   }
@@ -431,6 +500,7 @@
     $("run-pause").hidden = !(r && r.active);
     $("run-stop").hidden = !(r && r.active);
     $("run-resume").hidden = !(r && !r.active && r.resumable && r.certificate_tag !== 0x27);
+    watchRun();
     tick();
     if (busy() && !state.clock) state.clock = setInterval(tick, 500);
     if (!busy() && state.clock) { clearInterval(state.clock); state.clock = null; }
@@ -1015,9 +1085,13 @@
 
   function renderCapabilities() {
     const caps = state.capabilities;
-    const missing = Object.entries(caps.ready).filter(([, ok]) => !ok).map(([name]) => name.replace("_", "-"));
-    $("toolchain-dot").className = `dot ${missing.length ? "warn" : "ok"}`;
-    $("toolchain-text").textContent = missing.length ? `Toolchain: ${missing[0]} missing` : "Toolchain ready";
+    const notes = caps.toolchain_notes || [];
+    const blocking = notes.filter((n) => n.required);
+    const optional = notes.length - blocking.length;
+    $("toolchain-dot").className = `dot ${blocking.length ? "warn" : "ok"}`;
+    $("toolchain-text").textContent = blocking.length ? `Toolchain: ${blocking[0].name} missing (required)`
+      : optional ? `Toolchain ready \u00B7 ${optional} optional off` : "Toolchain ready";
+    $("toolchain-pill").title = notes.length ? notes.map((n) => n.message).join("\n") : "Open toolchain detail";
     $("budget").max = String(caps.max_run_usd);
     $("budget").value = dollars(caps.default_run_usd);
     Terminal.setTicket(caps.socket_ticket);
@@ -1100,7 +1174,28 @@
   }
 
   async function halt(action) {
-    try { await api(projectUrl(`/runs/${run().run_id}/halt`), { method: "POST", body: { action } }); } catch (error) { report(error); }
+    const id = state.projectId;
+    const r = run();
+    if (!r) return;
+    const buttons = [$("run-pause"), $("run-stop")];
+    for (const item of buttons) item.disabled = true;
+    try {
+      let outcome;
+      try {
+        outcome = await api(projectUrl(`/runs/${r.run_id}/halt`, id), { method: "POST", body: { action } });
+      } catch (error) {
+        if (error.status !== 409) throw error;
+        outcome = { already_inactive: true };
+      }
+      if (!outcome.already_inactive) return;
+      await settle(id);
+      const now = run();
+      if (state.projectId === id && now && !now.active) note(`Run ${now.run_id} had already ended: ${now.verdict}.${now.message ? ` ${now.message}` : ""}`);
+    } catch (error) {
+      report(error);
+    } finally {
+      for (const item of buttons) item.disabled = false;
+    }
   }
 
   // A reader at the foot of the chat stays there when the log or the window changes the room it has.

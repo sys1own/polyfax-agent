@@ -314,6 +314,7 @@
     const caps = state.ctx.capabilities();
     if (!caps) return;
     const chain = caps.toolchain;
+    for (const item of caps.toolchain_notes || []) host.append(el("p", item.required ? "notice warn" : "muted", item.message));
     host.append(table(["Language", "Status", "Needs"], Object.entries(caps.languages).map(([name, info]) => [
       name,
       el("span", `badge ${info.available ? "ok" : "bad"}`, info.available ? "available" : "unavailable"),

@@ -1,7 +1,7 @@
 """Subprocess seam to `context-bundler` / `context-builder`, plus deterministic SMT lowering.
 
-Binaries are found through POLYFAX_CONTEXT_BUNDLER_BIN / POLYFAX_CONTEXT_BUILDER_BIN or PATH. They are
-optional: a caller that needs them gets a toolchain fault (exit 7) when they are absent.
+Binaries are found through POLYFAX_CONTEXT_BUNDLER_BIN / POLYFAX_CONTEXT_BUILDER_BIN, PATH or the usual install
+directories. They are optional: a caller that needs them gets a toolchain fault (exit 7) when they are absent.
 """
 
 from __future__ import annotations

@@ -26,6 +26,7 @@ from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.toolchain import setup
 from polyfax_agent.toolchain.discovery import REQUIRED, REQUIREMENT_NOTES, inventory
 from polyfax_agent.verify_core import frozen
 
@@ -146,6 +147,13 @@ def capabilities() -> dict[str, Any]:
                        "5": "PREFLIGHT_OR_INTERNAL_ERROR", "6": "FATAL_INTEGRITY_OR_SECURITY_HALT",
                        "7": "FATAL_TOOLCHAIN_HALT"},
     }
+
+
+def setup_tools(*, check_only: bool = False, system: bool = True,
+                log: Callable[[str], None] = lambda line: None) -> tuple[dict[str, Any], str]:
+    """The tool report of this host, installing what is missing unless `check_only`, and its printable table."""
+    report = setup.setup_tools(check_only=check_only, system=system, log=log)
+    return report, setup.table(report)
 
 
 def read_json(path: Path) -> Any:

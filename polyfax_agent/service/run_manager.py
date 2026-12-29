@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
+import traceback
 from typing import Any
 
-from polyfax_agent.control import service
+from polyfax_agent.control import credentials, service
 from polyfax_agent.control.deepseek_provider import Transport
 from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.service import builds
@@ -18,6 +21,9 @@ _NAMES = {"SEED_SKELETON": "Seed skeleton", "KAHN_WAVE_SYNTH": "Kahn-wave synthe
           "LOCAL_REPAIR": "Local repair", "PRIMAL_ARCH_PIVOT": "Architecture pivot",
           "DUAL_AUDIT_AND_INFEASIBILITY": "Dual audit", "TERMINATE": "Terminate"}
 INITIATION = "INIT_LOCK 0x07 verified - starting Cycle 0 unified skeleton and preflight..."
+# A build that says nothing for this long reports what it is still doing, so silence is never mistaken for death.
+HEARTBEAT_SECONDS = 12.0
+log = logging.getLogger(__name__)
 
 
 def describe(event: dict[str, Any]) -> str:
@@ -72,21 +78,32 @@ class _Active:
         self.telemetry = {"spent_usd": spent, "budget_cap_usd": cap, "prompt_tokens": 0, "cached_tokens": 0,
                           "calls": 0}
         self.waves: list[list[str]] = []
+        # Set, under `lock`, just before the terminal event: from then on the run counts as inactive.
+        self.finished = threading.Event()
+        self.lock = threading.Lock()
+        self.last_at, self.last_text = time.monotonic(), INITIATION
 
 
 class RunManager:
     def __init__(self, store: ProjectStore, broker: EventBroker, plans: PlanService, *,
-                 pricing: Pricing | None = None, transport: Transport | None = None, max_run_usd: float = 2.0):
+                 pricing: Pricing | None = None, transport: Transport | None = None, max_run_usd: float = 2.0,
+                 heartbeat_seconds: float = HEARTBEAT_SECONDS):
+        self.heartbeat_seconds = heartbeat_seconds
         self.store, self.broker, self.plans = store, broker, plans
         self.pricing, self.transport, self.max_run_usd = pricing, transport, max_run_usd
         self._active: dict[str, _Active] = {}
         self._admission = threading.Lock()
 
+    def _running(self, run_id: str) -> _Active | None:
+        active = self._active.get(run_id)
+        return active if active and not active.finished.is_set() else None
+
     def is_active(self, run_id: str) -> bool:
-        return run_id in self._active
+        return self._running(run_id) is not None
 
     def active_run(self, project_id: str) -> str | None:
-        return next((a.run_id for a in list(self._active.values()) if a.project_id == project_id), None)
+        return next((a.run_id for a in list(self._active.values())
+                     if a.project_id == project_id and not a.finished.is_set()), None)
 
     def _budget(self, value: Any) -> float:
         try:
@@ -135,6 +152,7 @@ class RunManager:
                 target=self._work, args=(active, approval, session_id, repo, hidden),
                 name=f"polyfax-{run_id}", daemon=True)
             active.thread.start()
+            threading.Thread(target=self._beat, args=(active,), name=f"polyfax-beat-{run_id}", daemon=True).start()
         return {"run_id": run_id, "budget_cap_usd": budget}
 
     def _resume(self, project_id: str, run_id: str, blueprint: str | None, assumptions: str | None,
@@ -170,7 +188,24 @@ class RunManager:
     # ---- the worker -------------------------------------------------------------------------------------
 
     def _publish(self, active: _Active, kind: str, data: dict[str, Any]) -> None:
+        if kind != "heartbeat":
+            active.last_at, active.last_text = time.monotonic(), data.get("text", kind)
         self.broker.publish(active.project_id, active.run_id, kind, {**data, "telemetry": dict(active.telemetry)})
+
+    def _beat(self, active: _Active) -> None:
+        while not active.finished.wait(self.heartbeat_seconds / 4):
+            quiet = time.monotonic() - active.last_at
+            if quiet < self.heartbeat_seconds:
+                continue
+            with active.lock:  # never after the terminal event
+                if active.finished.is_set():
+                    return
+                try:
+                    self._publish(active, "heartbeat", {
+                        "text": f"Still working, {quiet:.0f}s since: {active.last_text[:200]}"})
+                except Exception:
+                    log.exception("run %s: could not publish a heartbeat", active.run_id)
+            active.finished.wait(self.heartbeat_seconds * 3 / 4)
 
     def _on_event(self, active: _Active, event: dict[str, Any]) -> None:
         if event["type"] == "plan":
@@ -194,36 +229,69 @@ class RunManager:
         self._publish(active, "model_call", {"phase": phase, "text": text, **record})
 
     def _work(self, active: _Active, approval, session_id: str, repo: str | None, hidden: list) -> None:
-        project = self.store.project(active.project_id)
+        """Whatever happens, the run ends with a terminal event, and a failure is logged and persisted."""
+        ending = ("run_failed", {"text": "The build stopped without a result"})
         try:
             result = builds.run_approved(
-                project, approval, run_id=active.run_id, session_id=session_id, repo=repo, hidden=hidden,
-                budget=active.cap, pricing=self.pricing, transport=self.transport or self.plans.model_transport(),
+                self.store.project(active.project_id), approval, run_id=active.run_id, session_id=session_id,
+                repo=repo, hidden=hidden, budget=active.cap, pricing=self.pricing,
+                transport=self.transport or self.plans.model_transport(),
                 on_event=lambda e: self._on_event(active, e),
                 observer=lambda p, r: self._on_model(active, p, r), halt_requested=lambda: active.halt,
                 cancel_event=active.cancel)
-            self._active.pop(active.run_id, None)
-            self._publish(active, "run_finished", {
+            ending = ("run_finished", {
                 "text": f"Sealed BUILD_DOSSIER.md (0x16): {result.verdict} (exit {int(result.exit_code)})",
                 "exit_code": int(result.exit_code), "verdict": result.verdict})
-        except Exception as exc:  # the thread must always end with an event a person can read
-            self._active.pop(active.run_id, None)
-            self._publish(active, "run_failed", {"text": f"The build stopped: {type(exc).__name__}: {exc}"[:800]})
+        except BaseException as exc:  # a thread that dies quietly leaves the page waiting for ever
+            keys = (self.plans.keys.session, credentials.process_key()[0])
+            log.error("run %s stopped on an unexpected error:\n%s", active.run_id,
+                      credentials.redact(traceback.format_exc(), *keys))
+            error = credentials.redact(f"{type(exc).__name__}: {exc}", *keys)[:800]
+            ending = ("run_failed", {"text": f"The build stopped: {error}", "error": error})
+            try:
+                builds.record_failure(self.store.project(active.project_id), approval, active.run_id, active.cap,
+                                      error)
+            except Exception:
+                log.exception("run %s: could not persist the failure", active.run_id)
         finally:
-            self._active.pop(active.run_id, None)
+            with active.lock:
+                active.finished.set()
+                try:
+                    self._publish(active, *ending)
+                except Exception:
+                    log.exception("run %s: could not publish its end", active.run_id)
+                finally:
+                    with self._admission:  # a resume of this run may already have taken the slot
+                        if self._active.get(active.run_id) is active:
+                            del self._active[active.run_id]
 
     def halt(self, project_id: str, run_id: str, how: str) -> dict[str, Any]:
+        """Ask a running build to pause or stop. A run that is no longer running answers with where it ended."""
         if how not in ("pause", "stop"):
             raise ServiceError(400, "action must be pause or stop")
-        active = self._active.get(run_id)
+        active = self._running(run_id)
         if active is None or active.project_id != project_id:
-            raise ServiceError(409, "that run is not active")
+            return self._ended(project_id, run_id, how)
         active.halt = how
         if how == "stop":
             active.cancel.set()
         boundary = "cancelling the model call in flight" if how == "stop" else "halting at the next unit boundary"
         self._publish(active, "halt_requested", {"text": f"{how.title()} requested; {boundary}", "action": how})
         return {"run_id": run_id, "requested": how}
+
+    def stop_run(self, run_id: str) -> dict[str, Any]:
+        return self.halt(self.store.project_of(run_id), run_id, "stop")
+
+    def pause_run(self, run_id: str) -> dict[str, Any]:
+        return self.halt(self.store.project_of(run_id), run_id, "pause")
+
+    def _ended(self, project_id: str, run_id: str, how: str) -> dict[str, Any]:
+        """What disk says about a run with no worker. 404 only when the project has no such run."""
+        view = self.store.run_view(project_id, run_id)
+        verdict = view["verdict"] if view["exit_code"] is not None else "INTERRUPTED"
+        status = None if view["tampered"] else self.store.checkpoint_status(project_id, run_id)
+        return {"run_id": run_id, "requested": how, "already_inactive": True, "verdict": verdict,
+                "status": status if status and status != "RUNNING" else verdict, "error": view["message"]}
 
     def wait(self, run_id: str, timeout: float = 120.0) -> None:
         active = self._active.get(run_id)

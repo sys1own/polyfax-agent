@@ -11,12 +11,14 @@ import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from support import ScriptedTransport, quota_design
 from test_planner_airgap import planner_replies
+from test_web_api_and_sse import quota_transport
 
 from polyfax_agent.service import project_service
 from polyfax_agent.service.studio import Studio
@@ -220,3 +222,145 @@ def test_the_tag_the_rail_shows_can_be_typed(served, monkeypatch):
     assert out["ambiguousKept"] == "@project:aaaaaa what is the status?" and out["ambiguousHash"] == f"#{ids[0]}"
     assert all(f"@project:{project_id}" in out["text"] for project_id in ids[:2])
     assert not out["planned"] and not out["errors"]
+
+
+# A proxy that cuts the event stream and then answers the reconnect with 502, which an EventSource never retries.
+LOST_STREAM = r"""
+const { chromium } = require('playwright');
+const fs = require('fs');
+const { base, token, projects, release } = JSON.parse(process.argv[1]);
+(async () => {
+  const browser = await chromium.launch();
+  const EVENTS = /\/events(\?|$)/, STATUS = /\/runs\/run_[0-9a-f]+$/;
+  const out = { errors: [], afterAsked: [] };
+
+  const logged = (page, part, timeout) => page.waitForFunction(
+    (p) => document.querySelector('#log').innerText.includes(p), part, { timeout });
+  const shown = async (page) => ({ phase: await page.locator('#phase-badge').innerText(),
+    stop: await page.locator('#run-stop').isVisible(), pause: await page.locator('#run-pause').isVisible() });
+
+  async function start(project) {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    page.on('pageerror', (e) => out.errors.push(String(e)));
+    let broken = false;
+    await page.route(EVENTS, async (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get('after')) out.afterAsked.push(url.searchParams.get('after'));
+      if (broken) return route.fulfill({ status: 502, contentType: 'text/html', body: 'Bad gateway' });
+      url.searchParams.set('follow', 'false');
+      // Each retry is answered with the whole history: interception does not show the Last-Event-ID the browser
+      // sends, and rows delivered twice are exactly what the page has to fold away.
+      const reply = await page.request.get(url.toString());
+      const text = await reply.text();
+      if (text.includes('Still working')) broken = true;  // cut in the middle of the silent model call
+      const body = text.replace('retry: 1500', 'retry: 200');
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body });
+    });
+    await page.goto(`${base}/?token=${token}#${project}`);
+    await page.waitForSelector('#approve-run');
+    await page.click('#approve-run');
+    await logged(page, 'Still working', 60000);
+    await page.waitForTimeout(1500);
+    return page;
+  }
+  const rows = (page) => page.evaluate(() => [...document.querySelectorAll('#log li')]
+    .map((li) => ({ key: li.dataset.key, beat: Boolean(li.dataset.beat) })));
+  const serverDone = async (page, project) => {
+    for (;;) {
+      const view = await (await page.request.get(`${base}/api/v1/projects/${project}`)).json();
+      if (view.run && !view.run.active) return view.run.verdict;
+      await page.waitForTimeout(200);
+    }
+  };
+
+  // 1. The stream is gone for good: the status check alone has to notice the end.
+  let page = await start(projects[0]);
+  out.stuck = await shown(page);
+  fs.writeFileSync(`${release}-first`, '1');
+  await page.waitForSelector('#run-card', { timeout: 30000 });
+  out.polled = await shown(page);
+  // The proxy recovers: the page reconnects by itself and fills in the rows it missed.
+  await page.unroute(EVENTS);
+  await logged(page, 'Sealed BUILD_DOSSIER.md', 45000);
+  out.log = await rows(page);
+  await page.close();
+
+  // 2. Stop is pressed on a page that has not heard that the run ended.
+  page = await start(projects[1]);
+  await page.route(STATUS, (route) => route.fulfill({ status: 502, body: 'Bad gateway' }));
+  fs.writeFileSync(`${release}-second`, '1');
+  await serverDone(page, projects[1]);
+  out.before = await shown(page);
+  await page.click('#run-stop');
+  await page.waitForSelector('#run-card', { timeout: 30000 });
+  await page.waitForFunction(() => document.querySelector('#stream').innerText.includes('had already ended'));
+  out.after = { ...await shown(page), chat: await page.locator('#stream').innerText() };
+  console.log(JSON.stringify(out));
+  await browser.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+
+@pytest.mark.skipif(not _playwright() or not shutil.which("cargo"), reason="needs node with playwright, and cargo")
+def test_a_lost_event_stream_cannot_leave_a_finished_run_looking_alive(tmp_path):
+    uvicorn = pytest.importorskip("uvicorn")
+    release = tmp_path / "release"
+    transports = [quota_transport(), quota_transport()]
+
+    class OneEach:
+        """The first project's build is held by one gate, the second's by another."""
+
+        def complete(self, payload):
+            user = payload["messages"][1]["content"]
+            if "MODE: COMPILE" not in user:
+                return transports[0].complete(payload)
+            name = "first" if not (tmp_path / "used").exists() else "second"
+            (tmp_path / "used").touch()
+            deadline = time.time() + 90
+            while not Path(f"{release}-{name}").exists() and time.time() < deadline:
+                time.sleep(0.05)
+            return transports[name == "second"].complete(payload)
+
+    studio = Studio(tmp_path / "projects", transport=OneEach())
+    studio.runs.heartbeat_seconds = 0.5
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(create_app(studio, token=TOKEN), host="127.0.0.1", port=port,
+                                           log_level="warning", timeout_graceful_shutdown=1))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.time() + 20
+        while not server.started:
+            assert time.time() < deadline, "the server did not start"
+            time.sleep(0.05)
+        projects = []
+        with httpx.Client(base_url=base, headers={"x-polyfax-token": TOKEN}, timeout=60, trust_env=False) as client:
+            for _ in range(2):
+                projects.append(client.post("/api/v1/projects", json={}).json()["project_id"])
+                client.post("/api/v1/plan/chat",
+                            json={"project_id": projects[-1], "message": "Check a quota."}).raise_for_status()
+        given = {"base": base, "token": TOKEN, "projects": projects, "release": str(release)}
+        done = subprocess.run([shutil.which("node"), "-e", LOST_STREAM, json.dumps(given)], capture_output=True,
+                              text=True, timeout=240)
+        assert done.returncode == 0, done.stderr[-3000:]
+        out = json.loads(done.stdout)
+    finally:
+        server.should_exit = True
+        thread.join(10)
+        studio.close()
+
+    assert out["stuck"]["stop"] and out["before"]["stop"], "both pages were showing a live run"
+    assert not out["polled"]["stop"] and out["polled"]["phase"] == "CERTIFIED"
+    keys = [row["key"] for row in out["log"]]
+    assert len(keys) == len(set(keys)), "no row is shown twice"
+    beats = [row["beat"] for row in out["log"]]
+    assert any(beats) and not any(a and b for a, b in zip(beats, beats[1:], strict=False)), "one row per silence"
+    assert out["afterAsked"], "the page's reconnect asks for what follows the last row"
+
+    assert out["after"]["phase"] == "CERTIFIED" and not out["after"]["stop"] and not out["after"]["pause"]
+    assert "had already ended: BUILD_CERTIFIED" in out["after"]["chat"]
+    assert "not active" not in out["after"]["chat"] and "ServiceError" not in out["after"]["chat"]
+    assert not out["errors"]

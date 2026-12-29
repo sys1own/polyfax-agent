@@ -23,6 +23,7 @@ from polyfax_agent.planner.action_card_service import Approval, PlannerService, 
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
+from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service import builds
 from polyfax_agent.storage.sealing import canonical_jcs
 
@@ -406,6 +407,26 @@ def export(context: Context, target, mode, out, destination) -> None:
     click.echo(json.dumps(function(run_dir, Path(out)), indent=2))
 
 
+def _setup_tools(*, check_only: bool, system: bool) -> tuple[dict[str, Any], str]:
+    return service.setup_tools(check_only=check_only, system=system,
+                               log=lambda line: click.echo(f"setup-tools: {line}", err=True))
+
+
+@cli.command("setup-tools")
+@click.option("--check-only", is_flag=True, help="Report what is there and what is missing; install nothing.")
+@click.option("--no-system", is_flag=True, help="Never run apt-get for operating system packages.")
+def setup_tools(check_only: bool, no_system: bool) -> None:
+    """Find the build tools and install the missing ones. Exit 0 when every required tool is ready, else 7."""
+    report, table = _setup_tools(check_only=check_only, system=not no_system)
+    click.echo(table)
+    for command in report["commands"]:
+        click.echo(f"to install what is still missing: {command}")
+    if not report["ready"]:
+        click.echo("Required tools are missing.")
+        sys.exit(int(PolyfaxExitCode.FATAL_TOOLCHAIN_HALT))
+    click.echo("Every required tool is ready.")
+
+
 @cli.command()
 def capabilities() -> None:
     """Show languages, emitters, tools and the sandbox backend found on this machine."""
@@ -424,9 +445,10 @@ def capabilities() -> None:
               help="Also answer to Cloud Shell and Colab port preview addresses. The token stays required.")
 @click.option("--allow-origin", "allow_origins", multiple=True, metavar="URL",
               help="Also answer to this reverse proxy origin, such as https://dev.example.com (repeatable).")
+@click.option("--auto-setup", is_flag=True, help="Run `setup-tools` before the server starts.")
 @click.pass_context
 def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | None, host: str, port: int,
-          open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...]) -> None:
+          open_browser: bool, allow_cloud_preview: bool, allow_origins: tuple[str, ...], auto_setup: bool) -> None:
     """Run the local web workspace."""
     try:
         import uvicorn
@@ -442,6 +464,16 @@ def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | N
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="--allow-origin") from exc
     credentials.load_dotenv([Path.cwd(), Path(projects_dir).resolve().parent])
+    if auto_setup:
+        report, table = _setup_tools(check_only=False, system=True)
+        if report["ready"] and all(t["state"] == "present" for t in report["tools"]):
+            click.echo("Tools: all present")
+        else:
+            click.echo(table)
+            for command in report["commands"]:
+                click.echo(f"to install what is still missing: {command}")
+        if not report["ready"]:
+            click.echo("warning: required tools are missing; builds that need them will fail", err=True)
     context = ctx.parent.obj
     studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
                     transport=context.transport)

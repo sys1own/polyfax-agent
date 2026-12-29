@@ -22,13 +22,13 @@ from functools import cache
 from pathlib import Path
 
 from polyfax_agent.schemas.errors import SecurityError, ToolchainFault
+from polyfax_agent.storage.toolpaths import SECRET_NAME, search_path
 
 SENTINEL_EXIT = 0xFE
 ALLOWED_PROGRAMS = frozenset({
     "cargo", "rustc", "python", "python3", "node", "tsc", "g++", "clang++", "cmake", "go", "git",
     "context-builder", "context-bundler", "polyfax-native", "cargo-mutants", "mutmut",
 })
-SECRET_NAME = re.compile(r"(API|KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH|COOKIE|PROXY|SSH|AWS|GCP|AZURE)", re.I)
 SHELL_META = re.compile(r"[;|&`<>\n\r]|\$\(")
 BWRAP_FLOOR = (0, 12, 0)
 
@@ -88,9 +88,8 @@ def detect_rustup_home() -> str | None:
 
 def build_scrubbed_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     """A from-scratch allowlisted environment. Nothing secret-shaped survives, whatever `extra` says."""
-    path_dirs = os.environ.get("PATH", "/usr/bin:/bin")
     env = {
-        "PATH": path_dirs,
+        "PATH": search_path(),
         "HOME": str(home),
         "TMPDIR": str(home / "tmp"),
         "LANG": "C.UTF-8",
@@ -168,7 +167,7 @@ class Sandbox:
         elif os.sep in argv[0]:
             program = os.path.join(cwd, argv[0])
         else:
-            program = shutil.which(argv[0])
+            program = shutil.which(argv[0], path=search_path())
         if not program or not os.path.exists(program):
             raise ToolchainFault(f"missing binary: {argv[0]}", "MISSING_BINARY", tuple(argv))
         limit = timeout or self.timeout

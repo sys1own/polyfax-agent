@@ -17,6 +17,19 @@ from polyfax_agent.service.sse_v2 import EventBroker
 from polyfax_agent.service.terminal_service import TerminalManager
 from polyfax_agent.service.vault_service import VaultService
 
+# What a missing entry of `ready` means. Only the context tools have a built-in fallback.
+OPTIONAL_TOOLS = {
+    "context_bundler": "context-bundler: optional - built-in repository scan active; run polyfax setup-tools to "
+                       "enable the code graph and the GitHub Context Vault",
+    "context_builder": "context-builder: optional - built-in fallback active; run polyfax setup-tools to enable the "
+                       "code graph",
+}
+REQUIRED_TOOLS = {
+    "rust": "rust: required for Rust builds - run polyfax setup-tools for the install command",
+    "python": "python: required - install python3",
+    "z3": "z3: required - reinstall with pip install -e .",
+    "git": "git: required for the GitHub Context Vault and patch export - run polyfax setup-tools",
+}
 DEFAULT_RUN_USD = 0.50
 MAX_RUN_USD = 2.00
 
@@ -47,11 +60,15 @@ class Studio:
             "rust": found["languages"]["rust"]["available"],
             "python": found["languages"]["python"]["available"],
             "z3": "z3" in toolchain["python_modules"],
-            "context_builder": "context-builder" in toolchain["tools"],
+            "git": "git" in toolchain["tools"],
             "context_bundler": "context-bundler" in toolchain["tools"],
+            "context_builder": "context-builder" in toolchain["tools"],
         }
+        notes = [{"name": name.replace("_", "-"), "required": name in REQUIRED_TOOLS,
+                  "message": REQUIRED_TOOLS.get(name) or OPTIONAL_TOOLS[name]}
+                 for name, ok in ready.items() if not ok]
         key = self.keys.status()
-        return {**found, "ready": ready, "provider": {
+        return {**found, "ready": ready, "toolchain_notes": notes, "provider": {
             "name": self.provider_name, "ready": key["configured"] or self.transport is not None},
             "deepseek_configured": key["configured"], "api_key_configured": key["configured"],
             "key_source": key["source"],

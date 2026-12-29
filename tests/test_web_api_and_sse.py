@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -18,9 +19,10 @@ from support import QUOTA_RUST, ScriptedTransport, body
 from test_planner_airgap import CANARY, ESCALATE, REPORT, escalation_replies, planner_replies
 
 from polyfax_agent import cli
-from polyfax_agent.control import credentials
+from polyfax_agent.control import credentials, deepseek_provider
 from polyfax_agent.control.deepseek_provider import Completion, DeepSeekTransport
 from polyfax_agent.overlay.workspace import clone_tree
+from polyfax_agent.schemas.errors import ProviderError
 from polyfax_agent.service.studio import Studio
 from polyfax_agent.web.app import create_app
 
@@ -642,3 +644,179 @@ def test_a_named_proxy_origin_is_allowed_exactly(tmp_path):
         assert local.get("/api/v1/capabilities", headers={"origin": origin}).status_code == expected, origin
     assert "wss://dev.example.com:8443" in proxied.get("/").headers["content-security-policy"]
     studio.close()
+
+
+# ---- a run always ends visibly ---------------------------------------------------------------------------------
+
+class _Crashing(WebTransport):
+    """Fails a compile with something the orchestrator does not handle, so it reaches the worker thread."""
+
+    failure: type[BaseException] | None = RuntimeError
+
+    def complete(self, payload):
+        if self.failure and "MODE: COMPILE" in payload["messages"][1]["content"]:
+            raise self.failure(f"boom near {SESSION_KEY}")
+        return super().complete(payload)
+
+
+@needs
+@pytest.mark.parametrize("failure", [RuntimeError, SystemExit])
+def test_a_crashed_worker_is_logged_persisted_and_announced(tmp_path, caplog, no_key, failure):
+    transport = _Crashing(planner=planner_replies(), compile={"check_quota": body(QUOTA_RUST)})
+    transport.failure = failure
+    studio, client = make(tmp_path, transport)
+    client.post(KEY_URL, json={"provider": "deepseek", "api_key": SESSION_KEY})
+    project = new_project(client)
+
+    at_the_end = []
+    publish = studio.broker.publish
+
+    def record(channel, run_id, kind, data=None):
+        if kind == "run_failed":
+            at_the_end.append((run_id in studio.runs._active, studio.runs.is_active(run_id)))
+        return publish(channel, run_id, kind, data)
+
+    studio.broker.publish = record
+    _, run_id = build(studio, client, project)
+
+    assert at_the_end == [(True, False)], "the terminal event goes out before the run leaves the table"
+    assert not studio.runs._active and studio.runs.active_run(project) is None
+    assert "Traceback (most recent call last)" in caplog.text and f"{failure.__name__}: boom" in caplog.text
+    last = events(client, project)[-1]
+    assert last["type"] == "run_failed" and failure.__name__ in last["data"]["text"]
+
+    checkpoint = studio.store.project(project).state_db().load_checkpoint(run_id)
+    assert checkpoint["status"] == "RUN_FAILED" and failure.__name__ in checkpoint["payload"]["error"]
+    view = client.get(f"/api/v1/projects/{project}/runs/{run_id}").json()
+    assert (view["verdict"], view["group"], view["exit_code"]) == ("RUN_FAILED", "FAILED", 5)
+    assert view["resumable"] and not view["active"] and failure.__name__ in view["message"]
+    assert client.get("/api/v1/projects").json()["projects"][0]["group"] == "FAILED"
+
+    for url, sent in ((f"/api/v1/runs/{run_id}/stop", None), (f"/api/v1/runs/{run_id}/pause", None),
+                      (f"/api/v1/projects/{project}/runs/{run_id}/halt", {"action": "stop"})):
+        halted = client.post(url, json=sent)
+        assert halted.status_code == 200, halted.text
+        found = halted.json()
+        assert found["already_inactive"] is True and found["status"] == found["verdict"] == "RUN_FAILED"
+        assert failure.__name__ in found["error"]
+    seen = caplog.text + json.dumps(events(client, project)) + json.dumps(view)
+    assert SESSION_KEY not in seen and not files_holding(tmp_path, SESSION_KEY)
+
+    transport.failure = None
+    resumed = client.post("/api/v1/runs", json={"project_id": project, "resume_run_id": run_id,
+                                                "budget_cap_usd": 0.75})
+    assert resumed.status_code == 200, resumed.text
+    studio.runs.wait(run_id)
+    assert client.get(f"/api/v1/projects/{project}/runs/{run_id}").json()["verdict"] == "BUILD_CERTIFIED"
+    studio.close()
+
+
+@needs
+def test_stop_on_a_finished_run_answers_with_where_it_ended(tmp_path):
+    studio, client = make(tmp_path, quota_transport())
+    project = new_project(client)
+    _, run_id = build(studio, client, project)
+    before = len(events(client, project))
+
+    found = client.post(f"/api/v1/runs/{run_id}/stop")
+    assert found.status_code == 200
+    assert found.json() == {"run_id": run_id, "requested": "stop", "already_inactive": True,
+                            "verdict": "BUILD_CERTIFIED", "status": "CERTIFIED", "error": ""}
+    assert client.post(f"/api/v1/projects/{project}/runs/{run_id}/halt",
+                       json={"action": "pause"}).json()["already_inactive"] is True
+    assert len(events(client, project)) == before, "asking about a finished run writes nothing"
+
+    for url in ("/api/v1/runs/run_000000000000/stop", "/api/v1/runs/nonsense/pause"):
+        assert client.post(url).status_code == 404, url
+    elsewhere = new_project(client)
+    assert client.post(f"/api/v1/projects/{elsewhere}/runs/{run_id}/halt",
+                       json={"action": "stop"}).status_code == 404
+    assert TestClient(client.app, base_url=BASE).post(f"/api/v1/runs/{run_id}/stop").status_code == 401
+    studio.close()
+
+
+class _SilentModel:
+    """A local server that accepts a request, sends the stream headers and one keep-alive, then says nothing."""
+
+    def __init__(self):
+        self.requests = 0
+        self.socket = socket.socket()
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen(8)
+        self.url = f"http://127.0.0.1:{self.socket.getsockname()[1]}"
+        self.held: list[socket.socket] = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                peer, _ = self.socket.accept()
+            except OSError:
+                return
+            self.requests += 1
+            self.held.append(peer)
+            peer.recv(65536)
+            peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         b"e\r\n: keep-alive\n\n\r\n")
+
+    def close(self):
+        for peer in [self.socket, *self.held]:
+            peer.close()
+
+
+@pytest.fixture
+def silent_model(monkeypatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    server = _SilentModel()
+    yield server
+    server.close()
+
+
+@needs
+def test_stop_aborts_a_call_that_has_gone_silent(tmp_path, silent_model):
+    scripted = quota_transport()
+    real = DeepSeekTransport(silent_model.url, api_key="dummy")
+
+    class Silent:
+        supports_cancel = True
+
+        def complete(self, payload, cancel_event=None):
+            if "MODE: COMPILE" in payload["messages"][1]["content"]:
+                return real.complete(payload, cancel_event)
+            return scripted.complete(payload)
+
+    studio, client = make(tmp_path, Silent())
+    studio.runs.heartbeat_seconds = 0.2
+    project = new_project(client)
+    card = draft(client, project)["card"]
+    run_id = client.post("/api/v1/runs", json=approval(project, card)).json()["run_id"]
+    deadline = time.monotonic() + 30
+
+    def waiting_on_the_model():
+        return [e for e in events(client, project)
+                if e["type"] == "heartbeat" and "call started" in e["data"]["text"]]
+
+    while not waiting_on_the_model():
+        assert time.monotonic() < deadline, "a silent call reports that it is still being waited for"
+        time.sleep(0.05)
+    assert waiting_on_the_model()[0]["data"]["text"].startswith("Still working")
+
+    began = time.monotonic()
+    assert client.post(f"/api/v1/runs/{run_id}/stop").json() == {"run_id": run_id, "requested": "stop"}
+    studio.runs.wait(run_id, 20)
+    assert time.monotonic() - began < 10 and not studio.runs.is_active(run_id)
+    assert client.get(f"/api/v1/projects/{project}/runs/{run_id}").json()["verdict"] == "OPERATOR_STOPPED"
+    assert events(client, project)[-1]["type"] == "run_finished", "nothing follows the terminal event"
+    studio.close()
+
+
+def test_a_silent_model_times_out_and_is_retried_a_bounded_number_of_times(silent_model, monkeypatch):
+    monkeypatch.setattr(deepseek_provider, "ATTEMPTS", 2)
+    transport = DeepSeekTransport(silent_model.url, api_key="dummy", idle_timeout=0.3)
+    began = time.monotonic()
+    with pytest.raises(ProviderError, match="unreachable after retries: ReadTimeout"):
+        transport.complete({"model": "m"})
+    assert silent_model.requests == 2 and time.monotonic() - began < 8
+    limits = DeepSeekTransport("https://model.invalid", api_key="dummy")._client.timeout
+    assert (limits.connect, limits.read) == (15.0, 120.0)

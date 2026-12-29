@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -30,6 +30,13 @@ UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more 
 TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply again with one complete JSON "
                   "object and be compact: keep text short and case inputs small, and give only the distinct cases "
                   "required.")
+# Every request is streamed, so the idle limit is between chunks, not for the whole reply. DeepSeek's keep-alive
+# comments reset it while a request is queued, hence the separate limit on one whole attempt.
+CONNECT_TIMEOUT_SECONDS = 15.0
+IDLE_READ_TIMEOUT_SECONDS = 120.0
+ATTEMPT_DEADLINE_SECONDS = 600.0
+ATTEMPTS = 3
+log = logging.getLogger(__name__)
 
 
 def estimate_tokens(text: str) -> int:
@@ -60,7 +67,8 @@ def parse_usage(body: dict[str, Any]) -> tuple[int, int, int]:
 
 
 class DeepSeekTransport:
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 240.0):
+    def __init__(self, base_url: str, api_key: str | None = None, *, idle_timeout: float = IDLE_READ_TIMEOUT_SECONDS,
+                 connect_timeout: float = CONNECT_TIMEOUT_SECONDS, deadline: float = ATTEMPT_DEADLINE_SECONDS):
         key = api_key or credentials.process_key()[0]
         if not key:
             raise PreflightError("set DEEPSEEK_API_KEY (or DEEPSEEK_API) to call the model: in the shell, in a "
@@ -68,39 +76,36 @@ class DeepSeekTransport:
         if not credentials.usable(key):
             raise PreflightError("the DeepSeek API key holds spaces or characters an HTTP header cannot carry")
         self._key = credentials.usable(key)
-        self._client = httpx.Client(base_url=base_url, timeout=timeout,
+        self.deadline = deadline
+        self._client = httpx.Client(base_url=base_url, timeout=httpx.Timeout(idle_timeout, connect=connect_timeout),
                                     headers={"Authorization": f"Bearer {self._key}"})
 
     supports_cancel = True
 
     def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None) -> Completion:
-        """With a `cancel_event` the reply is streamed, so a cancel closes the connection mid-generation."""
+        """A streamed call, so a cancel closes the connection mid-generation and silence is noticed. Timeouts,
+        disconnects, unreadable replies, 429 and 5xx are tried `ATTEMPTS` times; then it is a ProviderError."""
+        cancel = cancel_event or threading.Event()
+        streamed = {**payload, "stream": True, "stream_options": {"include_usage": True}}
         problem = "no attempt"
-        for attempt in range(3):
+        for attempt in range(ATTEMPTS):
             if attempt:
-                if cancel_event is None:
-                    time.sleep(2.0 * attempt)
-                else:
-                    cancel_event.wait(2.0 * attempt)
-            _raise_if_cancelled(cancel_event)
+                log.warning("DeepSeek attempt %d of %d failed (%s); retrying", attempt, ATTEMPTS, problem)
+                cancel.wait(2.0 * attempt)
+            _raise_if_cancelled(cancel)
+            deadline = time.monotonic() + self.deadline
             try:
-                if cancel_event is None:
-                    response = self._client.post("/chat/completions", json=payload)
+                with self._client.stream("POST", "/chat/completions", json=streamed) as response:
                     if response.status_code == 200:
-                        return _completion(response.json())
+                        done = _streamed_completion(response, cancel, deadline)
+                        if done is not None:
+                            return done
+                        problem = "incomplete stream" if time.monotonic() < deadline else \
+                            f"no complete reply within {self.deadline:.0f} seconds"
+                        continue
+                    response.read()
                     status, text = response.status_code, response.text
-                else:
-                    streamed = {**payload, "stream": True, "stream_options": {"include_usage": True}}
-                    with self._client.stream("POST", "/chat/completions", json=streamed) as response:
-                        if response.status_code == 200:
-                            done = _streamed_completion(response, cancel_event)
-                            if done is not None:
-                                return done
-                            problem = "incomplete stream"
-                            continue
-                        response.read()
-                        status, text = response.status_code, response.text
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 problem = type(exc).__name__
                 continue
             if status == 429 or status >= 500:
@@ -108,13 +113,8 @@ class DeepSeekTransport:
                 continue
             if status in (401, 403):  # the body of a refusal quotes part of the key
                 raise ProviderError(f"DeepSeek HTTP {status}: the API key was refused")
-            raise ProviderError(f"DeepSeek HTTP {status}: {_redact(text, self._key)[:300]}")
+            raise ProviderError(f"DeepSeek HTTP {status}: {credentials.redact(text, self._key)[:300]}")
         raise ProviderError(f"DeepSeek unreachable after retries: {problem}")
-
-
-def _redact(text: str, key: str) -> str:
-    """Error text reaches the chat, the event log and the planner database, so no key material may stay in it."""
-    return re.sub(r"(?:sk-|\*{3,})[A-Za-z0-9_*-]+", "[redacted]", text.replace(key, "[redacted]"))
 
 
 def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
@@ -122,19 +122,16 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
         raise CallCancelled("the operator stopped the run during a model call")
 
 
-def _completion(body: dict[str, Any]) -> Completion:
-    choice = body["choices"][0]
-    prompt, cached, completion = parse_usage(body)
-    return Completion(choice["message"].get("content") or "", prompt, cached, completion,
-                      choice.get("finish_reason") or "stop")
-
-
-def _streamed_completion(response: httpx.Response, cancel_event: threading.Event) -> Completion | None:
-    """Assemble server-sent chunks. None when the stream ended before the reply and its usage arrived."""
+def _streamed_completion(response: httpx.Response, cancel_event: threading.Event,
+                         deadline: float) -> Completion | None:
+    """Assemble server-sent chunks. None when the stream ended, or ran past `deadline`, before the reply and its
+    usage arrived."""
     parts: list[str] = []
     usage, finish = None, ""
     for line in response.iter_lines():
         _raise_if_cancelled(cancel_event)
+        if time.monotonic() > deadline:
+            return None
         if not line.startswith("data:"):
             continue  # keep-alive comments
         data = line[5:].strip()

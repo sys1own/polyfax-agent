@@ -25,6 +25,14 @@ source .venv/bin/activate
 pip install -e .
 ```
 
+Then let Polyfax find or install the build tools:
+
+```bash
+polyfax setup-tools
+```
+
+It prints what is present, what it installed and what is still missing. `context-bundler` and `context-builder` are compiled from source the first time, which takes several minutes. On Linux it may also install `git`, `g++`, `node` or `go` with `apt-get` when it can do so without asking for a password; add `--no-system` to forbid that, or `--check-only` to install nothing at all.
+
 Give it a DeepSeek key, either in the shell:
 
 ```bash
@@ -74,8 +82,10 @@ Set the key and start the server:
 
 ```bash
 export DEEPSEEK_API_KEY=your-key
-polyfax serve --projects-dir "$HOME/polyfax-projects" --host 0.0.0.0 --port 8000 --allow-cloud-preview
+polyfax serve --projects-dir "$HOME/polyfax-projects" --host 0.0.0.0 --port 8000 --allow-cloud-preview --auto-setup
 ```
+
+`--auto-setup` runs `polyfax setup-tools` before the server starts listening. The first start in a fresh environment waits for the tools to compile; later starts find them and go straight on. It may install operating system packages with `apt-get` through passwordless `sudo`. To rule that out, leave the flag off and run `polyfax setup-tools --no-system` yourself.
 
 A warning about binding to `0.0.0.0` is expected: Cloud Shell's preview ports are reached through Google's proxy, signed in as you.
 
@@ -219,13 +229,29 @@ cd polyfax-agent && pip install .
 
 Install the toolchains for the languages you build:
 
-| Language | Needs on `PATH` |
+| Language | Needs |
 |---|---|
 | Rust | `cargo`, `rustc` |
 | Python | `python3` |
 | TypeScript, JavaScript | `node` 22.6 or newer (`tsc` is used to type-check TypeScript when present) |
 | C++20 | `g++` |
 | Go | `go` |
+
+Programs are looked for on `PATH` first, then in `~/.cargo/bin`, `~/.local/bin`, `/usr/local/go/bin`, `$CARGO_HOME/bin` and `$CARGO_TARGET_DIR/release`, so a shell that never loaded `~/.cargo/env` still finds them. Builds, the sandbox and the built-in terminal use the same list.
+
+### Setting up tools
+
+```bash
+polyfax setup-tools
+```
+
+| Tool | Needed | When missing, `setup-tools` |
+|---|---|---|
+| `git`, `python3`, `cargo`, `rustc`, `polyfax-ir` | Required | Installs `git` with `apt-get` and builds `polyfax-ir` from a source checkout. It never installs Rust itself; it prints the `rustup` command. |
+| `context-bundler`, `context-builder` | Optional | Runs `cargo install` from the pinned revision below. |
+| `g++`, `node`, `go` | Optional | Installs them with `apt-get`. |
+
+`apt-get` runs only as root or through `sudo -n`, and never with `--no-system`; otherwise the command to run is printed. `--check-only` installs nothing. The exit code is 0 when every required tool is ready and 7 otherwise. Running it again changes nothing that is already there. `polyfax serve --auto-setup` runs the same step before it starts. A packaged `node` older than 22.6 is installed but cannot run TypeScript.
 
 Because a `node` on `PATH` does not show that it can run TypeScript, Polyfax runs one typed statement through `node --experimental-strip-types`. If that fails, `polyfax capabilities` and the workspace list TypeScript as unavailable, the planner is told so, and a TypeScript build stops at cycle 0 with exit 7.
 
@@ -239,11 +265,13 @@ export DEEPSEEK_API_KEY=your-key
 
 When neither variable is exported, `polyfax` reads them from a `.env` file in the current directory; `polyfax serve` also looks in the parent of `--projects-dir`. An exported variable is never overridden, and a `.env` key is not put into the environment of child processes. The workspace can also take a key for the running session (see Verifying your API key).
 
+Every request is streamed. It gives up on a connection after 15 seconds, on a silent reply after 120 seconds and on one attempt after 10 minutes, and tries three times before the build ends with a provider error. An attempt that fails after the model started writing may still be billed by the provider, and is not in Polyfax's ledger.
+
 Prices live in `polyfax_agent/pricing.json` and can be replaced with `--pricing FILE`.
 
 ### Optional: context-bundler and context-builder
 
-With these two tools installed, repository work gains a code graph for planning and a recorded baseline. Without them Polyfax uses its own slicing and baseline code.
+With these two tools installed, repository work gains a code graph for planning and a recorded baseline. Without them Polyfax uses its own slicing and baseline code. `polyfax setup-tools` installs them; by hand the command is:
 
 ```bash
 cargo install --git https://github.com/sys1own/context-bundler --rev e9d49f0e7f315c25344b6f56d8b9f44454d70b2b context-bundler context-builder
@@ -251,7 +279,7 @@ cargo install --git https://github.com/sys1own/context-bundler --rev e9d49f0e7f3
 
 Bundling a GitHub repository into the workspace's Context Vault needs `context-bundler` and `git`.
 
-They are found on `PATH`, or through `POLYFAX_CONTEXT_BUNDLER_BIN` and `POLYFAX_CONTEXT_BUILDER_BIN`.
+They are found on `PATH` or in the directories above, or through `POLYFAX_CONTEXT_BUNDLER_BIN` and `POLYFAX_CONTEXT_BUILDER_BIN`.
 
 ---
 
@@ -324,7 +352,8 @@ If the builder stops on a behaviour the specification does not decide, an **Esca
 ### Around the chat
 
 - **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. The ID may be shortened to its first six or more characters, as the list shows it; a prefix that two projects share is refused. A message that starts with such a tag is looked up on disk first, and the tag itself is never sent to the planner. Text after it is sent only in Iterate mode, to the child project. Below it, the collapsible Workspace Context and Vault panel, described next.
-- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
+- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows. During a long model call or compile, one log row says how long it has been waiting.
+- **A run that ends is shown as ended.** If a proxy drops the event stream, the page reconnects on its own, and while a build is running it also asks for the run's status every 8 seconds. Pause or Stop on a run that has already finished reloads it and says how it ended. A build that dies on an unexpected error is logged with its traceback in the server's terminal, recorded as `RUN_FAILED` and can be resumed if the builder had got as far as storing its design.
 
 ### Workspace context and the Context Vault
 
@@ -414,7 +443,8 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
-| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`. |
+| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`. |
+| `polyfax setup-tools` | Find the build tools and install the missing ones. Options: `--check-only`, `--no-system`. Exit 0 or 7. |
 | `polyfax capabilities` | Report languages, emitters, detected tools, sandbox backend and exit codes as JSON. |
 
 A prose request goes through approval:

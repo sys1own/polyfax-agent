@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from polyfax_agent.schemas.errors import VaultError
+from polyfax_agent.storage.toolpaths import search_path
 
 CLONE_TIMEOUT_SECONDS = 60.0
 MAX_REPO_BYTES = 250 * 1024 * 1024
@@ -102,7 +103,7 @@ def parse_github_url(url: str, branch: str | None = None) -> GitHubRepo:
 def clone_env(home: Path) -> dict[str, str]:
     env = {key: os.environ[key] for key in _PASSED_ENV if os.environ.get(key)}
     env.update({"HOME": str(home), "XDG_CONFIG_HOME": str(home), "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0",
-                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "PATH": search_path()})
     return env
 
 
@@ -159,7 +160,7 @@ def _too_large(max_bytes: int) -> VaultError:
 def shallow_clone(source: GitHubRepo, work: Path, *, timeout: float = CLONE_TIMEOUT_SECONDS,
                   max_bytes: int = MAX_REPO_BYTES) -> tuple[Path, str, str]:
     """Clone into `work/src/<name>`, so maps carry the repository's name. Returns (checkout, commit sha, ref)."""
-    if not shutil.which("git"):
+    if not shutil.which("git", path=search_path()):
         raise VaultError(503, "GIT_NOT_FOUND", "git is not installed on this computer")
     home, dest = work / "home", work / "src" / source.name
     home.mkdir(exist_ok=True)

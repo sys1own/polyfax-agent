@@ -15,6 +15,10 @@ _CHECKPOINT_FIELDS = ("run_id", "status", "blueprint_digest", "completed_wave_id
                       "wave_root_0x0e", "budget_cap_usd", "payload")
 
 
+# The checkpoint status of a build that died outside the orchestrator's own verdicts; its payload holds the error.
+RUN_FAILED = "RUN_FAILED"
+
+
 def checkpoint_digest(row: dict[str, Any]) -> str:
     """Domain-separated commitment over every column of a checkpoint. It is unkeyed: it exposes an edit to the
     database, and a sealed run also records it in the manifest."""
