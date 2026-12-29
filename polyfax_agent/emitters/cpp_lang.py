@@ -12,9 +12,11 @@ ROOT = "cpp"
 
 PFJSON = r'''// Generated std-only JSON. Do not edit.
 #pragma once
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,6 +87,18 @@ struct Parser {
             }
         }
     }
+    static double real(const std::string& w) {
+        // strtod, not stod: stod throws out_of_range for a subnormal such as 1e-308, which is a finite double.
+        if (w.empty() || w[0] == '+' || w.find_first_not_of("0123456789+-.eE") != std::string::npos)
+            throw std::runtime_error("number");
+        errno = 0;
+        char* end = nullptr;
+        const double val = std::strtod(w.c_str(), &end);
+        // ERANGE with a finite result is underflow (a subnormal or zero). Only overflow is infinite.
+        if (end != w.c_str() + w.size() || !std::isfinite(val) || (errno != 0 && errno != ERANGE))
+            throw std::runtime_error("number");
+        return val;
+    }
     Value value() {
         if (++depth > 100) throw std::runtime_error("depth");
         Value v;
@@ -123,7 +137,7 @@ struct Parser {
             } else if (w == "true" || w == "false") {
                 v = Value::boolean(w == "true");
             } else if (w.find_first_of(".eE") != std::string::npos) {
-                v = Value::number(std::stod(w));
+                v = Value::number(real(w));
             } else {
                 std::int64_t n = 0;
                 auto r = std::from_chars(w.data(), w.data() + w.size(), n);
