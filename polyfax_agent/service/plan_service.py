@@ -107,9 +107,12 @@ class PlanService:
 
     def planner(self, project_id: str) -> PlannerService:
         project = self.store.project(project_id)
+        def revising(session_id: str, text: str) -> None:
+            self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": "audit"})
+
         return PlannerService(project.home, project.planner_db(),
                               lambda session_id: self.provider(project_id, session_id), self.pricing,
-                              model=self.model, daily_cap_usd=self.daily_cap_usd)
+                              model=self.model, daily_cap_usd=self.daily_cap_usd, notify=revising)
 
     def planner_spent_today(self, project_id: str) -> float:
         governor = BudgetGovernor(self.store.project(project_id).state_db(), "web", "planner", self.daily_cap_usd,

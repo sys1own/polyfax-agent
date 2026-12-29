@@ -227,7 +227,9 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
             expect = case["expect"]
             if set(expect) == {"err"}:
                 if expect["err"] not in unit.errors:
-                    outcome.fail(2, "MISSING_ERROR_TAXONOMY", f"{label}: {expect['err']} is not declared")
+                    outcome.fail(2, "MISSING_ERROR_TAXONOMY",
+                                 f"{label}: {expect['err']} is not declared; the signature of {name} declares "
+                                 f"{', '.join(unit.errors) or 'no error codes'}")
             elif set(expect) == {"ok"}:
                 problems = violations(drop_nulls(expect["ok"]), workspace.schema(unit.out_type))
                 if problems:

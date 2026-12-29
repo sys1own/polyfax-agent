@@ -35,6 +35,10 @@ TRUNCATION_RETRY_TOKENS = 8192
 PLANNER_PRO_TOKENS = 16384
 PLANNER_PRO_RETRY_TOKENS = 24576
 PLANNER_PRO_FLOOR_TOKENS = 6144
+# The provider's default effort is "high", at which one call can reason past its whole output ceiling and a
+# multi-call plan outruns both its allowance and the person waiting. "low" still reasons.
+PLANNER_EFFORT_ENV = "POLYFAX_PLANNER_REASONING_EFFORT"
+PLANNER_EFFORTS = ("low", "high", "max")
 # How often a caller that asked for it hears that a model call is still running.
 PULSE_SECONDS = 10.0
 UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more concise."
@@ -53,6 +57,14 @@ log = logging.getLogger(__name__)
 def planner_model(explicit: str | None = None) -> str:
     """The Plane 1 model: an explicit choice, else POLYFAX_PLANNER_MODEL, else the Pro model."""
     return (explicit or os.environ.get(PLANNER_MODEL_ENV) or "").strip() or ROLE_MODEL["planner"]
+
+
+def planner_effort() -> str:
+    """How hard a Pro planner call reasons: POLYFAX_PLANNER_REASONING_EFFORT, else "low"."""
+    effort = (os.environ.get(PLANNER_EFFORT_ENV) or "").strip().lower() or PLANNER_EFFORTS[0]
+    if effort not in PLANNER_EFFORTS:
+        raise PreflightError(f"{PLANNER_EFFORT_ENV} must be one of {', '.join(PLANNER_EFFORTS)}, not {effort!r}")
+    return effort
 
 
 def pulse_text(label: str, stage: str, seconds: float) -> str:
@@ -204,6 +216,7 @@ class Provider:
                  planner: str | None = None):
         self.governor = governor
         self.planner = planner_model(planner)
+        self.effort = planner_effort()
         self.transport = transport or DeepSeekTransport(Pricing.load().base_url if governor.pricing is None
                                                         else governor.pricing.base_url)
         self.calls: list[CallRecord] = []
@@ -266,8 +279,9 @@ class Provider:
         }
         estimated = estimate_tokens(system + user) + 64
         if model == PRO and role == "planner":
-            # Full reasoning. The endpoint ignores a temperature while it thinks, so none is sent.
+            # The endpoint ignores a temperature while it thinks, so none is sent.
             payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = self.effort
             wanted = max(max_tokens, PLANNER_PRO_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, wanted)
             max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it

@@ -15,7 +15,8 @@ from polyfax_agent.schemas.errors import PreflightError
 MAX_SAFE = 2**53 - 1
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 TYPE_RE = re.compile(r"^[A-Z][A-Za-z0-9]{0,47}$")
-ERROR_RE = re.compile(r"^E_[A-Z0-9_]{1,40}$")
+# "ERR_" as well as "E_": a code a user's specification names is kept as written.
+ERROR_RE = re.compile(r"^(?:E|ERR)_[A-Z0-9_]{1,40}$")
 SIGNATURE_RE = re.compile(r"^(\w+)\((\w+)\) -> (\w+)(?: ! ([A-Z0-9_|]+))?$")
 RESERVED = frozenset("""
 abstract alias as assert async auto await become bool box break byte case catch chan char class const constexpr

@@ -299,7 +299,7 @@ def test_postconditions_about_the_result_wrapper_are_read_as_about_the_result(tm
     assert any("Errors are checked by the locked cases" in a["statement"] for a in card.assumptions)
 
 
-def test_a_redrawn_contract_gets_cases_for_every_unit_again(tmp_path):
+def test_a_redrawn_contract_leaves_no_unit_without_cases(tmp_path):
     other = {**TAKE_UNIT, "name": "give", "signature": "give(TIn) -> TOut ! E_NEG|E_BIG"}
     mine = TAKE_WEAK_CASES + TAKE_BOUNDARY_CASES
     theirs = [{**c, "unit": "give"} for c in mine]
@@ -311,7 +311,21 @@ def test_a_redrawn_contract_gets_cases_for_every_unit_again(tmp_path):
     card = service(tmp_path, transport).draft("take and give")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert all(card.oracle_preview[name]["ok"] >= 2 for name in ("take", "give"))
-    assert "## UNITS\ntake, give" in _users(transport, "CASES")[-1]
+    assert "## UNITS\ngive\n" in _users(transport, "CASES")[-1], "the unit left unchanged keeps the cases it has"
+
+
+def test_a_new_shared_type_redraws_every_units_cases(tmp_path):
+    first = {"title": "take", "types": TAKE_TYPES, "assumptions": [], "open_questions": [],
+             "units": [{**TAKE_UNIT, "postconditions": ["output.remaining > 10000"]}]}
+    wider = {**first, "types": {**TAKE_TYPES, "Spare": {"n": "int"}}, "units": [TAKE_UNIT]}
+    pack = {"cases": TAKE_WEAK_CASES + TAKE_BOUNDARY_CASES}
+    transport = ScriptedTransport(planner={"CONTRACT": [first, wider], "CASES": [pack, pack]})
+    said: list[str] = []
+    planner = service(tmp_path, transport)
+    planner.notify = lambda _, text: said.append(text)
+    assert planner.draft("take from a count").card_state == "READY_FOR_APPROVAL"
+    assert len(_users(transport, "CASES")) == 2
+    assert said and said[0].startswith("Audit round 1 of 3 found ") and "output.remaining > 10000" in said[0]
 
 
 def test_a_guarded_division_does_not_condemn_the_cases_it_does_not_apply_to():

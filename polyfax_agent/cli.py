@@ -53,7 +53,7 @@ class Context:
             return provider
 
         return PlannerService(self.project.home, self.project.planner_db(), provider_for, self.pricing,
-                              model=model, daily_cap_usd=cap)
+                              model=model, daily_cap_usd=cap, notify=lambda _, text: click.echo(text, err=True))
 
 
 def _planner_options(command):

@@ -277,7 +277,7 @@ When neither variable is exported, `polyfax` reads them from a `.env` file in th
 
 Every request is streamed. It gives up on a connection after 15 seconds, on a silent reply after 120 seconds and on one attempt after 15 minutes, and tries three times before the build ends with a provider error. An attempt that fails after the model started writing may still be billed by the provider, and is not in Polyfax's ledger.
 
-A planner call on `deepseek-v4-pro` reasons before it answers, which can take minutes. The reasoning is not shown, stored or parsed; only the answer is. Its output ceiling is 16,384 tokens including the reasoning, raised once to 24,576 if the reply is cut off, and lowered (to no less than 6,144) when the daily allowance left cannot reserve that much. Every 10 seconds of a running call the log and the command line say so.
+A planner call on `deepseek-v4-pro` reasons before it answers, which can take minutes. The reasoning is not shown, stored or parsed; only the answer is. The planner asks for `low` reasoning effort: at the provider's default, `high`, one call on a large request can spend its whole output ceiling thinking. `POLYFAX_PLANNER_REASONING_EFFORT` accepts `low`, `high` or `max`. Its output ceiling is 16,384 tokens including the reasoning, raised once to 24,576 if the reply is cut off, and lowered (to no less than 6,144) when the daily allowance left cannot reserve that much. Every 10 seconds of a running call the log and the command line say so.
 
 Each planner request opens with the attached files and active repository maps, byte for byte the same in every call of a session, so the provider's prompt cache can bill the repeated part at the cached rate.
 

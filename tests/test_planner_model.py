@@ -136,10 +136,20 @@ def test_a_pro_planner_call_thinks_and_a_flash_one_does_not(tmp_path):
     flash.call("planner", "s", "u")
     thinking, plain = transport.payloads
     assert (thinking["model"], thinking["thinking"], thinking["max_tokens"]) == (PRO, {"type": "enabled"}, 16384)
-    assert "temperature" not in thinking and "reasoning_effort" not in thinking
+    assert "temperature" not in thinking and thinking["reasoning_effort"] == "low"
     assert thinking["response_format"] == {"type": "json_object"}
     assert (plain["model"], plain["thinking"], plain["temperature"], plain["max_tokens"]) == (
         FLASH, {"type": "disabled"}, 0.0, 4096)
+
+
+def test_the_reasoning_effort_can_be_raised_but_not_misspelled(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLYFAX_PLANNER_REASONING_EFFORT", "high")
+    transport = Replying(GOOD)
+    provider(tmp_path, transport)[1].call("planner", "s", "u")
+    assert transport.payloads[0]["reasoning_effort"] == "high"
+    monkeypatch.setenv("POLYFAX_PLANNER_REASONING_EFFORT", "medium")
+    with pytest.raises(PreflightError, match="low, high, max"):
+        provider(tmp_path, transport)
 
 
 def test_a_reply_cut_off_while_reasoning_is_asked_again_with_24576(tmp_path):
@@ -409,6 +419,36 @@ def test_documents_stay_in_plane_1_and_the_builder_uses_flash(tmp_path, monkeypa
     sent = json.dumps(builder)
     for secret in ("CANARY_WIRE_TABLE", "CANARY_REPO_MAP", "protocol_spec", "MODE: CONTRACT"):
         assert secret not in sent
+    studio.close()
+
+
+# ---- codes a document names ----------------------------------------------------------------------------------
+
+def test_a_code_spelled_err_can_be_declared_and_a_wrong_one_is_redrawn_in_the_cases(tmp_path):
+    """The live planner took ERR_ codes from an attached specification: they were refused as malformed, and a case
+    naming an undeclared code was reported to the contract drafter only, so no cases were ever rewritten."""
+    renamed = json.loads(json.dumps(planner_replies()).replace("E_", "ERR_"))
+    wrong = json.loads(json.dumps(renamed["CASES"]).replace("ERR_AMOUNT", "ERR_OTHER"))
+    transport = ScriptedTransport(planner={**renamed, "CASES": [wrong, renamed["CASES"]]},
+                                  compile={"check_quota": body(QUOTA_RUST.replace("E_", "ERR_"))})
+    studio, client = web(tmp_path, transport)
+    project = client.post("/api/v1/projects", json={}).json()["project_id"]
+    card = client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Check a quota."}).json()["card"]
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
+    assert "ERR_AMOUNT" in card["architecture_summary"]["units"][0]["signature"]
+    asked = [p["messages"][1]["content"] for p in transport.payloads if "MODE: CASES" in p["messages"][1]["content"]]
+    assert len(asked) == 2 and "ERR_OTHER is not declared; the signature of check_quota declares" in asked[1]
+    log = client.get(f"/api/v1/projects/{project}/events", params={"follow": False}).text
+    assert "Audit round 1 of 3 found" in log
+    if shutil.which("cargo"):
+        launched = client.post("/api/v1/runs", json={
+            "project_id": project, "session_id": card["plan_session_id"],
+            "blueprint_digest": card["blueprint_digest"], "assumptions_digest": card["assumptions_digest"],
+            "approved_assumption_ids": [a["id"] for a in card["assumptions"]], "budget_cap_usd": 0.75})
+        run_id = launched.json()["run_id"]
+        studio.runs.wait(run_id)
+        run = client.get(f"/api/v1/projects/{project}/runs/{run_id}").json()
+        assert run["verdict"] == "BUILD_CERTIFIED", run["message"]
     studio.close()
 
 

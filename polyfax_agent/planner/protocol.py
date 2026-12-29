@@ -66,7 +66,9 @@ Reply:
  "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
 CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
-or list: a function of one integer takes a record such as {"value": "int"} and returns one. Error codes look like E_NAME. A unit is a pure function of its input. Keep at most 3 units per
+or list: a function of one integer takes a record such as {"value": "int"} and returns one. Error codes look like E_NAME or ERR_NAME; keep a code the user or a document names exactly as
+written. Every code a unit returns as an error is listed after "!" in its signature. A document that puts a status
+code in a field of the response describes an ordinary output field, not an error of the signature. A unit is a pure function of its input. Keep at most 3 units per
 module.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
@@ -101,6 +103,8 @@ requirement to make the specification satisfiable.
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
+An "err" names a code from that unit's signature, spelled the same; a unit whose signature lists none is expected
+to answer "ok" every time, including when it refuses through a status field.
 Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
 distinct "nok" cases is refused. Inputs match the input type
 and satisfy the preconditions. Every case of a unit has a different input. A unit is a pure function, so one

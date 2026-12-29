@@ -9,6 +9,7 @@ import ast
 import json
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -223,7 +224,7 @@ _SURVIVOR_HINTS = {
     "ERROR_PATH_BYPASS": "one error code could be returned for another",
 }
 # An operator, a number, a boolean or a declared error code. Anything longer is a piece of the body.
-_TOKEN = r"'(?:[<>=!+\-*&|]{1,3}|and|or|\d+|true|false|True|False|E_[A-Z0-9_]+)'"
+_TOKEN = r"'(?:[<>=!+\-*&|]{1,3}|and|or|\d+|true|false|True|False|(?:E|ERR)_[A-Z0-9_]+)'"
 
 
 def survivor_summary(survivors: tuple[str, ...] | list[str]) -> str:
@@ -368,14 +369,26 @@ def _validate_directive(text: str) -> str:
     return text.strip()
 
 
+def _still_apply(before: BuildSpec | None, after: BuildSpec, cases: list[dict]) -> list[dict]:
+    """The cases of units whose contract, and every type, came through a redraw unchanged."""
+    if before is None or before.types != after.types:
+        return []
+    earlier = {u.name: u for u in before.units}
+    same = {u.name for u in after.units if earlier.get(u.name) == u}
+    return [c for c in cases if c["unit"] in same]
+
+
 class PlannerService:
     def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None, *,
-                 model: str | None = None, daily_cap_usd: float | None = None):
-        """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed."""
+                 model: str | None = None, daily_cap_usd: float | None = None,
+                 notify: Callable[[str, str], None] | None = None):
+        """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed.
+        `notify(session_id, text)` hears why a draft is being revised."""
         self.project, self.db, self.provider_for = Path(project), db, provider_for
         self.pricing = pricing or Pricing.load()
         self.planner_model = planner_model(model)
         self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
+        self.notify = notify
 
     # ---- session state ----------------------------------------------------------------------------------
 
@@ -470,9 +483,10 @@ class PlannerService:
                             not keeps_stated_terms(_wire_conflicts(*disputed), redrawn, request):
                         return disputed
                     disputed = None
+                # Cases are written against a contract: those of a unit the redraw left alone still stand.
+                cases = _still_apply(design, redrawn, cases)
                 design = redrawn
                 payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
-                cases = []
             contract_notes = ""
             early = audit(design, request, coverage=False)
             if early.infeasible:
@@ -491,7 +505,7 @@ class PlannerService:
                 wanted = [n for n in llm_units if n not in have]
                 # A unit with no cases yet is drawn whatever the findings name: a redrawn contract drops them all.
                 drawn_for = {c["unit"] for c in cases}
-                redo = [n for n in wanted if n in case_notes or n not in drawn_for] if case_notes else wanted
+                redo = [n for n in wanted if n in case_notes or n not in drawn_for]
                 if cases and thin:
                     # Coverage gaps only add to what is there; anything wrong with a unit's cases redraws them.
                     every = supplied_cases + cases
@@ -517,12 +531,18 @@ class PlannerService:
             outcome = audit(design, request)
             if outcome.passed or outcome.infeasible:
                 return design, outcome
+            if self.notify and round_number < MAX_DRAFT_ROUNDS:
+                found = "; ".join(f"{f.code}: {f.message}" for f in outcome.findings[:3])
+                self.notify(payload["session_id"], f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found "
+                                                   f"{len(outcome.findings)} problem(s); revising. {found}"[:900])
             # A predicate lives in the contract even though the oracle stage is what finds it unusable.
             # A case that breaks a postcondition may mean the postcondition is wrong, so both drafters hear it.
             in_cases = [f for f in outcome.findings if f.stage == 4 and f.code != "UNBOUND_SPEC_PREDICATE"
                         and (f.code == COVERAGE_GAP or "postcondition" not in f.message)]
             contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f not in in_cases)[:1500]
-            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:4000]
+            # A case that names an undeclared code is wrong, or its signature is: both drafters hear that too.
+            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
+                                   if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
             thin = [u.name for u in design.units if any(
                 f.code == COVERAGE_GAP and f.message.startswith(f"unit {u.name} ") for f in outcome.findings)]
             for wire in design.wire_contracts:  # say exactly where two sides of a boundary disagree
