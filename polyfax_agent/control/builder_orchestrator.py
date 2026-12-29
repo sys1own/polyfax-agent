@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -53,10 +54,12 @@ class _Halt(Exception):
 class BuilderOrchestrator:
     def __init__(self, run_dir: Path, design: BuildSpec, locked: Locked, *, db: StateDB, run_id: str,
                  provider: Provider | None = None, config: RunConfig | None = None,
-                 on_event: EventHook | None = None, repo: Path | None = None, request: str = ""):
+                 on_event: EventHook | None = None, repo: Path | None = None, request: str = "",
+                 halt_requested: Callable[[], str | None] | None = None):
         self.run_dir, self.design, self.locked, self.db, self.run_id = Path(run_dir), design, locked, db, run_id
         self.provider, self.config, self.hook = provider, config or RunConfig(), on_event
         self.repo, self.request = repo, request
+        self.halt_requested = halt_requested
         self.result = RunResult(run_id, PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR, "INTERNAL_ERROR",
                                 budget_cap_usd=self.config.budget_usd)
         self.ledger = RefutationLedger(db, run_id)
@@ -82,6 +85,14 @@ class BuilderOrchestrator:
 
     def mode(self, mode: Mode, **data: Any) -> None:
         self.emit("mode", mode=mode.value, **data)
+
+    def _check_halt(self) -> None:
+        """An operator pause or stop, honoured only between units of work so nothing half-done is kept."""
+        requested = self.halt_requested() if self.halt_requested else None
+        if requested:
+            verdict = "OPERATOR_STOPPED" if requested == "stop" else "OPERATOR_PAUSED"
+            raise _Halt(PolyfaxExitCode.STALLED_OR_ESCALATION_HALT, verdict,
+                        f"halted by the operator after {len(self.completed_waves)} committed wave(s)")
 
     def _write(self, name: str, value: Any) -> None:
         (self.run_dir / name).write_text(canonical_jcs(value), encoding="utf-8")
@@ -130,6 +141,8 @@ class BuilderOrchestrator:
         self.progress.observe(event, waves=(len(self.completed_waves), waves),
                               gates=(outcome.stages_passed if outcome else 0, 6),
                               suites=(suites, len(self.design.units)), mep_id=mep_id)
+        latest = self.progress.history[-1]
+        self.emit("progress", cause=event, progress=round(latest.progress, 4), delta=round(latest.delta, 4))
 
     # ---- entry point ------------------------------------------------------------------------------------
 
@@ -277,7 +290,10 @@ class BuilderOrchestrator:
         self.dual_checked: set[str] = set()
         compiler = SoftwareEpochContextCompiler(self.design, self.uids)
         synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
+        self.emit("plan", waves=[list(w) for w in waves],
+                  units={n: {"lane": u.lane, "language": u.language} for n, u in ws.units.items()})
         for wave_id, names in enumerate(waves):
+            self._check_halt()
             pending = [n for n in names if n not in harness.committed]
             if not pending:
                 self.completed_waves.append(wave_id)
@@ -341,9 +357,11 @@ class BuilderOrchestrator:
         todo = [n for n in names if ws.units[n].lane == "LLM_BLU_NARROW"]
         while True:
             for name in list(todo):
+                self._check_halt()
                 unit = ws.units[name]
                 attempts[name] += 1
                 self._record_prefix(compiler)
+                self.emit("unit", unit=name, wave=wave_id, attempt=attempts[name], lane=unit.lane)
                 if attempts[name] >= self.config.max_unit_repairs and name in failures and not guidance.get(name):
                     guidance[name] = synthesizer.analyse(unit, failures[name],
                                                          codes[name].body if name in codes else "")
@@ -514,6 +532,7 @@ class BuilderOrchestrator:
         for name, unit in sorted(ws.units.items()):
             if unit.lane != "LLM_BLU_NARROW":
                 continue
+            self._check_halt()
             self._record_prefix(compiler)
             spec = harness.specs[name]
             try:
@@ -687,7 +706,10 @@ class BuilderOrchestrator:
         replies: dict[str, dict] = {}
         failure = ""
         guidance = ""
+        self.emit("plan", waves=[[u.name for u in self.design.units]],
+                  units={u.name: {"lane": "LLM_BLU_NARROW", "language": u.language} for u in self.design.units})
         for attempt in range(1, self.config.max_unit_repairs + 2):
+            self._check_halt()
             self.mode(Mode.KAHN_WAVE_SYNTH if attempt == 1 else Mode.LOCAL_REPAIR, attempt=attempt)
             for path, units in grouped.items():
                 if path in replies and failure and not any(u.name in failure or path in failure for u in units):

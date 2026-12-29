@@ -5,7 +5,8 @@ from __future__ import annotations
 import math
 import os
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 import httpx
@@ -101,6 +102,7 @@ class Provider:
         self.transport = transport or DeepSeekTransport(Pricing.load().base_url if governor.pricing is None
                                                         else governor.pricing.base_url)
         self.calls: list[CallRecord] = []
+        self.observer: Callable[[str, dict[str, Any]], None] | None = None
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
              prefix_digest: str = "") -> dict[str, Any] | None:
@@ -119,6 +121,7 @@ class Provider:
             payload["temperature"] = 0.0
         payload["max_tokens"] = max_tokens
         hold = self.governor.reserve(role, model, estimate_tokens(system + user) + 64, max_tokens)
+        self._observe("start", role=role, model=model, label=label)
         try:
             done = self.transport.complete(payload)
         except BaseException:
@@ -131,4 +134,9 @@ class Provider:
             value = None
         self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, value is not None, label, prefix_digest))
+        self._observe("done", **asdict(self.calls[-1]))
         return value
+
+    def _observe(self, phase: str, **record: Any) -> None:
+        if self.observer:
+            self.observer(phase, record)

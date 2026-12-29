@@ -6,6 +6,7 @@ import json
 import shutil
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -69,16 +70,18 @@ def needs_model(design: BuildSpec) -> bool:
 def execute(project: Project, design: BuildSpec, locked: Locked, *, run_id: str, budget_usd: float,
             pricing: Pricing | None = None, transport: Transport | None = None, repo: Path | None = None,
             request: str = "", config: RunConfig | None = None, on_event: EventHook | None = None,
-            model: bool = True) -> RunResult:
+            model: bool = True, observer: Callable[[str, dict[str, Any]], None] | None = None,
+            halt_requested: Callable[[], str | None] | None = None) -> RunResult:
     db = project.state_db()
     config = config or RunConfig()
     config.budget_usd = budget_usd
     provider = None
     if model and needs_model(design):
         provider = Provider(BudgetGovernor(db, run_id, "builder", budget_usd, pricing), transport)
+        provider.observer = observer
     builder = BuilderOrchestrator(project.run_dir(run_id), design, locked, db=db, run_id=run_id,
                                   provider=provider, config=config, on_event=on_event, repo=repo,
-                                  request=request)
+                                  request=request, halt_requested=halt_requested)
     return builder.run()
 
 
