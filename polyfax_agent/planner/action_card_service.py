@@ -35,8 +35,11 @@ from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
     card_flags,
     contract_problems,
+    rejection_request,
     review_questions,
     review_results,
+    with_rejections_stated,
+    without_rejection,
     witnesses,
 )
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
@@ -426,6 +429,13 @@ def _still_apply(before: BuildSpec | None, after: BuildSpec, cases: list[dict]) 
     return [c for c in cases if c["unit"] in same]
 
 
+def _not_replaced(cases: list[dict], drawn: list[dict], names: list[str]) -> list[dict]:
+    """The cases that stay when `names` are drawn again. A unit the new reply gave nothing keeps what it had: the
+    audit judges those the same way again, and the card still shows them."""
+    replaced = set(names) & {c["unit"] for c in drawn}
+    return [c for c in cases if c["unit"] not in replaced]
+
+
 def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dict]:
     """A redraft that writes the same input again gets the approver's answer for it, not the model's."""
     by_key = {_case_key(c): c for c in corrections}
@@ -601,6 +611,7 @@ class PlannerService:
         tests = list(supplied_tests)
         disputed: tuple[BuildSpec, AuditOutcome] | None = None  # a wire contradiction sent back for checking
         repaired = False
+        asked: set[str] = set()  # units whose contract was sent back to give them something to refuse
         for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
@@ -655,12 +666,12 @@ class PlannerService:
                     cases = add_cases(every, more)[len(supplied_cases):]
                     redo = [n for n in redo if n not in thin]
                     if redo:
-                        kept = [c for c in cases if c["unit"] not in redo]
-                        cases = add_cases(kept, self._cases(payload, design, redo, case_notes))
+                        drawn = self._cases(payload, design, redo, case_notes)
+                        cases = add_cases(_not_replaced(cases, drawn, redo), drawn)
                 elif not cases or redo:
-                    kept = [c for c in cases if c["unit"] not in (redo or wanted)]
-                    drawn = self._cases(payload, design, redo or wanted, case_notes) if (redo or wanted) else []
-                    cases = kept + drawn if (redo or wanted) else []
+                    names = redo or wanted
+                    drawn = self._cases(payload, design, names, case_notes) if names else []
+                    cases = _not_replaced(cases, drawn, names) + drawn if names else []
             elif not supplied_tests:
                 reply = self._call(payload, "TESTS", {
                     "REQUEST": request, "DESIGN": self._contract_json(design),
@@ -668,6 +679,7 @@ class PlannerService:
                 tests = [{"path": str(t.get("path", "")), "content": str(t.get("content", "")),
                           "authority": "SPEC_DERIVED_PRE_IMPL"}
                          for t in reply.get("test_files") or [] if isinstance(t, dict)]
+            design = with_rejections_stated(design, asked)
             design = BuildSpec.model_validate({
                 **design.model_dump(mode="json"), "test_files": tests,
                 "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})
@@ -688,6 +700,12 @@ class PlannerService:
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
             thin = [u.name for u in design.units if any(
                 f.code == COVERAGE_GAP and f.message.startswith(f"unit {u.name} ") for f in outcome.findings)]
+            if mode == "GREENFIELD":
+                supplied = {c["unit"] for c in supplied_cases}  # theirs are not redrawn, so neither is that unit
+                for name in without_rejection(design, [(f.code, f.message) for f in outcome.findings]):
+                    if name not in supplied:
+                        asked.add(name)
+                        contract_notes = f"{contract_notes}\n{rejection_request(name)}".strip()
             for wire in design.wire_contracts:  # say exactly where two sides of a boundary disagree
                 if any(wire.contract_id in f.message for f in outcome.findings if f.stage in (2, 3)):
                     differs = schema_diff(json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs))

@@ -549,3 +549,52 @@ def test_the_web_workspace_corrects_a_case_and_admits_only_an_answered_card(tmp_
         "project_id": project, "case_id": flag["case_id"], "expect": json.loads(flag["other_expect"])})
     assert answer.status_code == 200, answer.text
     assert not answer.json()["card"]["checks"]["flags"]
+
+
+# ---- a unit that refuses nothing ------------------------------------------------------------------------------
+
+TOTAL_TYPES = {"TIn": {"amounts": "[int]"}, "TOut": {"total": "int"}}
+
+
+def total(errors="", spec="The sum of amounts."):
+    unit = {"name": "total", "language": "rust", "signature": f"total(TIn) -> TOut{errors}", "spec": spec,
+            "preconditions": [], "postconditions": ["output.total == sum(input.amounts)"]}
+    return {"title": "total", "types": TOTAL_TYPES, "units": [unit]}
+
+
+def total_cases(*amounts, refused=()):
+    cases = [{"unit": "total", "kind": "ok", "input": {"amounts": a}, "expect": {"ok": {"total": sum(a)}}}
+             for a in amounts]
+    cases += [{"unit": "total", "kind": "nok", "input": {"amounts": a}, "expect": {"err": "E_NEGATIVE"}}
+              for a in refused]
+    return {"cases": cases}
+
+
+SUMS = ([], [1], [2, 3], [5, 5], [7, 0, 2])
+REFUSING = total(" ! E_NEGATIVE", "Reject a negative amount with E_NEGATIVE, otherwise the sum of amounts.")
+
+
+def total_truth(unit, value):
+    return err("E_NEGATIVE") if min(value["amounts"], default=0) < 0 else ok({"total": sum(value["amounts"])})
+
+
+def test_a_unit_that_refuses_nothing_is_given_a_rejection_the_approver_is_told_of(tmp_path):
+    transport = Reviewer(total_truth, planner={
+        "CONTRACT": [total(), REFUSING], "CASES": [total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    assert _modes(transport) == ["CONTRACT", "CASES", "CONTRACT", "CASES", "REVIEW"]
+    assert "declares no error" in transport.payloads[2]["messages"][1]["content"]
+    [added] = [a for a in card.assumptions if "refuses some input" in a["statement"]]
+    for said in ("total refuses some input with E_NEGATIVE", "Reject a negative"):
+        assert said in added["statement"]
+
+
+def test_a_redraft_that_returns_no_cases_keeps_the_ones_already_written(tmp_path):
+    # The planner keeps the contract, and then has nothing to add to the cases.
+    transport = Reviewer(total_truth, planner={"CONTRACT": total(), "CASES": [total_cases(*SUMS), {"cases": []}]})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert card.card_state == "NEEDS_CLARIFICATION"
+    assert card.oracle_preview["total"]["ok"] == len(SUMS), card.autospec_audit["findings"]
+    assert any(f"has {len(SUMS)} and 0" in f for f in card.autospec_audit["findings"])
+    assert not any("refuses some input" in a["statement"] for a in card.assumptions)

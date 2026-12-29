@@ -21,7 +21,7 @@ from typing import Any
 from polyfax_agent.consistency.satisfiability import no_output_inputs
 from polyfax_agent.emitters.model import drop_nulls, parse_signature, values_equal
 from polyfax_agent.planner.request_parts import missing_parts
-from polyfax_agent.schemas.design import BuildSpec, UnitDesign
+from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
@@ -90,6 +90,37 @@ def contract_problems(design: BuildSpec, request: str) -> list[tuple[str, str]]:
                 "them with a declared error and write each affected postcondition as implies(<accepted>, ...), or "
                 "correct the postcondition.")))
     return problems
+
+
+# ---- a unit the audit cannot pass as drawn ------------------------------------------------------------------
+
+def without_rejection(design: BuildSpec, codes_and_messages: list[tuple[str, str]]) -> list[str]:
+    """Model-compiled units that declare no error and got no rejection case at all. The audit asks every such unit
+    for two, so drawing cases again cannot be enough where there is nothing to refuse: the contract has to change."""
+    short = {message.partition(":")[0] for code, message in codes_and_messages if code == "NO_REJECTION_SCENARIO"}
+    refused = {case.unit for case in design.cases if case.kind == "nok"}
+    return [u.name for u in design.units
+            if u.name in short and u.name not in refused and not u.emitter_kind and not _errors(u)]
+
+
+def rejection_request(name: str) -> str:
+    return (f"unit {name} declares no error and none of its cases is a rejection, and the audit asks every unit for "
+            "two. If it already refuses some input through a value it returns, keep its contract as it is. Otherwise "
+            "declare an error code in its signature for input that cannot be meant (such as a negative amount), say "
+            "which input in its spec, and record that choice in assumptions.")
+
+
+def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
+    """A rejection added for the audit changes what the program does, so it is listed for the approver."""
+    listed = {a.statement for a in design.assumptions}
+    added = []
+    for unit in design.units:
+        codes = _errors(unit) if unit.name in asked else ()
+        statement = (f"{unit.name} refuses some input with {', '.join(codes)}. Its earlier draft refused nothing and "
+                     f"the audit needs rejections to test, so check that you want this. Spec: {unit.spec[:400]}")
+        if codes and statement not in listed:
+            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=statement))
+    return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
 
 
 # ---- the independent second reading ---------------------------------------------------------------------------
