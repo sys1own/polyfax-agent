@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import shlex
 import sys
 import webbrowser
 from pathlib import Path
@@ -134,7 +135,8 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
         if preview and preview["scenarios"]:
             click.echo(f"    locked cases: {preview['ok']} ok, {preview['nok']} nok")
             for scenario in preview["scenarios"][:4]:
-                click.echo(f"      {scenario['kind']:3} {scenario['input']} -> {scenario['expect']}")
+                click.echo(f"      {scenario['case_id']}  {scenario['kind']:3} {scenario['input']} -> "
+                           f"{scenario['expect']}")
     for name, preview in card.oracle_preview.items():
         if "content" in preview:
             click.echo(f"  acceptance test {name} ({preview['authority']})")
@@ -148,6 +150,14 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
         click.echo(f"  audit: {finding}")
     for found in card.autospec_audit.get("contradictions", []):
         click.echo(f"  contradiction [{found['backend']}]: {', '.join(found['clause_ids'])}")
+    for flag in card.checks.get("flags", []):
+        how = "cannot be accepted" if flag["blocking"] else "needs your decision"
+        click.echo(f"  CHECK {flag['id']} [{flag['code']}, {how}] {flag['message']}")
+        if flag.get("other_expect"):
+            click.echo(f"    to use the second answer: polyfax plan --session {card.plan_session_id} "
+                       f"--correct {shlex.quote(flag['case_id'] + '=' + flag['other_expect'])}")
+    for note in card.checks.get("notes", []):
+        click.echo(f"  note: {note}")
     cost = card.cost_projection
     click.echo(f"  projected builder cost ({cost['builder_model']}): {cost['expected_usd']} USD expected, "
                f"{cost['worst_case_usd']} USD worst")
@@ -160,9 +170,15 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
 
 def _next_step(card: ActionCard) -> None:
     if card.card_state in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL"):
+        flags = card.checks.get("flags", [])
+        if flags:
+            click.echo(f"{len(flags)} check(s) above need a decision. Correct a case with "
+                       f"`polyfax plan --session {card.plan_session_id} --correct CASE_ID=JSON`, remove one with "
+                       "`--drop-case CASE_ID`, or accept each check by id when you approve.")
         click.echo("To build, approve exactly these digests:")
         click.echo(f"  polyfax run --session {card.plan_session_id} --approve-blueprint {card.blueprint_digest} "
-                   f"--approve-assumptions {card.assumptions_digest} --approve-all")
+                   f"--approve-assumptions {card.assumptions_digest} --approve-all"
+                   + "".join(f" --accept-flag {flag['id']}" for flag in flags))
     elif card.card_state == "NEEDS_CLARIFICATION":
         click.echo(f'  polyfax plan --session {card.plan_session_id} --answer "..."')
 
@@ -211,12 +227,12 @@ def _certify_infeasible(context: Context, design: BuildSpec, request: str, sessi
 
 
 def _approve(context: Context, session_id: str, blueprint: str | None, assumptions: str | None,
-             ids: tuple[str, ...], approve_all: bool, budget: float) -> Approval:
+             ids: tuple[str, ...], approve_all: bool, budget: float, accepted: tuple[str, ...] = ()) -> Approval:
     planner = context.planner()
     chosen = list(ids)
     if approve_all:
         chosen = assumption_ids(planner.design(session_id))
-    return planner.approve(session_id, blueprint, assumptions, chosen, budget)
+    return planner.approve(session_id, blueprint, assumptions, chosen, budget, accepted)
 
 
 @click.group()
@@ -235,6 +251,10 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @click.option("--session", help="Continue an existing plan session.")
 @click.option("--answer", help="Answer a clarification question (with --session).")
 @click.option("--edit", "edit_file", type=click.Path(exists=True), help="Replace the card's design (with --session).")
+@click.option("--correct", "corrections", multiple=True, metavar="CASE_ID=JSON",
+              help='Set what a locked case expects, as {"ok": ..} or {"err": ..} (with --session, repeatable).')
+@click.option("--drop-case", "dropped", multiple=True, metavar="CASE_ID",
+              help="Remove a locked case (with --session, repeatable).")
 @click.option("--design", "design_file", type=click.Path(exists=True), help="Audit a structured design; no model.")
 @click.option("--file", "files", multiple=True, type=click.Path(exists=True), help="Spec, schema or code input.")
 @click.option("--repo", type=click.Path(exists=True, file_okay=False), help="Plan a patch to this repository.")
@@ -243,12 +263,24 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
-def plan(context: Context, request, session, answer, edit_file, design_file, files, repo, examples, acceptance,
-         as_json, planner_model, planner_daily_cap) -> None:
+def plan(context: Context, request, session, answer, edit_file, corrections, dropped, design_file, files, repo,
+         examples, acceptance, as_json, planner_model, planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
     context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
-    if session and answer:
+    if (corrections or dropped) and (not session or answer or edit_file):
+        raise click.UsageError("--correct and --drop-case go with --session alone")
+    if corrections or dropped:
+        for text in corrections:
+            case_id, _, expected = text.partition("=")
+            try:
+                value = json.loads(expected)
+            except ValueError as exc:
+                raise PreflightError(f"--correct {case_id}: the expected result is not JSON") from exc
+            card = planner.correct_case(session, case_id, expect=value)
+        for case_id in dropped:
+            card = planner.correct_case(session, case_id, drop=True)
+    elif session and answer:
         card = planner.clarify(session, answer)
     elif session and edit_file:
         planner.edit(session, _load_design(edit_file))
@@ -285,20 +317,23 @@ def plan(context: Context, request, session, answer, edit_file, design_file, fil
 @click.option("--approve-assumptions", help="Exact assumptions_digest shown on the card.")
 @click.option("--assumption", "approved", multiple=True, help="Approved assumption id (repeatable).")
 @click.option("--approve-all", is_flag=True, help="Approve every assumption listed on that card.")
+@click.option("--accept-flag", "accepted", multiple=True,
+              help="Accept one check listed on the card, by id (repeatable). --approve-all does not cover checks.")
 @click.option("--budget", type=float, default=DEFAULT_BUDGET, show_default=True, help="Builder cap in USD.")
 @click.option("--hidden-cases", type=click.Path(exists=True), help="Host-only checks, never shown to a model.")
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
 def run(context: Context, request, session, design_file, files, repo, examples, acceptance, approve_blueprint,
-        approve_assumptions, approved, approve_all, budget, hidden_cases, as_json, planner_model,
+        approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, as_json, planner_model,
         planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
     context.plan_with(planner_model, planner_daily_cap)
     planner = context.planner()
     hidden = _hidden_cases(hidden_cases)
     if session and (approve_blueprint or approve_assumptions):
-        approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, budget)
+        approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, budget,
+                            accepted)
         payload = context.project.planner_db().load_session(session)[1]
         _run(context, approval, run_id=service.new_run_id(), session_id=session, repo=repo or payload.get("repo"),
              hidden=hidden, budget=budget, as_json=as_json)
@@ -317,7 +352,7 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
         payload = context.project.planner_db().load_session(card.plan_session_id)[1]
         _certify_infeasible(context, planner.design(card.plan_session_id), payload["request"],
                             card.plan_session_id, as_json)
-    design_only = design_file and not session and not card.assumptions
+    design_only = design_file and not session and not card.assumptions and not card.checks.get("flags")
     if design_only and card.card_state == "AWAITING_ASSUMPTIONS_APPROVAL":
         approval = planner.approve(card.plan_session_id, card.blueprint_digest, card.assumptions_digest, [], budget)
         _run(context, approval, run_id=service.new_run_id(), session_id=card.plan_session_id, repo=repo,
@@ -335,12 +370,13 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
 @click.option("--approve-assumptions")
 @click.option("--assumption", "approved", multiple=True)
 @click.option("--approve-all", is_flag=True)
+@click.option("--accept-flag", "accepted", multiple=True)
 @click.option("--budget", type=float, help="Raise the persisted cap. A lower value is refused.")
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
-def resume(context: Context, run_id, answer, approve_blueprint, approve_assumptions, approved, approve_all, budget,
-           as_json, planner_model, planner_daily_cap) -> None:
+def resume(context: Context, run_id, answer, approve_blueprint, approve_assumptions, approved, approve_all,
+           accepted, budget, as_json, planner_model, planner_daily_cap) -> None:
     """Continue a checkpointed run without paying again for verified waves."""
     context.plan_with(planner_model, planner_daily_cap)
     run_dir = context.project.resolve_run(run_id)
@@ -365,13 +401,15 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
             _show_card(card, as_json)
             click.echo(f"  revises blueprint {card.parent_blueprint_digest}")
             click.echo(f"  polyfax resume {run_id} --approve-blueprint {card.blueprint_digest} "
-                       f"--approve-assumptions {card.assumptions_digest} --approve-all")
+                       f"--approve-assumptions {card.assumptions_digest} --approve-all"
+                       + "".join(f" --accept-flag {flag['id']}" for flag in card.checks.get("flags", [])))
             sys.exit(4)
         if not approve_blueprint:
             click.echo(f"run {run_id} is waiting for your decision:")
             click.echo(f"  {certificate['certificates'][0]['ambiguous_contract_or_uid']}")
             sys.exit(4)
-        approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, cap)
+        approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, cap,
+                            accepted)
     else:
         approval = builds.resume_approval(context.project, planner, run_id, cap)
     _run(context, approval, run_id=run_id, session_id=session, repo=record["repo"], hidden=record["hidden_cases"],

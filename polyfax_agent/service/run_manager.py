@@ -119,7 +119,7 @@ class RunManager:
 
     def launch(self, project_id: str, *, session_id: str | None, blueprint_digest: str | None,
                assumptions_digest: str | None, approved_assumption_ids: list[str], budget_cap_usd: Any,
-               resume_run_id: str | None = None) -> dict[str, Any]:
+               resume_run_id: str | None = None, accepted_flag_ids: list[str] | None = None) -> dict[str, Any]:
         """Admit exactly one approved card. 400 missing digest, 409 stale or unapproved, 422 infeasible."""
         with self._admission:
             if self.active_run(project_id):
@@ -130,7 +130,8 @@ class RunManager:
             spent = 0.0
             if resume_run_id:
                 run_id, approval, session_id, repo, hidden, budget = self._resume(
-                    project_id, resume_run_id, blueprint_digest, assumptions_digest, approved_assumption_ids, budget)
+                    project_id, resume_run_id, blueprint_digest, assumptions_digest, approved_assumption_ids, budget,
+                    accepted_flag_ids or [])
                 spent = self.store.spent(project_id, run_id)
                 text = (f"Resuming {run_id}: verified waves are restored from the checkpoint and not bought "
                         f"again; cap {budget:g} USD")
@@ -139,7 +140,7 @@ class RunManager:
                     raise ServiceError(400, "session_id is required")
                 self.plans.check_session(project_id, session_id)
                 approval = planner.approve(session_id, blueprint_digest, assumptions_digest,
-                                           approved_assumption_ids, budget)
+                                           approved_assumption_ids, budget, accepted_flag_ids or [])
                 payload = project.planner_db().load_session(session_id)[1]
                 run_id, repo, hidden = service.new_run_id(), payload.get("repo"), []
                 text = INITIATION
@@ -159,7 +160,7 @@ class RunManager:
         return {"run_id": run_id, "budget_cap_usd": budget}
 
     def _resume(self, project_id: str, run_id: str, blueprint: str | None, assumptions: str | None,
-                ids: list[str], budget: float) -> tuple:
+                ids: list[str], budget: float, accepted: list[str]) -> tuple:
         project = self.store.project(project_id)
         run_dir = self.store.run_dir(project_id, run_id)
         self.store.require_intact(project_id, run_id)
@@ -188,7 +189,7 @@ class RunManager:
         approvable = enrichment in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED")
         if (certificate and certificate["certificate_tag"] == 0x27) or approvable \
                 or (enrichment and (blueprint or assumptions)):
-            approval = planner.approve(session, blueprint, assumptions, ids, cap)
+            approval = planner.approve(session, blueprint, assumptions, ids, cap, accepted)
         else:
             approval = builds.resume_approval(project, planner, run_id, cap)
         return run_id, approval, session, record["repo"], record["hidden_cases"], cap

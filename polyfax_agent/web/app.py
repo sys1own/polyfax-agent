@@ -113,6 +113,14 @@ class SessionBody(_Body):
     project_id: str
 
 
+class CaseBody(_Body):
+    project_id: str
+    case_id: str
+    expect: dict[str, Any] | None = None
+    kind: str | None = None
+    drop: bool = False
+
+
 class EscalationBody(_Body):
     project_id: str
     run_id: str
@@ -129,6 +137,7 @@ class RunBody(_Body):
     blueprint_digest: str | None = None
     assumptions_digest: str | None = None
     approved_assumption_ids: list[str] = Field(default_factory=list)
+    accepted_flag_ids: list[str] = Field(default_factory=list)
     budget_cap_usd: float | None = None
     resume_run_id: str | None = None
 
@@ -403,6 +412,11 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         changes = body.model_dump(exclude={"project_id"}, exclude_none=True)
         return studio.plans.patch(body.project_id, session_id, changes)
 
+    @app.post("/api/v1/plan/{session_id}/case")
+    def correct_case(session_id: str, body: CaseBody):
+        return studio.plans.correct_case(body.project_id, session_id, body.case_id, expect=body.expect,
+                                         kind=body.kind, drop=body.drop)
+
     @app.post("/api/v1/plan/{session_id}/reaudit")
     def reaudit(session_id: str, body: SessionBody):
         return studio.plans.reaudit(body.project_id, session_id)
@@ -423,7 +437,8 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
         return studio.runs.launch(
             body.project_id, session_id=body.session_id, blueprint_digest=body.blueprint_digest,
             assumptions_digest=body.assumptions_digest, approved_assumption_ids=body.approved_assumption_ids,
-            budget_cap_usd=body.budget_cap_usd, resume_run_id=body.resume_run_id)
+            budget_cap_usd=body.budget_cap_usd, resume_run_id=body.resume_run_id,
+            accepted_flag_ids=body.accepted_flag_ids)
 
     @app.post("/api/v1/runs/{run_id}/stop")
     def stop_run(run_id: str):

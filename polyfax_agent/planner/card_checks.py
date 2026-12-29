@@ -1,0 +1,335 @@
+"""What a person should look at on a card before approving it. Plane 1 only.
+
+The audit is the gate and is unchanged: it decides whether a design can be locked at all. These checks cover what
+it cannot decide, and each result is a flag on the card:
+
+- a locked expected value that a second, independent reading of the contract does not reproduce;
+- a part the request names that no unit provides;
+- an input the preconditions allow for which no output satisfies the postconditions.
+
+A flag is resolved by changing what it points at, or by the approver accepting it by id. A blocking flag cannot be
+accepted. Nothing here reads or runs anything the builder wrote.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+from polyfax_agent.consistency.satisfiability import no_output_inputs
+from polyfax_agent.emitters.model import drop_nulls, parse_signature, values_equal
+from polyfax_agent.planner.request_parts import missing_parts
+from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
+from polyfax_agent.schemas.errors import IntegrityError, PreflightError
+from polyfax_agent.storage.sealing import canonical_jcs
+from polyfax_agent.verify_core import predicates
+
+DISPUTED = "DISPUTED_CASE"
+MISSING = "REQUESTED_PART_MISSING"
+NO_OUTPUT = "NO_OUTPUT_POSSIBLE"
+
+
+def _identifier(*parts: str) -> str:
+    return "chk_" + hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:10]
+
+
+def contract_key(unit: UnitDesign, types: dict[str, dict[str, str]]) -> str:
+    """Changes whenever anything a witness or a refusal of it rests on changes."""
+    return _identifier(unit.signature, unit.spec, *unit.preconditions, "|", *unit.postconditions,
+                       canonical_jcs(types))
+
+
+def witnesses(design: BuildSpec, known: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Per contract key, {"inputs": canonical JSON inputs for which that unit's postconditions allow no output,
+    "complete": whether that question was answered in full}.
+
+    `known` holds earlier answers, so only a changed contract is put to the solver again."""
+    found: dict[str, Any] = {}
+    for unit in design.units:
+        key = contract_key(unit, design.types)
+        if known is not None and key in known:
+            found[key] = known[key]
+            continue
+        try:
+            _, in_type, out_type, _ = parse_signature(unit.signature)
+        except PreflightError:
+            continue
+        if unit.emitter_kind or design.mode != "GREENFIELD":
+            continue
+        inputs, complete = no_output_inputs(
+            design.types, in_type, out_type, unit.preconditions, unit.postconditions)
+        found[key] = {"inputs": [canonical_jcs(value) for value in inputs], "complete": complete}
+    return found
+
+
+def _inputs(impossible: dict[str, Any], key: str) -> list[str]:
+    return impossible.get(key, {}).get("inputs", [])
+
+
+def _errors(unit: UnitDesign) -> tuple[str, ...]:
+    try:
+        return parse_signature(unit.signature)[3]
+    except PreflightError:
+        return ()
+
+
+def contract_problems(design: BuildSpec, request: str) -> list[tuple[str, str]]:
+    """(key, what to fix) for the contract alone, asked before any case is paid for."""
+    problems = [(f"missing:{label}", f'{MISSING}: the request names "{quote}" but the design has no {label[2:]}. Add '
+                 "it as its own unit and keep every unit the design has.")
+                for label, quote in missing_parts(request, design)]
+    impossible = witnesses(design)
+    for unit in design.units:
+        inputs = _inputs(impossible, contract_key(unit, design.types))
+        if inputs:
+            problems.append((f"output:{unit.name}", (
+                f"{NO_OUTPUT}: unit {unit.name}: the preconditions allow the input {inputs[0][:300]} and no output "
+                "satisfies all of its postconditions. Exclude such inputs with a precondition, have the spec refuse "
+                "them with a declared error and write each affected postcondition as implies(<accepted>, ...), or "
+                "correct the postcondition.")))
+    return problems
+
+
+# ---- a unit the audit cannot pass as drawn ------------------------------------------------------------------
+
+def without_rejection(design: BuildSpec, codes_and_messages: list[tuple[str, str]]) -> list[str]:
+    """Model-compiled units that declare no error and got no rejection case at all. The audit asks every such unit
+    for two, so drawing cases again cannot be enough where there is nothing to refuse: the contract has to change."""
+    short = {message.partition(":")[0] for code, message in codes_and_messages if code == "NO_REJECTION_SCENARIO"}
+    refused = {case.unit for case in design.cases if case.kind == "nok"}
+    return [u.name for u in design.units
+            if u.name in short and u.name not in refused and not u.emitter_kind and not _errors(u)]
+
+
+def rejection_request(name: str) -> str:
+    return (f"unit {name} declares no error and none of its cases is a rejection, and the audit asks every unit for "
+            "two. If it already refuses some input through a value it returns, keep its contract as it is. Otherwise "
+            "declare an error code in its signature for input that cannot be meant (such as a negative amount), say "
+            "which input in its spec, and record that choice in assumptions.")
+
+
+def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
+    """A rejection added for the audit changes what the program does, so it is listed for the approver."""
+    listed = {a.statement for a in design.assumptions}
+    added = []
+    for unit in design.units:
+        codes = _errors(unit) if unit.name in asked else ()
+        statement = (f"{unit.name} refuses some input with {', '.join(codes)}. Its earlier draft refused nothing and "
+                     f"the audit needs rejections to test, so check that you want this. Spec: {unit.spec[:400]}")
+        if codes and statement not in listed:
+            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=statement))
+    return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
+
+
+# A coverage gap that only the spec can close, when the output really has one value. The wording is the audit's.
+_CONSTANT_GAP = re.compile(r"a case where the output (\S+) is not (.+?) \(if it can only be that")
+
+
+def constant_gaps(findings: list[tuple[str, str]]) -> set[tuple[str, str, str]]:
+    """(unit, output path, value) for every open gap of that kind."""
+    return {(message.split()[1], path, value.strip('"'))
+            for code, message in findings if code == "BOUNDARY_GAP"
+            for path, value in _CONSTANT_GAP.findall(message)}
+
+
+def only_constant_gaps(findings: list[tuple[str, str]]) -> bool:
+    """Whether stating constants is all that stands between this design and a passing audit."""
+    return bool(findings) and all(
+        code == "BOUNDARY_GAP" and all(_CONSTANT_GAP.match(item)
+                                       for item in message.partition(" still needs ")[2].split("; "))
+        for code, message in findings)
+
+
+def constant_request(gaps: set[tuple[str, str, str]]) -> str:
+    return "\n".join(f"unit {unit}: new cases could not show a value of the output {path} other than {value}. If no "
+                     f'allowed input can give another one, add the sentence "{path} is always {value}" to its spec '
+                     "and change nothing else; otherwise leave the unit as it is."
+                     for unit, path, value in sorted(gaps))
+
+
+def with_constants_stated(design: BuildSpec, redrawn: BuildSpec, gaps: set[tuple[str, str, str]]) -> BuildSpec:
+    """`design` with each constant the redraw states added to its unit's spec, and listed for the approver.
+
+    Nothing else of the redraw is taken, so every locked case still answers the contract it was written for."""
+    said = {u.name: u.spec for u in redrawn.units}
+    units, added = [], []
+    for unit in design.units:
+        spec = unit.spec
+        for name, path, value in sorted(gaps):
+            stated = rf"\b{re.escape(path)}\s+is\s+always\s+[\"']?{re.escape(value)}(?!\w|\.\d)"
+            if name != unit.name or not re.search(stated, said.get(name, ""), re.I):
+                continue
+            spec = f"{spec.rstrip()} {path} is always {value}."
+            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=(
+                f"{name}: its spec now says {path} is always {value}, because new cases could not show another value "
+                "and the planner found none. Check that this is right.")))
+        units.append(unit if spec == unit.spec else unit.model_copy(update={"spec": spec}))
+    if not added:
+        return design
+    return design.model_copy(update={"units": tuple(units), "assumptions": (*design.assumptions, *added)})
+
+
+# ---- the independent second reading ---------------------------------------------------------------------------
+
+def review_questions(design: BuildSpec, names: list[str], cases: list[dict[str, Any]],
+                     impossible: dict[str, Any]) -> list[dict[str, Any]]:
+    """The inputs a second reader is asked about: never the expected values, never the kind."""
+    asked = [{"id": c["case_id"], "unit": c["unit"], "input": json.loads(c["input_jcs"])}
+             for c in cases if c["unit"] in names]
+    for unit in design.units:
+        if unit.name in names:
+            asked += [{"id": f"{contract_key(unit, design.types)}-{n}", "unit": unit.name, "input": json.loads(value)}
+                      for n, value in enumerate(_inputs(impossible, contract_key(unit, design.types)))]
+    return asked
+
+
+def _same(left: str, right: str) -> bool:
+    return values_equal(drop_nulls(json.loads(left)), drop_nulls(json.loads(right)))
+
+
+def _canonical(value: Any) -> str | None:
+    try:
+        return canonical_jcs(value)
+    except (IntegrityError, TypeError, ValueError):
+        return None
+
+
+def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: dict[str, Any],
+                   replies: list[dict[str, Any]], request: str) -> dict[str, Any]:
+    """Compare a second reading with the drafted cases. A case it did not answer counts as unchecked."""
+    answers: dict[str, dict[str, Any]] = {}
+    parts: list[dict[str, str]] = []
+    said = " ".join(request.split()).lower()
+    names = {u.name for u in design.units}
+    for reply in replies:
+        for raw in reply.get("answers") or []:
+            if isinstance(raw, dict) and "expect" in raw:
+                answers[str(raw.get("id"))] = raw
+        for raw in reply.get("parts") or []:
+            if not isinstance(raw, dict):
+                continue
+            quote = " ".join(str(raw.get("quote", "")).split())
+            units = raw.get("units")
+            # Only words the request really holds, and only when no unit at all is named for them.
+            unprovided = isinstance(units, list) and not names & set(map(str, units))
+            if unprovided and len(quote) >= 2 and quote.lower() in said:
+                parts.append({"part": str(raw.get("part") or quote)[:120], "quote": quote[:200]})
+    disputes, checked = [], []
+    for case in cases:
+        raw = answers.get(case["case_id"])
+        if raw is None:
+            continue
+        expect = raw["expect"]
+        if expect is not None and not (isinstance(expect, dict) and len(expect) == 1 and set(expect) <= {"ok", "err"}):
+            continue
+        other = _canonical(expect)
+        if other is None:
+            continue
+        checked.append(_case_mark(case))
+        if expect is None or not _same(case["expect_jcs"], other):
+            kind = raw.get("kind")
+            disputes.append({"unit": case["unit"], "input_jcs": case["input_jcs"], "expect_jcs": case["expect_jcs"],
+                             "other_jcs": other, "other_kind": kind if kind in ("ok", "nok") else ""})
+    refused, accepted = [], []
+    for unit in design.units:
+        key = contract_key(unit, design.types)
+        for n, value in enumerate(_inputs(impossible, key)):
+            expect = (answers.get(f"{key}-{n}") or {}).get("expect")
+            if isinstance(expect, dict) and set(expect) == {"err"} and str(expect["err"]) in _errors(unit):
+                refused.append({"contract": key, "input_jcs": value, "code": str(expect["err"])})
+            elif isinstance(expect, dict) and set(expect) == {"ok"}:
+                accepted.append({"contract": key, "input_jcs": value})
+    return {"status": "done", "disputes": disputes, "checked": checked, "parts": parts,
+            "units": sorted(names), "refused": refused, "accepted": accepted}
+
+
+def _case_mark(case: dict[str, Any]) -> str:
+    return _identifier(case["unit"], case["input_jcs"], case["expect_jcs"])
+
+
+# ---- flags -----------------------------------------------------------------------------------------------------
+
+def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossible: dict[str, Any],
+               planned: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+    """(flags, notes) for the design as it is now. `planned` lists the ids of the cases the planner wrote."""
+    flags: list[dict[str, Any]] = []
+    notes: list[str] = []
+
+    def flag(code: str, unit: str, message: str, *key: str, blocking: bool = False, **extra: Any) -> None:
+        flags.append({"id": _identifier(code, unit, *key), "code": code, "unit": unit, "message": message,
+                      "blocking": blocking, **extra})
+
+    cases = [c.model_dump(mode="json") for c in design.cases]
+    by_input = {(c["unit"], c["input_jcs"]): c for c in cases}
+    designs = {u.name: u for u in design.units}
+    for item in review.get("disputes", []):
+        case = by_input.get((item["unit"], item["input_jcs"]))
+        if case is None or case["expect_jcs"] != item["expect_jcs"]:
+            continue  # corrected, dropped or redrawn since
+        other = item["other_jcs"]
+        undecided = other == "null"
+        second = "says the spec does not decide this input" if undecided else f"gets {other[:300]}"
+        message = (f"{case['case_id']}: input {case['input_jcs'][:300]} is locked as {case['expect_jcs'][:300]}; a "
+                   f"second reading of the contract {second}.")
+        answer = {} if undecided else json.loads(other)
+        if "ok" in answer:
+            try:
+                broken = [p for p in designs[item["unit"]].postconditions
+                          if not predicates.evaluate(p, json.loads(case["input_jcs"]), answer["ok"])]
+            except PreflightError:  # a hand edit left a predicate that does not parse: the audit says so
+                broken = []
+            if broken:
+                message += f" That second answer breaks the postcondition {broken[0]}."
+        flag(DISPUTED, item["unit"], message, case["input_jcs"], case["expect_jcs"], other,
+             case_id=case["case_id"], other_expect="" if undecided else other, other_kind=item["other_kind"])
+
+    for label, quote in missing_parts(request, design):
+        flag(MISSING, "", f'The request says "{quote}", and no unit is {label}.', label)
+    if review.get("units") == sorted(designs):
+        for part in review.get("parts", []):
+            flag(MISSING, "", f'The request says "{part["quote"]}", and a second reading finds no unit for '
+                              f'{part["part"]}.', part["quote"])
+
+    refused = {(r["contract"], r["input_jcs"]): r["code"] for r in review.get("refused", [])}
+    accepted = {(r["contract"], r["input_jcs"]) for r in review.get("accepted", [])}
+    for unit in design.units:
+        key = contract_key(unit, design.types)
+        inputs = _inputs(impossible, key)
+        if not inputs and not impossible.get(key, {}).get("complete", True):
+            notes.append(f"{unit.name}: whether its postconditions can be met on every allowed input was only partly "
+                         "checked.")
+        open_inputs = [value for value in inputs if (key, value) not in refused]
+        if inputs and not open_inputs:
+            notes.append(f"{unit.name}: no output satisfies the postconditions for {inputs[0][:200]}; a second "
+                         f"reading says the unit refuses it with {refused[key, inputs[0]]}.")
+        if not open_inputs:
+            continue
+        codes = _errors(unit)
+        message = (f"{unit.name}: the preconditions allow {open_inputs[0][:300]} and no output satisfies every "
+                   "postcondition. ")
+        if not codes:
+            message += "The unit declares no error, so no implementation can pass on this input."
+        elif (key, open_inputs[0]) in accepted:
+            message += "A second reading says the unit accepts this input, so no implementation could pass on it."
+        else:
+            message += "Unless the unit refuses this input with an error, no implementation can pass on it."
+        flag(NO_OUTPUT, unit.name, message, key, blocking=not codes)
+
+    status = review.get("status", "")
+    # A case the approver has answered is theirs, not the planner's, and needs no second reading.
+    written = [c for c in cases if c["case_id"] in set(planned) and c["unit"] in designs
+               and c["authority"] == "SPEC_DERIVED_PRE_IMPL"]
+    if written:
+        seen = set(review.get("checked", []))
+        unchecked = sum(_case_mark(c) not in seen for c in written)
+        if status == "done":
+            notes.append(f"Expected values: {len(written) - unchecked} of {len(written)} locked case(s) the planner "
+                         "wrote were read a second time."
+                         + (f" {unchecked} were not." if unchecked else "")
+                         + (f" {review['failed']}" if review.get("failed") else ""))
+        else:
+            notes.append("Expected values were not independently rechecked"
+                         + (f": {status}" if status else "") + ".")
+    return flags, [re.sub(r"\s+", " ", n) for n in notes]

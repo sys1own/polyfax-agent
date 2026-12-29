@@ -247,9 +247,15 @@ class PlanService:
             return "These requirements contradict each other. The solver's proof is below; nothing was built."
         if state == "REFUSED":
             return "The design still fails its audit after several rounds, so this card cannot be approved."
+        flags = card.get("checks", {}).get("flags", [])
         if state == "NEEDS_CLARIFICATION":
-            questions = " ".join(card["open_questions"][:3]) or " ".join(card["autospec_audit"].get("findings", [])[:3])
+            questions = (" ".join(card["open_questions"][:3])
+                         or " ".join(card["autospec_audit"].get("findings", [])[:3])
+                         or " ".join(f["message"] for f in flags if f["blocking"]))
             return f"{head}\n\nI need one decision before this can be locked. {questions}"
+        if flags:
+            return (f"{head}\n\nThe design passed its audit, but {len(flags)} check(s) on the card need your decision "
+                    "before it can be approved. Nothing is built until then.")
         if state == "AWAITING_ASSUMPTIONS_APPROVAL":
             return f"{head}\n\nReview the assumptions I inferred. Nothing is built until you approve them."
         return f"{head}\n\nThe design passed its audit. Check the card, then approve it to start the builder."
@@ -397,6 +403,16 @@ class PlanService:
         if card.card_state == "INFEASIBLE":
             view["run_id"] = self.certify(project_id, session_id)
         return view
+
+    def correct_case(self, project_id: str, session_id: str, case_id: str, *, expect: dict[str, Any] | None = None,
+                     kind: str | None = None, drop: bool = False) -> dict[str, Any]:
+        """The approver's answer for one locked case. The card is audited again and gets new digests."""
+        self.check_session(project_id, session_id)
+        card = self.planner(project_id).correct_case(session_id, case_id, expect=expect, kind=kind, drop=drop)
+        self.broker.publish(project_id, session_id, "card_ready", {
+            "text": f"Case {case_id} {'removed' if drop else 'corrected'} by hand: {card.card_state}",
+            "state": card.card_state})
+        return self.view(project_id, card)
 
     def escalation(self, project_id: str, session_id: str, run_id: str, answer: str) -> dict[str, Any]:
         """A revision card answering a builder that stopped on an undecided behaviour."""

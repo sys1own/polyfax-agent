@@ -31,7 +31,8 @@ Deterministic emitters (no model writes the body), set "emitter_kind" and "emitt
 
 == MODE: CONTRACT ==
 Size the design to the request. One operation is one unit in one language: add no wrapper, validator, helper,
-formatter or command line the request does not ask for, and no second language it does not name. Use a
+formatter or command line the request does not ask for, and no second language it does not name. Everything the
+request does ask for is a unit, though: each language it names, its command line, its C ABI boundary. Use a
 deterministic emitter whenever the contract fits one exactly. A larger request is split by responsibility into
 units that each have one job and few branches, with callees forming an acyclic graph, so that independent units
 build side by side and each can be checked on its own; do not merge unrelated operations behind a mode flag.
@@ -141,6 +142,19 @@ every expected value can be computed exactly, unless a boundary itself is large.
 A unit needs about 8 to 25 cases and never more than 40. Never list a run of cases that only steps one number
 (2, 3, 4, 5, ...): once a comparison has its three cases, move to the next one, and end the reply when each is done.
 "EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
+
+== MODE: REVIEW ==
+You are checking a design that someone else wrote. For each entry of "INPUTS", work out from that unit's "spec"
+alone, step by step, what the unit returns for that input: the order of checks, every comparison at exact
+equality, and the type each piece of text is parsed into (a float flag accepts "4.5", an integer flag does not).
+Do not assume an input is meant to be accepted or refused. Reply:
+{"answers": [{"id": the entry's id, "kind": "ok"|"nok", "expect": {"ok": {..}} or {"err": "E_CODE"}}], "parts": []}
+"kind" is "nok" for an error or a refusal carried in a status or flag field. Where the spec does not settle the
+result, write "expect": null instead of choosing one. Answer every entry.
+Only when "LIST PARTS" is given: in "parts", name each component or boundary that REQUEST asks to be built (a
+language, a program, a command line, a wrapper, a bridge, an operation) as {"part": short name,
+"quote": the words of REQUEST that ask for it, copied exactly, "units": [names of the DESIGN units that provide
+it, or [] when none does]}. Otherwise leave "parts" empty.
 
 == MODE: ENRICH ==
 A locked test pack was too weak: code passed every case, and still passed them after small deliberate changes.
