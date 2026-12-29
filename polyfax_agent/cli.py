@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -12,15 +15,15 @@ from pydantic import ValidationError
 
 from polyfax_agent.control import service
 from polyfax_agent.control.deepseek_provider import Provider
-from polyfax_agent.control.run_model import RunConfig, RunResult
+from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
-from polyfax_agent.docs_writer.dossier import finalize
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
-from polyfax_agent.planner.action_card_service import Approval, PlannerService, assumption_ids, card_blueprint_digest
+from polyfax_agent.planner.action_card_service import Approval, PlannerService, assumption_ids
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
-from polyfax_agent.schemas.errors import IntegrityError, PolyfaxError, PreflightError
+from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
+from polyfax_agent.service import builds
 from polyfax_agent.storage.sealing import canonical_jcs
 
 DEFAULT_BUDGET = 0.50
@@ -141,49 +144,27 @@ def _report(context: Context, result: RunResult, as_json: bool) -> None:
     click.echo(f"  spent {result.spent_usd:.6f} USD; dossier {run_dir / 'BUILD_DOSSIER.md'}")
 
 
-def _finish(context: Context, result: RunResult, session_id: str | None, as_json: bool) -> None:
-    finalize(context.project.run_dir(result.run_id), result, context.project.state_db(), session_id)
+def _finish(context: Context, result: RunResult, as_json: bool) -> None:
     _report(context, result, as_json)
     sys.exit(int(result.exit_code))
 
 
 def _run(context: Context, approval: Approval, *, run_id: str, session_id: str, repo: str | None,
          hidden: list[dict], budget: float, as_json: bool) -> None:
-    run_dir = context.project.run_dir(run_id)
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run.json").write_text(json.dumps({
-        "run_id": run_id, "session_id": session_id, "repo": repo, "approval_digest": approval.approval_digest,
-        "hidden_cases": hidden}), encoding="utf-8")
-    locked = approval.locked
-    if hidden:
-        from polyfax_agent.consistency.blueprint_builder import lock_design
-
-        locked = lock_design(approval.design, approval.approval_digest, hidden_suite=hidden)
-
     def progress(event: dict) -> None:
         if not as_json and event["type"] in ("mode", "wave_commit", "gates", "escalation"):
             detail = " ".join(f"{k}={v}" for k, v in event.items() if k not in ("type", "wave_root", "detail"))
             click.echo(f"  [{event['type']}] {detail}", err=True)
 
-    result = service.execute(context.project, approval.design, locked, run_id=run_id, budget_usd=budget,
-                             pricing=context.pricing, transport=context.transport,
-                             repo=Path(repo) if repo else None, request=approval.request,
-                             config=RunConfig(hidden_cases=tuple(hidden)), on_event=progress)
-    _finish(context, result, session_id, as_json)
+    result = builds.run_approved(context.project, approval, run_id=run_id, session_id=session_id, repo=repo,
+                                 hidden=hidden, budget=budget, pricing=context.pricing,
+                                 transport=context.transport, on_event=progress)
+    _finish(context, result, as_json)
 
 
 def _certify_infeasible(context: Context, design: BuildSpec, request: str, session_id: str, as_json: bool) -> None:
-    """A contradiction is a result in its own right: seal it as a zero-build run."""
-    from polyfax_agent.consistency.blueprint_builder import lock_design
-
-    try:
-        locked = lock_design(design, "0" * 64)
-    except (PreflightError, ValueError, KeyError, TypeError):
-        design = design.model_copy(update={"types": {}, "units": (), "cases": (), "test_files": ()})
-        locked = lock_design(design, "0" * 64)
-    result = service.execute(context.project, design, locked, run_id=service.new_run_id(), budget_usd=0.0,
-                             pricing=context.pricing, request=request, model=False)
-    _finish(context, result, session_id, as_json)
+    result = builds.certify_infeasible(context.project, design, request, session_id, context.pricing)
+    _finish(context, result, as_json)
 
 
 def _approve(context: Context, session_id: str, blueprint: str | None, assumptions: str | None,
@@ -337,16 +318,7 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
             sys.exit(4)
         approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, cap)
     else:
-        design = _load_design(str(run_dir / "design.json"))
-        payload = context.project.planner_db().load_session(session)[1]
-        from polyfax_agent.consistency.blueprint_builder import lock_design
-
-        locked = lock_design(design, record["approval_digest"], hidden_suite=record["hidden_cases"])
-        if locked.blueprint_digest != state["blueprint_digest"]:
-            raise IntegrityError("the stored design or hidden suite no longer matches the locked blueprint")
-        if card_blueprint_digest(design) != card_blueprint_digest(planner.design(session)):
-            raise IntegrityError("the run design differs from the approved card")
-        approval = Approval(design, locked, cap, payload["request"], None, record["approval_digest"])
+        approval = builds.resume_approval(context.project, planner, run_id, cap)
     _run(context, approval, run_id=run_id, session_id=session, repo=record["repo"], hidden=record["hidden_cases"],
          budget=cap, as_json=as_json)
 
@@ -414,6 +386,44 @@ def export(context: Context, target, mode, out, destination) -> None:
 def capabilities() -> None:
     """Show languages, emitters, tools and the sandbox backend found on this machine."""
     click.echo(json.dumps(service.capabilities(), indent=2))
+
+
+@cli.command()
+@click.option("--projects-dir", default="polyfax-projects", show_default=True, type=click.Path(file_okay=False),
+              help="Directory that holds web workspace projects.")
+@click.option("--provider", type=click.Choice(["deepseek"]), default="deepseek", show_default=True)
+@click.option("--pricing", default=None, type=click.Path(exists=True, dir_okay=False), help="Override pricing.json.")
+@click.option("--host", default="127.0.0.1", show_default=True)
+@click.option("--port", default=8000, show_default=True, type=int)
+@click.option("--open", "open_browser", is_flag=True, help="Open the workspace in a browser.")
+@click.pass_context
+def serve(ctx: click.Context, projects_dir: str, provider: str, pricing: str | None, host: str, port: int,
+          open_browser: bool) -> None:
+    """Run the local web workspace."""
+    try:
+        import uvicorn
+
+        from polyfax_agent.service.studio import Studio
+        from polyfax_agent.web.app import LOCAL_HOSTS, create_app
+    except ImportError as exc:
+        raise PreflightError(f"the web workspace needs its dependencies installed: {exc}") from exc
+    if host not in LOCAL_HOSTS:
+        click.echo(f"warning: binding to {host} exposes a shell to the network; use 127.0.0.1", err=True)
+    context = ctx.parent.obj
+    studio = Studio(projects_dir, provider=provider, pricing=pricing or ctx.parent.params.get("pricing"),
+                    transport=context.transport)
+    token = os.environ.get("POLYFAX_WEB_TOKEN") or secrets.token_urlsafe(24)
+    shown = "127.0.0.1" if host in ("0.0.0.0", "::") else (f"[{host}]" if ":" in host else host)
+    url = f"http://{shown}:{port}/?token={token}"
+    click.echo(f"Polyfax workspace: {url}")
+    click.echo(f"Projects: {studio.store.root}")
+    if open_browser:
+        webbrowser.open(url)
+    hosts = LOCAL_HOSTS | ({host} - {"0.0.0.0", "::"})
+    try:
+        uvicorn.run(create_app(studio, token=token, hosts=hosts), host=host, port=port, log_level="warning")
+    finally:
+        studio.close()
 
 
 def main(argv: list[str] | None = None, transport: Any = None) -> None:

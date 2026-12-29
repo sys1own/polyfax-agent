@@ -1,0 +1,392 @@
+"""The local web server: a thin HTTP, SSE and WebSocket skin over the headless services.
+
+It listens on localhost, sends a strict Content-Security-Policy, refuses foreign Host and Origin headers, and
+asks for the per-launch access token on every API call, because one of those calls opens a shell.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import json
+import secrets
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from polyfax_agent.schemas.errors import (
+    BudgetExhausted,
+    CardError,
+    IntegrityError,
+    PolyfaxError,
+    PreflightError,
+    ProviderError,
+    SecurityError,
+    ToolchainFault,
+)
+from polyfax_agent.service import sse_v2
+from polyfax_agent.service.errors import ServiceError
+from polyfax_agent.service.studio import Studio
+
+STATIC = Path(__file__).resolve().parents[1] / "static"
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; "
+       "connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; "
+       "frame-ancestors 'none'; form-action 'self'")
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CSP, "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer", "Cross-Origin-Resource-Policy": "same-origin",
+}
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_UPLOAD = 2 * 1024 * 1024
+
+
+class _Body(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ProjectBody(_Body):
+    name: str = ""
+    parent_id: str | None = None
+
+
+class RepoBody(_Body):
+    path: str = ""
+
+
+class TurnBody(_Body):
+    project_id: str
+    message: str
+    session_id: str | None = None
+
+
+class ImportBody(_Body):
+    project_id: str
+    design: dict[str, Any]
+    request: str = ""
+    direct: bool = False
+
+
+class PatchBody(_Body):
+    project_id: str
+    assumptions: list[dict[str, Any]] = Field(default_factory=list)
+    units: list[dict[str, Any]] = Field(default_factory=list)
+    mode: str | None = None
+    title: str | None = None
+    summary: str | None = None
+
+
+class SessionBody(_Body):
+    project_id: str
+
+
+class EscalationBody(_Body):
+    project_id: str
+    run_id: str
+    answer: str
+
+
+class RunBody(_Body):
+    project_id: str
+    session_id: str | None = None
+    blueprint_digest: str | None = None
+    assumptions_digest: str | None = None
+    approved_assumption_ids: list[str] = Field(default_factory=list)
+    budget_cap_usd: float | None = None
+    resume_run_id: str | None = None
+
+
+class HaltBody(_Body):
+    action: str
+
+
+class ExportBody(_Body):
+    mode: str
+
+
+def _status(exc: PolyfaxError) -> int:
+    if isinstance(exc, (CardError, ServiceError)):
+        return exc.http_status
+    if isinstance(exc, (IntegrityError, SecurityError)):
+        return 422
+    if isinstance(exc, ProviderError):
+        return 502
+    if isinstance(exc, (BudgetExhausted, ToolchainFault)):
+        return 409
+    if isinstance(exc, PreflightError):
+        return 400
+    return 409
+
+
+def _problem(status: int, code: str, message: str) -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status,
+                        headers=SECURITY_HEADERS)
+
+
+def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str] = LOCAL_HOSTS) -> FastAPI:
+    app = FastAPI(title="Polyfax workspace", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.studio = studio
+
+    def cookie_name(port: int | None) -> str:
+        return f"polyfax_token_{port or 80}"
+
+    def host_ok(header: str) -> bool:
+        try:
+            return urlsplit("//" + header).hostname in hosts
+        except ValueError:
+            return False
+
+    def origin_ok(origin: str | None, host: str) -> bool:
+        return origin is None or urlsplit(origin).netloc == host
+
+    def token_ok(cookies: dict[str, str], headers, port: int | None) -> bool:
+        if token is None:
+            return True
+        offered = headers.get("x-polyfax-token") or cookies.get(cookie_name(port)) or ""
+        return secrets.compare_digest(offered.encode(), token.encode())
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        host = request.headers.get("host", "")
+        if not host_ok(host):
+            return _problem(403, "FOREIGN_HOST", "this server answers only to localhost")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and \
+                not origin_ok(request.headers.get("origin"), host):
+            return _problem(403, "FOREIGN_ORIGIN", "cross-origin requests are refused")
+        if request.url.path.startswith("/api/") and \
+                not token_ok(request.cookies, request.headers, request.url.port):
+            return _problem(401, "TOKEN_REQUIRED", "open the link that `polyfax serve` printed")
+        try:
+            response = await call_next(request)
+        except Exception as exc:  # never a bare traceback to the browser
+            return _problem(500, "INTERNAL_ERROR", f"{type(exc).__name__}: {exc}"[:400])
+        for name, value in SECURITY_HEADERS.items():
+            response.headers[name] = value
+        if request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
+
+    @app.exception_handler(PolyfaxError)
+    async def refused(_: Request, exc: PolyfaxError):
+        return _problem(_status(exc), type(exc).__name__, str(exc)[:1200])
+
+    @app.exception_handler(RequestValidationError)
+    async def malformed(_: Request, exc: RequestValidationError):
+        first = exc.errors()[0]
+        return _problem(400, "MALFORMED_REQUEST", f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}")
+
+    # ---- page and assets --------------------------------------------------------------------------------
+
+    @app.get("/")
+    def index(request: Request):
+        offered = request.query_params.get("token")
+        if token is not None and offered is not None:
+            if not secrets.compare_digest(offered.encode(), token.encode()):
+                return _problem(401, "TOKEN_REQUIRED", "that link is from an earlier launch")
+            response = RedirectResponse("/", status_code=303)
+            response.set_cookie(cookie_name(request.url.port), token, httponly=True, samesite="strict", path="/")
+            return response
+        return FileResponse(STATIC / "index.html", media_type="text/html")
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return FileResponse(STATIC / "favicon.ico", media_type="image/x-icon")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+    # ---- capabilities and projects ----------------------------------------------------------------------
+
+    @app.get("/api/v1/capabilities")
+    def capabilities():
+        return studio.capabilities()
+
+    @app.get("/api/v1/projects")
+    def projects():
+        return {"projects": studio.projects()}
+
+    @app.post("/api/v1/projects")
+    def create_project(body: ProjectBody):
+        return studio.store.create(body.name, body.parent_id)
+
+    @app.get("/api/v1/projects/{project_id}")
+    def project(project_id: str):
+        return studio.project(project_id)
+
+    @app.patch("/api/v1/projects/{project_id}")
+    def rename(project_id: str, body: ProjectBody):
+        return studio.store.update(project_id, name=body.name.strip()[:120] or "Untitled project")
+
+    @app.delete("/api/v1/projects/{project_id}")
+    def trash(project_id: str):
+        studio.trash(project_id)
+        return {"trashed": project_id}
+
+    @app.post("/api/v1/projects/{project_id}/restore")
+    def restore(project_id: str):
+        return studio.store.restore(project_id)
+
+    @app.post("/api/v1/projects/{project_id}/uploads")
+    async def upload(project_id: str, file: Annotated[UploadFile, File()]):
+        data = await file.read(_MAX_UPLOAD + 1)
+        return await asyncio.to_thread(studio.plans.upload, project_id, file.filename or "", data)
+
+    @app.delete("/api/v1/projects/{project_id}/uploads/{name}")
+    def remove_upload(project_id: str, name: str):
+        return studio.plans.remove_upload(project_id, name)
+
+    @app.post("/api/v1/projects/{project_id}/repo")
+    def attach_repo(project_id: str, body: RepoBody):
+        return studio.plans.attach_repo(project_id, body.path.strip())
+
+    # ---- planning (never builds) ------------------------------------------------------------------------
+
+    @app.post("/api/v1/plan/chat")
+    def chat(body: TurnBody):
+        return studio.plans.turn(body.project_id, body.message, session_id=body.session_id)
+
+    @app.post("/api/v1/plan/direct")
+    def direct(body: TurnBody):
+        return studio.plans.turn(body.project_id, body.message, session_id=body.session_id, direct=True)
+
+    @app.post("/api/v1/plan/import")
+    def import_design(body: ImportBody):
+        return studio.plans.import_design(body.project_id, body.design, body.request, body.direct)
+
+    @app.get("/api/v1/plan/{session_id}")
+    def card(session_id: str, project_id: str):
+        return studio.plans.card(project_id, session_id)
+
+    @app.patch("/api/v1/plan/{session_id}/card")
+    def patch_card(session_id: str, body: PatchBody):
+        changes = body.model_dump(exclude={"project_id"}, exclude_none=True)
+        return studio.plans.patch(body.project_id, session_id, changes)
+
+    @app.post("/api/v1/plan/{session_id}/reaudit")
+    def reaudit(session_id: str, body: SessionBody):
+        return studio.plans.reaudit(body.project_id, session_id)
+
+    @app.post("/api/v1/plan/{session_id}/escalation")
+    def escalation(session_id: str, body: EscalationBody):
+        return studio.plans.escalation(body.project_id, session_id, body.run_id, body.answer)
+
+    # ---- runs -------------------------------------------------------------------------------------------
+
+    @app.post("/api/v1/runs")
+    def launch(body: RunBody):
+        return studio.runs.launch(
+            body.project_id, session_id=body.session_id, blueprint_digest=body.blueprint_digest,
+            assumptions_digest=body.assumptions_digest, approved_assumption_ids=body.approved_assumption_ids,
+            budget_cap_usd=body.budget_cap_usd, resume_run_id=body.resume_run_id)
+
+    base = "/api/v1/projects/{project_id}/runs/{run_id}"
+
+    @app.get(base)
+    def run_view(project_id: str, run_id: str):
+        return studio.run(project_id, run_id)
+
+    @app.post(base + "/halt")
+    def halt(project_id: str, run_id: str, body: HaltBody):
+        return studio.runs.halt(project_id, run_id, body.action)
+
+    @app.get(base + "/audit")
+    def audit(project_id: str, run_id: str):
+        return studio.store.audit(project_id, run_id)
+
+    @app.post(base + "/verify")
+    def verify(project_id: str, run_id: str):
+        return studio.store.verify(project_id, run_id)
+
+    @app.get(base + "/files")
+    def files(project_id: str, run_id: str):
+        return studio.store.files(project_id, run_id)
+
+    @app.get(base + "/file")
+    def read_file(project_id: str, run_id: str, path: str):
+        return studio.store.read_file(project_id, run_id, path)
+
+    @app.get(base + "/diff")
+    def diff(project_id: str, run_id: str):
+        return studio.store.diff(project_id, run_id)
+
+    @app.get(base + "/documents/{kind}")
+    def document(project_id: str, run_id: str, kind: str):
+        return studio.store.document(project_id, run_id, kind)
+
+    @app.get(base + "/evidence")
+    def evidence(project_id: str, run_id: str):
+        return studio.store.evidence(project_id, run_id)
+
+    @app.post(base + "/spec")
+    def refresh_spec(project_id: str, run_id: str):
+        return studio.plans.refresh_spec(project_id, run_id)
+
+    @app.post(base + "/export")
+    def export(project_id: str, run_id: str, body: ExportBody):
+        return studio.store.export(project_id, run_id, body.mode)
+
+    @app.get(base + "/export/{name}")
+    def download(project_id: str, run_id: str, name: str):
+        return FileResponse(studio.store.export_path(project_id, run_id, name), filename=name,
+                            media_type="application/octet-stream")
+
+    # ---- live events ------------------------------------------------------------------------------------
+
+    @app.get("/api/v1/projects/{project_id}/events")
+    def events(project_id: str, request: Request, after: int = 0, follow: bool = True) -> Response:
+        studio.store.path(project_id)
+        last = request.headers.get("last-event-id", "")
+        start = max(after, int(last)) if last.isdigit() else after
+        return StreamingResponse(studio.broker.stream(project_id, start, follow=follow),
+                                 media_type="text/event-stream", headers=dict(sse_v2.HEADERS))
+
+    # ---- terminal ---------------------------------------------------------------------------------------
+
+    @app.websocket("/api/v1/terminal/ws")
+    async def terminal(socket: WebSocket, project_id: str = "", cols: int = 100, rows: int = 12) -> None:
+        host = socket.headers.get("host", "")
+        if not (host_ok(host) and origin_ok(socket.headers.get("origin"), host)
+                and token_ok(socket.cookies, socket.headers, socket.url.port)):
+            await socket.close(code=4403)
+            return
+        try:
+            where = studio.store.path(project_id) if project_id else None
+        except PolyfaxError:
+            where = None
+        await socket.accept()
+        session = studio.terminals.open(where, cols, rows)
+        if session is None:
+            await socket.send_text("\r\nToo many terminals are open. Close one and try again.\r\n")
+            await socket.close(code=4429)
+            return
+
+        async def pump() -> None:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            while True:
+                chunk = await asyncio.to_thread(session.read, 0.25)
+                if chunk is None:
+                    await socket.close()
+                    return
+                if chunk:
+                    await socket.send_text(decoder.decode(chunk))
+
+        reader = asyncio.create_task(pump())
+        try:
+            while True:
+                message = json.loads(await socket.receive_text())
+                if message.get("type") == "input":
+                    await asyncio.to_thread(session.write, str(message.get("data", "")))
+                elif message.get("type") == "resize":
+                    session.resize(int(message.get("cols", 100)), int(message.get("rows", 12)))
+        except (WebSocketDisconnect, RuntimeError, ValueError, TypeError, AttributeError):
+            pass
+        finally:
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+            await asyncio.to_thread(studio.terminals.release, session)
+
+    return app

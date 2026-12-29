@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Polyfax-Agent">
+  <g stroke="#2DD4BF" stroke-width="4" fill="#2DD4BF">
+    <path d="M4 32H10M54 32H60" fill="none"/>
+    <circle cx="4" cy="32" r="4" stroke="none"/>
+    <circle cx="60" cy="32" r="4" stroke="none"/>
+  </g>
+  <path d="M32 4.5L55 17.8V46.2L32 59.5L9 46.2V17.8Z" fill="#0A0D16" stroke="#2DD4BF" stroke-width="3.4" stroke-linejoin="round"/>
+  <path d="M32 9L51.2 20.1V43.9L32 55L12.8 43.9V20.1Z" fill="#5B21B6"/>
+  <g fill="#F1F5F9">
+    <path d="M15.6 32L24.6 23L28 26.4L22.4 32L28 37.6L24.6 41Z"/>
+    <path d="M48.4 32L39.4 23L36 26.4L41.6 32L36 37.6L39.4 41Z"/>
+    <rect x="30.6" y="18.5" width="2.8" height="27"/>
+    <circle cx="32" cy="18.5" r="3.4"/>
+    <circle cx="32" cy="45.5" r="3.4"/>
+    <path d="M32 26.2L37.8 32L32 37.8L26.2 32Z"/>
+  </g>
+</svg>

@@ -1,0 +1,952 @@
+"use strict";
+/* Planner-chat-first workspace. All server text is inserted as text nodes. */
+(function () {
+  const F = window.PolyfaxFormat;
+  const Inspector = window.PolyfaxInspector;
+  const Terminal = window.PolyfaxTerminal;
+  const $ = (id) => document.getElementById(id);
+
+  const MODE_NAMES = { SEED_SKELETON: "SEED", KAHN_WAVE_SYNTH: "KAHN SYNTH", LOCAL_REPAIR: "LOCAL REPAIR", PRIMAL_ARCH_PIVOT: "ARCH PIVOT", DUAL_AUDIT_AND_INFEASIBILITY: "DUAL AUDIT", TERMINATE: "TERMINATE" };
+  const GROUP_BADGE = { CERTIFIED: "ok", "INFEASIBLE PROOF": "proof", "ESCALATION PAUSED": "warn", CHECKPOINTED: "warn", INTERRUPTED: "warn", RUNNING: "live", REFUSED: "bad", STALLED: "bad", STOPPED: "bad", UNVERIFIED: "bad", "SECURITY HALT": "fatal", "TOOLCHAIN FAULT": "bad", "AWAITING APPROVAL": "warn", "AWAITING ANSWER": "warn", DRAFT: "" };
+  const STAGES = [["stage1_structural", "S1 Struct"], ["stage2_boundaries", "S2 Bounds"], ["stage3_z3_consistency", "S3 Z3 SAT"], ["stage4_oracle_adequacy", "S4 Oracles"], ["stage5_assumptions_pinned", "S5 Ledger"]];
+  const COMMANDS = [
+    ["/status", "Run state from disk"], ["/audit", "Re-check every seal"], ["/dossier", "Open the sealed dossier"],
+    ["/spec", "Open the unsealed note"], ["/waves", "Open the Kahn-wave grid"], ["/diff", "Open changes.diff"],
+    ["/verify", "Rebuild and re-check, no model"], ["/export", "Open export actions"], ["/terminal", "Toggle the terminal"],
+  ];
+  const EXAMPLES = [
+    "A Python retry policy: given an attempt count and a base delay, return whether to retry and the delay in milliseconds with exponential backoff capped at 30000. Refuse negative attempts with E_ATTEMPT.",
+    "A Rust function that validates a frame header {version: int, length: int} and accepts version 2 only with length from 1 to 512, returning E_VERSION or E_LENGTH; plus a Python function that calls it and formats the verdict.",
+  ];
+
+  const state = {
+    capabilities: null, projects: [], projectId: null, view: null, compose: "chat", link: "Auto",
+    trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
+    slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
+  };
+
+  // ---- plumbing ------------------------------------------------------------------------------------------
+
+  async function api(url, options = {}) {
+    const init = { method: options.method || "GET", headers: {} };
+    if (options.body instanceof FormData) init.body = options.body;
+    else if (options.body !== undefined) { init.body = JSON.stringify(options.body); init.headers["Content-Type"] = "application/json"; }
+    const response = await fetch(url, init);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error((data.error && data.error.message) || `HTTP ${response.status}`);
+      error.status = response.status;
+      error.code = data.error && data.error.code;
+      throw error;
+    }
+    return data;
+  }
+
+  function el(tag, className, ...children) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    for (const child of children) if (child !== null && child !== undefined && child !== false) node.append(child);
+    return node;
+  }
+  function button(className, label, onClick) {
+    const node = el("button", className, label);
+    node.type = "button";
+    if (onClick) node.addEventListener("click", onClick);
+    return node;
+  }
+  const badge = (text, kind) => el("span", `badge ${kind || ""}`, text);
+  const projectUrl = (suffix = "", id = state.projectId) => `/api/v1/projects/${id}${suffix}`;
+  const run = () => state.view && state.view.run;
+  const card = () => state.view && state.view.card;
+  const busy = () => state.planning || Boolean(run() && run().active);
+
+  function note(text) {
+    state.notes.push(String(text));
+    renderStream();
+  }
+  const report = (error) => note(`${error.code || "Error"}: ${error.message}`);
+
+  // ---- projects rail -------------------------------------------------------------------------------------
+
+  async function loadProjects() {
+    state.projects = (await api("/api/v1/projects")).projects;
+    renderProjects();
+  }
+
+  function renderProjects() {
+    const query = $("project-search").value.trim().toLowerCase();
+    const verdict = $("verdict-filter").value;
+    const shown = state.projects.filter((p) => (!query || p.name.toLowerCase().includes(query) || p.project_id.includes(query)) && (!verdict || p.group === verdict));
+    const list = $("projects-list");
+    list.textContent = "";
+    if (!shown.length) list.append(el("li", "empty", state.projects.length ? "Nothing matches." : "No projects yet. Type below to start one."));
+    for (const p of shown) {
+      const open = button("project-open", null, () => pickProject(p.project_id).catch(report));
+      open.append(el("span", "project-name", p.name), el("span", "project-meta", badge(p.group, GROUP_BADGE[p.group]), el("span", "mono", `@project:${p.project_id.slice(2, 8)}`)));
+      open.title = `@project:${p.project_id}`;
+      const trash = button("project-trash", "\u00D7", () => trashProject(p.project_id).catch(report));
+      trash.title = "Move to trash";
+      trash.setAttribute("aria-label", `Move ${p.name} to trash`);
+      list.append(el("li", p.project_id === state.projectId ? "project active" : "project", open, trash));
+    }
+  }
+
+  async function pickProject(id) {
+    if (state.link === "Ask") {
+      const view = await api(projectUrl("", id));
+      const r = view.run;
+      note(`@project:${id} (from disk, no model call)\n${view.project.name}: ${view.project.group}.${r ? ` Run ${r.run_id}: ${r.verdict}, ${F.usd(r.spent_usd)} spent.` : ""}`);
+      return;
+    }
+    if (state.link === "Iterate") {
+      const view = await api(projectUrl("", id));
+      const first = view.chat.find((m) => m.role === "user");
+      await newProject(id);
+      fillComposer(first ? first.text : "");
+      return;
+    }
+    await selectProject(id);
+    if (state.link === "Resume") {
+      if (run() && run().resumable && run().certificate_tag !== 0x27) await resumeRun();
+      else note(`@project:${id} has nothing to resume (${state.view.project.group}).`);
+    }
+  }
+
+  // One project at a time: a file dropped or a message sent while one is being made joins it.
+  function newProject(parent) {
+    if (state.creating) return state.creating;
+    state.creating = (async () => {
+      const created = await api("/api/v1/projects", { method: "POST", body: { name: "", parent_id: parent || null } });
+      await loadProjects();
+      await selectProject(created.project_id);
+      $("prompt").focus();
+      return created.project_id;
+    })().finally(() => { state.creating = null; });
+    return state.creating;
+  }
+
+  async function ensureProject() {
+    if (state.creating) await state.creating;
+    else if (!state.projectId) await newProject();
+    else if (!state.view) await refresh();
+    return state.projectId;
+  }
+
+  function showContext(context) {
+    if (state.view) state.view.context = context;
+    renderContext();
+  }
+
+  async function trashProject(id) {
+    await api(projectUrl("", id), { method: "DELETE" });
+    state.trashed.push(id);
+    $("undo-trash").hidden = false;
+    if (state.projectId === id) closeProject();
+    await loadProjects();
+  }
+
+  async function undoTrash() {
+    const id = state.trashed.pop();
+    if (!id) return;
+    await api(projectUrl("/restore", id), { method: "POST" });
+    $("undo-trash").hidden = !state.trashed.length;
+    await loadProjects();
+    await selectProject(id);
+  }
+
+  // ---- project lifecycle ---------------------------------------------------------------------------------
+
+  function closeStream() {
+    if (state.source) state.source.close();
+    state.source = null;
+  }
+
+  function resetDeck() {
+    state.seen = new Set();
+    state.events = 0;
+    state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
+    state.telemetry = {};
+    state.startedAt = null;
+    state.endedAt = null;
+    $("log").textContent = "";
+    $("log-count").textContent = "0 entries";
+  }
+
+  function closeProject() {
+    closeStream();
+    state.projectId = null;
+    state.view = null;
+    state.notes = [];
+    history.replaceState(null, "", location.pathname);
+    resetDeck();
+    renderAll();
+  }
+
+  async function selectProject(id) {
+    closeStream();
+    state.projectId = id;
+    state.notes = [];
+    state.openFolds = new Set();
+    resetDeck();
+    history.replaceState(null, "", `#${id}`);
+    await refresh();
+    openStream(id);
+  }
+
+  async function refresh() {
+    const id = state.projectId;
+    if (!id) return;
+    const ticket = ++state.loading;
+    const view = await api(projectUrl("", id));
+    if (id !== state.projectId || ticket !== state.loading) return;
+    state.view = view;
+    syncFromRun();
+    renderAll();
+    updateAuditPill();
+  }
+
+  function syncFromRun() {
+    const r = run();
+    if (!r) return;
+    const total = (r.waves && r.waves.length) || 0;
+    if (total) state.hud.total = total;
+    if (r.completed_waves && r.completed_waves.length > state.hud.waves) state.hud.waves = r.completed_waves.length;
+    if (!r.active) {
+      if (r.sealed && r.exit_code === 0) { state.hud.stages = 6; state.hud.gatesOk = true; }
+      if (state.telemetry.spent_usd === undefined) state.telemetry.spent_usd = r.spent_usd;
+    }
+  }
+
+  function renderAll() {
+    renderProjects();
+    renderContext();
+    renderStream();
+    renderDeck();
+    renderSpend();
+    syncBudget();
+    Inspector.setRun(run() || null);
+    Terminal.setWorkspace(state.projectId, state.view ? state.view.workspace_dir : "");
+  }
+
+  function syncBudget() {
+    const r = run();
+    const persisted = (r && r.budget_cap_usd) || (state.view && state.view.project.budget_cap_usd);
+    if (persisted && document.activeElement !== $("budget")) $("budget").value = String(persisted);
+  }
+
+  // ---- live events ---------------------------------------------------------------------------------------
+
+  function openStream(id) {
+    // A reload replays the whole history; a reconnect sends Last-Event-ID. Either way rows are keyed once.
+    const source = new EventSource(projectUrl("/events", id));
+    state.source = source;
+    source.addEventListener("polyfax", (message) => {
+      if (state.projectId !== id) return;
+      onEvent(JSON.parse(message.data));
+    });
+  }
+
+  function logClass(event) {
+    const code = event.data.exit_code;
+    if (event.type === "terminate" || event.type === "run_finished") return code === 0 ? "ok" : code === 2 ? "proof" : code === 4 || code === 3 ? "warn" : "bad";
+    if (event.type === "wave_commit") return "ok";
+    if (["escalation", "halt_requested", "card_stale", "rung0_block"].includes(event.type)) return "warn";
+    if (["run_failed", "plan_failed"].includes(event.type)) return "bad";
+    return "";
+  }
+
+  function provenanceLabel(provenance, cardState) {
+    if (provenance === "USER_EXPLICIT") return "stated by you";
+    if (provenance === "REPO_EXTRACTED") return "read from the repository";
+    return cardState === "LOCKED_DISPATCHED" ? "inferred by the planner, approved" : "inferred by the planner";
+  }
+
+  function appendLog(event) {
+    const list = $("log");
+    const pinned = list.scrollTop + list.clientHeight >= list.scrollHeight - 12;
+    const item = el("li", logClass(event), el("time", "", new Date(event.ts * 1000).toTimeString().slice(0, 8)), el("span", "", event.data.text || event.type));
+    item.dataset.key = `${event.run_id}:${event.event_id}`;
+    list.append(item);
+    state.events += 1;
+    $("log-count").textContent = `${state.events} ${state.events === 1 ? "entry" : "entries"}`;
+    if (pinned) list.scrollTop = list.scrollHeight;
+  }
+
+  function onEvent(event) {
+    const key = `${event.run_id}:${event.event_id}`;
+    if (state.seen.has(key)) return;
+    state.seen.add(key);
+    appendLog(event);
+    const r = run();
+    const live = r && event.run_id === r.run_id;
+    const age = Date.now() / 1000 - event.ts;
+    if (event.type === "run_initiated") {
+      $("log-box").open = true;
+      state.startedAt = event.ts;
+      state.endedAt = null;
+      state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
+      state.telemetry = { ...event.data.telemetry };
+      if (!live && age < 20) refresh().catch(report);
+    } else if (event.data.telemetry) {
+      state.telemetry = { ...event.data.telemetry };
+    }
+    const hud = state.hud;
+    if (event.type === "mode") { hud.mode = event.data.mode; hud.seen.add(event.data.mode); if (event.data.p_impossible !== undefined) hud.belief = event.data.p_impossible; }
+    if (event.type === "plan") hud.total = event.data.waves.length;
+    if (event.type === "gates") { hud.stages = event.data.stages_passed || 0; hud.gatesOk = event.data.ok; }
+    if (event.type === "wave_commit" || event.type === "wave_restored") hud.waves = Math.max(hud.waves, event.data.wave + 1);
+    if (event.type === "progress") { hud.delta = event.data.delta; if (event.data.p_impossible !== undefined) hud.belief = event.data.p_impossible; }
+    if (["run_finished", "run_failed"].includes(event.type)) state.endedAt = event.ts;
+    if (event.type === "plan_initiated") $("log-box").open = true;
+    // Planning is over: give the card the room. A running build keeps the log open.
+    if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
+    Inspector.live(event);
+    if (["run_finished", "run_failed"].includes(event.type) && age < 60) { refresh().then(loadProjects).catch(report); }
+    renderDeck();
+    renderSpend();
+  }
+
+  // ---- telemetry deck ------------------------------------------------------------------------------------
+
+  function phase() {
+    const r = run();
+    if (state.planning) return ["PLANNING", "live"];
+    if (!r) return ["IDLE", ""];
+    if (r.active) return [MODE_NAMES[state.hud.mode] || "STARTING", "live"];
+    const kind = r.exit_code === 0 ? "ok" : r.exit_code === 2 ? "proof" : ["CHECKPOINTED", "ESCALATION PAUSED", "INTERRUPTED"].includes(r.group) ? "warn" : "bad";
+    return [r.group, kind];
+  }
+
+  function renderDeck() {
+    const r = run();
+    const [label, kind] = phase();
+    const badgeNode = $("phase-badge");
+    badgeNode.textContent = label;
+    badgeNode.className = `phase ${kind}`;
+    $("deck").classList.toggle("processing", busy());
+    for (const item of $("mode-strip").children) {
+      const mode = item.dataset.mode;
+      item.classList.toggle("seen", Boolean(state.hud.seen && state.hud.seen.has(mode)));
+      item.classList.toggle("current", Boolean(r && state.hud.mode === mode));
+    }
+    $("hud-waves").textContent = `${state.hud.waves}/${state.hud.total}`;
+    const gates = (state.capabilities && state.capabilities.gates) || [];
+    for (const pip of $("hud-gates").children) {
+      const gate = gates.find((g) => g.id === pip.dataset.gate);
+      const stages = state.hud.stages;
+      const passed = gate && stages !== null && stages >= gate.stage;
+      const first = gate && !state.hud.gatesOk && stages !== null && gates.find((g) => g.stage > stages);
+      pip.className = passed ? "pass" : first && first.id === pip.dataset.gate ? "fail" : "";
+      if (gate) pip.title = `${gate.id}: ${gate.label}`;
+    }
+    $("hud-delta").textContent = state.hud.delta === null ? F.DASH : F.metric(state.hud.delta);
+    $("hud-belief").textContent = state.hud.belief === null ? F.DASH : F.prob(state.hud.belief);
+    const t = state.telemetry;
+    $("hud-cache").textContent = t.prompt_tokens ? F.percent(t.cached_tokens / t.prompt_tokens) : F.DASH;
+    $("hud-spend").textContent = F.usd(t.spent_usd ?? (r ? r.spent_usd : 0));
+    const cap = (r && r.budget_cap_usd) || t.budget_cap_usd;
+    $("hud-cap").textContent = cap ? F.usd(cap, { cap: true }) : F.DASH;
+    $("run-pause").hidden = !(r && r.active);
+    $("run-stop").hidden = !(r && r.active);
+    $("run-resume").hidden = !(r && !r.active && r.resumable && r.certificate_tag !== 0x27);
+    tick();
+    if (busy() && !state.clock) state.clock = setInterval(tick, 500);
+    if (!busy() && state.clock) { clearInterval(state.clock); state.clock = null; }
+  }
+
+  function tick() {
+    if (!state.startedAt) { $("hud-clock").textContent = "00:00"; return; }
+    const end = state.endedAt || (busy() ? Date.now() / 1000 : state.startedAt);
+    $("hud-clock").textContent = F.clock(end - state.startedAt);
+  }
+
+  function renderSpend() {
+    const caps = state.capabilities;
+    if (!caps) return;
+    const r = run();
+    const planner = state.view ? state.view.planner_spent_today : 0;
+    const spent = state.telemetry.spent_usd ?? (r ? r.spent_usd : 0);
+    const cap = (r && r.budget_cap_usd) || Number($("budget").value);
+    $("spend-readout").textContent = `Planner ${F.usd(planner)} / ${F.usd(caps.planner_daily_usd, { cap: true })} \u00B7 Run ${F.usd(spent)} / ${F.usd(cap, { cap: true })}`;
+  }
+
+  async function updateAuditPill() {
+    const pill = $("audit-pill");
+    const r = run();
+    pill.className = "pill";
+    if (!r || !r.sealed) { pill.textContent = r && r.active ? "AUDIT: PENDING" : "AUDIT: NO RUN"; return; }
+    try {
+      await api(projectUrl(`/runs/${r.run_id}/audit`));
+      if (run() && run().run_id === r.run_id) { pill.textContent = "AUDIT: VERIFIED \u00B7 0x16"; pill.classList.add(r.exit_code === 2 ? "proof" : "ok"); }
+    } catch (error) {
+      pill.textContent = error.status === 422 ? "AUDIT: TAMPERED" : "AUDIT: FAILED";
+      pill.classList.add("bad");
+    }
+  }
+
+  // ---- chat stream ---------------------------------------------------------------------------------------
+
+  function fold(id, title, body, openByDefault) {
+    const node = el("details", "fold", el("summary", "", title), el("div", "fold-body", ...body));
+    node.open = state.openFolds.has(id) ? true : state.openFolds.has(`!${id}`) ? false : Boolean(openByDefault);
+    node.addEventListener("toggle", () => {
+      state.openFolds.delete(id);
+      state.openFolds.delete(`!${id}`);
+      state.openFolds.add(node.open ? id : `!${id}`);
+    });
+    return node;
+  }
+
+  function message(entry) {
+    if (entry.role === "error") return el("div", "msg error", entry.text);
+    const mine = entry.role === "user";
+    const node = el("div", mine ? "msg user" : "msg planner",
+      el("span", "micro-label msg-who", mine ? (entry.direct ? "You \u00B7 Direct Builder" : "You") : "Flash Planner"), entry.text);
+    if (mine && ((entry.files && entry.files.length) || entry.repo)) {
+      node.append(el("span", "msg-attach", ...(entry.files || []).map((f) => badge(f, "live")), entry.repo ? badge(`repo ${entry.repo.split("/").pop()}`, "live") : null));
+    }
+    return node;
+  }
+
+  function welcome() {
+    const examples = el("div", "examples", ...EXAMPLES.map((text, index) => button("chip", index ? "Two-language frame check" : "Retry policy", () => fillComposer(text))));
+    return el("div", "welcome",
+      el("h2", "", "Plan first, then build"),
+      el("p", "", "Describe a system. Flash drafts an Action Card with its contracts, locked test cases and assumptions. You edit and approve it; only then does the isolated builder start."),
+      examples);
+  }
+
+  async function saveEdits(changes) {
+    const c = card();
+    try {
+      const result = await api(`/api/v1/plan/${c.card.plan_session_id}/card`, { method: "PATCH", body: { project_id: state.projectId, ...changes } });
+      state.view.card = result;
+      renderStream();
+    } catch (error) { report(error); }
+  }
+
+  function editable(value, label, onSave, onDirty) {
+    const box = el("textarea", "well");
+    box.value = value;
+    box.setAttribute("aria-label", label);
+    box.rows = Math.min(5, Math.ceil(value.length / 70) || 1);
+    box.addEventListener("input", onDirty);
+    box.addEventListener("change", () => { if (box.value !== value) onSave(box.value); });
+    return box;
+  }
+
+  function actionCard(view) {
+    const c = view.card;
+    const shape = view.shape;
+    const stale = c.card_state === "STALE_EDITED";
+    const direct = c.card_state === "AWAITING_ASSUMPTIONS_APPROVAL";
+    const revision = c.entry_flow === "ESCALATION_REVISION";
+    const open = ["READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED"].includes(c.card_state);
+    const locked = c.card_state === "LOCKED_DISPATCHED";
+    const frame = c.card_state === "INFEASIBLE" ? "proof" : direct || stale ? "warn" : c.card_state === "REFUSED" ? "bad" : "";
+    const node = el("article", `card action-card ${frame}`);
+    node.id = "action-card";
+    node.dataset.state = c.card_state;
+    node.dataset.digest = c.blueprint_digest || "";
+
+    const stateBadge = badge(stale ? "STALE_EDITED" : c.card_state.replace(/_/g, " "), stale || direct ? "warn" : c.card_state === "INFEASIBLE" ? "proof" : locked || c.card_state === "READY_FOR_APPROVAL" ? "ok" : "");
+    node.append(el("div", "card-head",
+      el("h3", "card-title", direct ? "Direct-to-Builder assumptions" : revision ? `Revision card: ${c.architecture_summary.title}` : c.architecture_summary.title),
+      stateBadge));
+
+    const receipt = (c.autospec_audit && c.autospec_audit.receipt) || {};
+    const failKind = c.card_state === "INFEASIBLE" ? "proof" : "bad";
+    node.append(el("div", "audit-row", ...STAGES.map(([field, label]) => badge(label, stale ? "warn" : receipt[field] === "PASS" ? "ok" : receipt[field] ? failKind : ""))));
+    // A certified contradiction has no design to show; the proof card below carries the cores.
+    if (c.card_state === "INFEASIBLE") return node;
+
+    node.append(el("div", "strip",
+      el("span", "", "Mode ", el("b", "", shape.mode === "BROWNFIELD_PATCH" ? "BROWNFIELD_PATCH" : "GREENFIELD")),
+      el("span", "", "Languages ", el("b", "", shape.languages.join(", ") || F.DASH)),
+      el("span", "", "Kahn waves ", el("b", "num", String(shape.waves.length))),
+      el("span", "", "Deterministic emitters ", el("b", "num", String(shape.emitted.length))),
+      el("span", "", "LLM BLUs ", el("b", "num", String(shape.model_compiled.length))),
+      c.blueprint_digest ? el("span", "", "INIT_LOCK ", el("b", "mono digest", F.digest(c.blueprint_digest))) : el("span", "", "INIT_LOCK ", el("b", "", "void"))));
+
+    const problems = [...(c.autospec_audit.findings || []), ...(c.open_questions || [])];
+    if (problems.length && !stale) node.append(el("p", "notice warn", problems.slice(0, 5).join(" \u00B7 ")));
+
+    const dirty = () => {
+      stateBadge.textContent = "STALE_EDITED";
+      stateBadge.className = "badge warn";
+      const approve = node.querySelector("#approve-run");
+      if (approve) approve.disabled = true;
+    };
+    const readOnly = !open;
+    const units = view.design.units.map((u) => {
+      const spec = readOnly ? el("p", "", u.spec) : editable(u.spec, `Specification of ${u.name}`, (value) => saveEdits({ units: [{ name: u.name, spec: value }] }), dirty);
+      return el("div", "unit",
+        el("div", "row", el("b", "mono", u.name), badge(u.language), u.emitter_kind ? badge(u.emitter_kind, "ok") : badge("LLM BLU", "live")),
+        el("div", "sig", u.signature), spec,
+        u.preconditions.length ? el("p", "sig", `requires ${u.preconditions.join("; ")}`) : null,
+        u.postconditions.length ? el("p", "sig", `ensures ${u.postconditions.join("; ")}`) : null,
+        u.callees.length ? el("p", "sig", `calls ${u.callees.join(", ")}`) : null);
+    });
+    node.append(fold("contracts", `Boundary contracts (${units.length})`, units, false));
+
+    const scenarios = Object.entries(c.oracle_preview).map(([name, preview]) => {
+      if (!preview.scenarios) return el("div", "unit", el("b", "mono", name), el("p", "sig", preview.content || ""));
+      return el("div", "unit", el("div", "row", el("b", "mono", name), badge(`${preview.ok} ok`, "ok"), badge(`${preview.nok} nok`, "warn")),
+        ...preview.scenarios.map((s) => el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), el("span", "", `${s.input} \u2192 ${s.expect}`))));
+    });
+    node.append(fold("oracles", "Locked oracle ok / nok scenarios", scenarios, false));
+
+    const assumptions = c.assumptions.map((a) => {
+      const head = el("div", "row", badge(a.category, "warn"), el("span", "muted", provenanceLabel(a.provenance, c.card_state)));
+      if (readOnly) return el("div", "assumption", head, el("span", "", a.statement));
+      const remove = button("link-btn spacer", "Remove", () => saveEdits({ assumptions: [{ id: a.id, remove: true }] }));
+      head.append(remove);
+      return el("div", "assumption", head, editable(a.statement, `Assumption ${a.category}`, (value) => saveEdits({ assumptions: [{ id: a.id, statement: value }] }), dirty));
+    });
+    node.append(fold("assumptions", `Editable assumptions ledger (${assumptions.length})`, assumptions.length ? assumptions : [el("p", "muted", "No defaults were inferred.")], direct));
+
+    const cost = c.cost_projection;
+    node.append(el("div", "strip",
+      el("span", "", "--dry-run expected ", el("b", "num", F.usd(cost.expected_usd))),
+      el("span", "", "worst case ", el("b", "num", F.usd(cost.worst_case_usd))),
+      el("span", "", "model-compiled ", el("b", "num", String(cost.llm_units))),
+      el("span", "", "zero-token ", el("b", "num", String(cost.deterministic_units)))));
+
+    if (open) {
+      const budget = el("input", "well num budget-input");
+      budget.type = "number";
+      budget.id = "card-budget";
+      budget.min = "0.05";
+      budget.step = "0.05";
+      budget.value = $("budget").value;
+      budget.addEventListener("input", () => { $("budget").value = budget.value; renderSpend(); });
+      const row = el("div", "row end", el("label", "budget", "Budget Cap (USD) ", budget));
+      if (stale) {
+        const again = button("ghost-btn", "Re-Audit Blueprint", async () => {
+          again.disabled = true;
+          try {
+            state.view.card = await api(`/api/v1/plan/${c.plan_session_id}/reaudit`, { method: "POST", body: { project_id: state.projectId } });
+            await refresh();
+          } catch (error) { report(error); again.disabled = false; }
+        });
+        again.id = "reaudit";
+        row.append(again);
+      }
+      const label = revision ? "Approve Revision & Resume (0 Re-Buy)" : direct ? "Approve Assumptions & Run" : "Approve & Launch Builder";
+      const approve = button("primary-btn", label, () => approveCard(approve, c, revision));
+      approve.id = "approve-run";
+      approve.disabled = stale || Boolean(run() && run().active) || state.planning;
+      row.append(approve);
+      node.append(el("p", "notice", "Approving accepts every assumption listed above and locks the blueprint."), row);
+    }
+    return node;
+  }
+
+  async function approveCard(node, c, revision) {
+    node.disabled = true;
+    try {
+      const body = {
+        project_id: state.projectId, session_id: c.plan_session_id, blueprint_digest: c.blueprint_digest,
+        assumptions_digest: c.assumptions_digest, approved_assumption_ids: c.assumptions.map((a) => a.id),
+        budget_cap_usd: Number($("budget").value), resume_run_id: revision && run() ? run().run_id : null,
+      };
+      $("log-box").open = true;
+      await api("/api/v1/runs", { method: "POST", body });
+      await refresh();
+      await loadProjects();
+    } catch (error) { report(error); node.disabled = false; }
+  }
+
+  async function resumeRun() {
+    try {
+      await api("/api/v1/runs", { method: "POST", body: { project_id: state.projectId, resume_run_id: run().run_id, budget_cap_usd: Math.max(Number($("budget").value), run().budget_cap_usd || 0) } });
+      await refresh();
+      await loadProjects();
+    } catch (error) { report(error); }
+  }
+
+  function escalationCard(r) {
+    const witness = r.certificates[0];
+    const answer = el("textarea", "well");
+    answer.id = "escalation-answer";
+    answer.rows = 2;
+    answer.setAttribute("aria-label", "Your decision");
+    answer.placeholder = "Decide the behaviour. The planner turns it into a revision card.";
+    const send = button("primary-btn", "Draft revision card", async () => {
+      if (!answer.value.trim()) return;
+      send.disabled = true;
+      state.planning = true;
+      renderDeck();
+      try {
+        await api(`/api/v1/plan/${state.view.project.session_id}/escalation`, { method: "POST", body: { project_id: state.projectId, run_id: r.run_id, answer: answer.value } });
+      } catch (error) { report(error); }
+      state.planning = false;
+      await refresh().catch(report);
+    });
+    const node = el("article", "card warn",
+      el("div", "card-head", el("h3", "card-title", "EscalationWitness (0x27): the builder needs a decision"), badge(`wave ${witness.origin_wave_id}`, "warn")),
+      el("p", "notice", witness.ambiguous_contract_or_uid),
+      el("div", "sig", `repro: ${witness.minimal_repro_trace}`),
+      el("div", "sig", `competing: ${witness.competing_behaviors_jcs}`),
+      el("p", "muted", `Waves before wave ${witness.origin_wave_id} are preserved (root 0x0E ${F.digest(witness.preserved_wave_root_0x0e)}).`));
+    node.id = "escalation-card";
+    if (card() && card().card.card_state === "LOCKED_DISPATCHED") node.append(answer, el("div", "row end", send));
+    else node.append(el("p", "notice warn", "Approve the revision card above to resume."));
+    return node;
+  }
+
+  function runCard(r) {
+    if (r.active) return null;
+    if (r.certificate_tag === 0x27) return escalationCard(r);
+    if (r.exit_code === 2) {
+      const node = el("article", "card proof",
+        el("div", "card-head", el("h3", "card-title", "SPEC_INFEASIBILITY_CERTIFIED"), badge("exit 2 \u00B7 proof", "proof")),
+        el("p", "notice", `These requirements cannot all hold. Builder spend ${F.usd(r.spent_usd)}. Each core below is a minimal set of clauses that contradict each other.`),
+        ...(r.certificates || []).map((c) => el("div", "", el("span", "micro-label", c.prover_backend), el("ul", "clauses", ...c.mus_clause_ids.map((id) => el("li", "", id))))));
+      node.id = "infeasible-card";
+      return node;
+    }
+    const ok = r.exit_code === 0;
+    const node = el("article", `card ${ok ? "ok" : ["CHECKPOINTED", "INTERRUPTED"].includes(r.group) ? "warn" : "bad"}`,
+      el("div", "card-head", el("h3", "card-title", r.verdict), badge(ok ? r.tcb_tier : `exit ${r.exit_code ?? F.DASH}`, ok ? "ok" : GROUP_BADGE[r.group])),
+      el("p", "notice", ok ? `Every gate passed for ${r.committed_units} unit(s); spend ${F.usd(r.spent_usd)} of ${F.usd(r.budget_cap_usd, { cap: true })}.` : r.message || `The run ended ${r.group.toLowerCase()}.`),
+      el("div", "row", button("ghost-btn", "Open code", () => openTab("waves")), button("ghost-btn", "Open dossier", () => openTab("dossier")),
+        r.resumable ? button("primary-btn", "Resume (0 Re-Buy)", resumeRun) : null));
+    node.id = "run-card";
+    return node;
+  }
+
+  function renderStream() {
+    const stream = $("stream");
+    const box = $("chat");
+    const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+    const key = `${state.projectId}:${state.view ? state.view.chat.length : 0}:${state.notes.length}:${card() ? card().card.card_state : ""}:${run() ? run().verdict : ""}`;
+    const scroll = box.scrollTop;
+    stream.textContent = "";
+    const view = state.view;
+    if (!view || (!view.chat.length && !view.card)) stream.append(welcome());
+    if (view) {
+      for (const entry of view.chat) stream.append(message(entry));
+      const last = view.chat[view.chat.length - 1];
+      if (last && last.chips && last.chips.length && view.card && view.card.card.card_state === "NEEDS_CLARIFICATION") {
+        stream.append(el("div", "chips", ...last.chips.slice(0, 3).map((text) => button("chip", text, () => sendMessage(text)))));
+      }
+      if (view.card) stream.append(actionCard(view.card));
+      if (view.run) { const result = runCard(view.run); if (result) stream.append(result); }
+    }
+    for (const text of state.notes) stream.append(el("div", "msg note", text));
+    if (state.pending) stream.append(message({ role: "user", text: state.pending, direct: state.compose === "direct" }));
+    // Stay where the reader is unless something new arrived.
+    if (key !== state.streamKey) {
+      state.streamKey = key;
+      const node = stream.querySelector("#action-card");
+      const waiting = node && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(node.dataset.state);
+      if (waiting && !state.notes.length) node.scrollIntoView({ block: "start" });
+      else box.scrollTop = box.scrollHeight;
+    } else box.scrollTop = pinned ? box.scrollHeight : scroll;
+  }
+
+  // ---- composer ------------------------------------------------------------------------------------------
+
+  function fillComposer(text) {
+    const box = $("prompt");
+    box.value = text;
+    onInput();
+    box.focus();
+  }
+
+  function onInput() {
+    const box = $("prompt");
+    $("char-count").textContent = F.count(box.value.length);
+    box.style.height = "auto";
+    box.style.height = `${Math.min(140, box.scrollHeight + 2)}px`;
+    renderSlash();
+  }
+
+  function matches() {
+    const text = $("prompt").value;
+    if (!text.startsWith("/") || text.includes(" ")) return [];
+    return COMMANDS.filter(([name]) => name.startsWith(text));
+  }
+
+  function renderSlash() {
+    const menu = $("slash-menu");
+    const found = matches();
+    menu.textContent = "";
+    menu.hidden = !found.length;
+    state.slashIndex = Math.min(state.slashIndex, Math.max(0, found.length - 1));
+    found.forEach(([name, help], index) => {
+      const item = button(index === state.slashIndex ? "active" : "", null, () => { $("prompt").value = ""; onInput(); command(name); });
+      item.setAttribute("role", "option");
+      item.append(el("code", "", name), el("span", "muted", help));
+      menu.append(item);
+    });
+  }
+
+  function setCompose(mode) {
+    state.compose = mode;
+    for (const item of $("composer-mode").children) {
+      item.classList.toggle("active", item.dataset.compose === mode);
+      item.setAttribute("aria-checked", String(item.dataset.compose === mode));
+    }
+    const box = $("prompt");
+    box.placeholder = mode === "direct" ? "Direct Builder: one pass, then you approve the inferred assumptions before anything is built."
+      : mode === "command" ? "/status  /audit  /dossier  /spec  /waves  /diff  /verify  /export  /terminal"
+        : "Describe the system you want built. The planner drafts a card; nothing is built until you approve it.";
+    if (mode === "command" && !box.value) fillComposer("/");
+    else if (mode !== "command" && box.value === "/") fillComposer("");
+  }
+
+  function openTab(tab) {
+    openInspector();
+    Inspector.show(tab);
+  }
+
+  async function command(text) {
+    const name = text.split(/\s+/)[0];
+    const r = run();
+    if (!COMMANDS.some(([known]) => known === name)) { note(`Unknown command ${name}. Commands cost no tokens: ${COMMANDS.map((c) => c[0]).join(" ")}`); return; }
+    if (name === "/terminal") return Terminal.toggle();
+    if (name === "/dossier") return openTab("dossier");
+    if (name === "/spec") return openTab("spec");
+    if (name === "/waves") return openTab("waves");
+    if (name === "/export") return openTab("audit");
+    if (name === "/diff") { openTab("waves"); $("code-mode").querySelector('[data-view="diff"]').click(); return; }
+    if (!r) { note(`${name}: this project has no run yet.`); return; }
+    if (name === "/status") return note(`/status ${r.run_id}\n${r.verdict} (${r.group}), waves ${r.completed_waves.length}, spend ${F.usd(r.spent_usd)} of ${F.usd(r.budget_cap_usd, { cap: true })}, blueprint ${F.digest(r.blueprint_digest_0x07)}`);
+    try {
+      if (name === "/audit") {
+        const result = await api(projectUrl(`/runs/${r.run_id}/audit`));
+        note(`/audit: clean (exit 0). ${result.sealed_files} sealed files, verdict ${result.verdict}.`);
+      } else {
+        const result = await api(projectUrl(`/runs/${r.run_id}/verify`), { method: "POST" });
+        note(`/verify: ${result.replay.ok ? "rebuild and locked checks passed" : "replay failed"}.`);
+      }
+    } catch (error) { note(`${name}: ${error.status === 422 ? "TAMPERED. " : ""}${error.message}`); }
+  }
+
+  async function sendMessage(text) {
+    if (state.planning) return;
+    const tagged = /^@project:(p_[0-9a-f]{10})$/.exec(text);
+    if (tagged) return pickProject(tagged[1]).catch(report);
+    if (text.startsWith("/")) return command(text);
+    const direct = state.compose === "direct";
+    state.planning = true;
+    state.startedAt = Date.now() / 1000;
+    state.endedAt = null;
+    state.pending = text;
+    $("send").disabled = true;
+    $("log-box").open = true;
+    renderDeck();
+    try {
+      const id = await ensureProject();
+      const current = card();
+      const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(current.card.card_state);
+      renderStream();
+      await api(`/api/v1/plan/${direct ? "direct" : "chat"}`, { method: "POST", body: { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null } });
+    } catch (error) {
+      report(error);
+      fillComposer(text);
+    } finally {
+      state.planning = false;
+      state.pending = null;
+      $("send").disabled = false;
+      state.notes = state.notes.filter((n) => !n.startsWith("/"));
+      await refresh().catch(report);
+      await loadProjects().catch(report);
+    }
+  }
+
+  function submit() {
+    const box = $("prompt");
+    const text = box.value.trim();
+    if (!text || state.planning) return;
+    box.value = "";
+    onInput();
+    sendMessage(text);
+  }
+
+  // ---- workspace context ---------------------------------------------------------------------------------
+
+  function renderContext() {
+    const context = (state.view && state.view.context) || { files: [], tokens_used: 0, token_budget: 6800 };
+    const pills = $("file-pills");
+    pills.textContent = "";
+    for (const file of context.files) {
+      const remove = button("", "\u00D7", async () => {
+        try { showContext(await api(projectUrl(`/uploads/${encodeURIComponent(file.name)}`), { method: "DELETE" })); } catch (error) { report(error); }
+      });
+      remove.setAttribute("aria-label", `Remove ${file.name}`);
+      const item = el("li", "", el("span", "", file.name), el("span", "muted", file.representation), remove);
+      item.title = `quarantined in planner_store, ${F.count(file.size)} bytes`;
+      pills.append(item);
+    }
+    $("token-meter").max = context.token_budget;
+    $("token-meter").value = context.tokens_used;
+    $("token-text").textContent = `${F.count(context.tokens_used)} / ${F.count(context.token_budget)} tok`;
+    if (document.activeElement !== $("repo-path")) $("repo-path").value = context.repo || "";
+    const reportBox = $("repo-report");
+    reportBox.textContent = "";
+    const repo = context.repo_report;
+    if (repo) {
+      reportBox.append(el("div", "", `${repo.backend}: ${repo.modules} modules, ${repo.units} units, dirty cone ${repo.dirty_cone_size}`),
+        el("div", "chips", ...repo.dirty_cone.slice(0, 12).map((name) => badge(name, "live"))));
+    }
+  }
+
+  async function uploadFiles(files) {
+    if (!files.length) return;
+    const id = await ensureProject();
+    for (const file of files) {
+      const form = new FormData();
+      form.append("file", file);
+      try { showContext(await api(projectUrl("/uploads", id), { method: "POST", body: form })); } catch (error) { report(error); }
+    }
+  }
+
+  async function scanRepo() {
+    const path = $("repo-path").value.trim();
+    const id = await ensureProject();
+    const scan = $("repo-scan");
+    scan.disabled = true;
+    try {
+      showContext(await api(projectUrl("/repo", id), { method: "POST", body: { path } }));
+    } catch (error) { report(error); }
+    scan.disabled = false;
+  }
+
+  // ---- shell ---------------------------------------------------------------------------------------------
+
+  const shell = () => $("shell");
+  const toggleRail = () => shell().classList.toggle("rail-collapsed");
+  const toggleInspector = () => { shell().classList.toggle("insp-collapsed"); shell().classList.remove("insp-wide"); };
+  const openInspector = () => shell().classList.remove("insp-collapsed");
+
+  function renderCapabilities() {
+    const caps = state.capabilities;
+    const missing = Object.entries(caps.ready).filter(([, ok]) => !ok).map(([name]) => name.replace("_", "-"));
+    if (!caps.provider.ready) missing.push("DEEPSEEK_API_KEY");
+    $("toolchain-dot").className = `dot ${missing.length ? "warn" : "ok"}`;
+    $("toolchain-text").textContent = missing.length ? `Toolchain: ${missing[0]} missing` : "Toolchain ready";
+    $("budget").max = String(caps.max_run_usd);
+    $("budget").value = String(caps.default_run_usd);
+  }
+
+  function bind() {
+    $("rail-toggle").addEventListener("click", toggleRail);
+    $("inspector-toggle").addEventListener("click", toggleInspector);
+    $("terminal-toggle").addEventListener("click", () => Terminal.toggle());
+    $("inspector-wide").addEventListener("click", () => {
+      const wide = shell().classList.toggle("insp-wide");
+      $("inspector-wide").setAttribute("aria-pressed", String(wide));
+      $("inspector-wide").title = wide ? "Back to the narrow inspector" : "Widen to half the window";
+    });
+    $("toolchain-pill").addEventListener("click", () => openTab("audit"));
+    $("audit-pill").addEventListener("click", () => openTab("audit"));
+    $("new-project").addEventListener("click", () => newProject().catch(report));
+    $("undo-trash").addEventListener("click", () => undoTrash().catch(report));
+    $("project-search").addEventListener("input", renderProjects);
+    $("verdict-filter").addEventListener("change", renderProjects);
+    for (const item of $("link-mode").children) {
+      item.addEventListener("click", () => {
+        state.link = item.dataset.link;
+        for (const other of $("link-mode").children) {
+          other.classList.toggle("active", other === item);
+          other.setAttribute("aria-checked", String(other === item));
+        }
+      });
+    }
+    for (const item of $("composer-mode").children) item.addEventListener("click", () => setCompose(item.dataset.compose));
+    $("composer").addEventListener("submit", (event) => { event.preventDefault(); submit(); });
+    $("prompt").addEventListener("input", onInput);
+    $("prompt").addEventListener("keydown", (event) => {
+      const found = matches();
+      if (found.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        state.slashIndex = (state.slashIndex + (event.key === "ArrowDown" ? 1 : found.length - 1)) % found.length;
+        renderSlash();
+      } else if (found.length && event.key === "Tab") {
+        event.preventDefault();
+        fillComposer(found[state.slashIndex][0]);
+      } else if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+        event.preventDefault();
+        if (found.length) $("prompt").value = found[state.slashIndex][0];
+        submit();
+      } else if (event.key === "Escape") $("slash-menu").hidden = true;
+    });
+    $("budget").addEventListener("input", () => {
+      const other = $("stream").querySelector(".budget-input");
+      if (other) other.value = $("budget").value;
+      renderSpend();
+    });
+    $("add-file").addEventListener("click", () => $("file-input").click());
+    $("pick-file").addEventListener("click", () => $("file-input").click());
+    $("file-input").addEventListener("change", (event) => {
+      uploadFiles([...event.target.files]).catch(report).finally(() => { event.target.value = ""; });
+    });
+    const zone = $("dropzone");
+    zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("over"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+    zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("over"); uploadFiles([...event.dataTransfer.files]).catch(report); });
+    $("add-repo").addEventListener("click", () => { shell().classList.remove("rail-collapsed"); $("context-box").open = true; $("repo-path").focus(); });
+    $("repo-scan").addEventListener("click", () => scanRepo().catch(report));
+    $("run-pause").addEventListener("click", () => halt("pause"));
+    $("run-stop").addEventListener("click", () => halt("stop"));
+    $("run-resume").addEventListener("click", resumeRun);
+    $("term-audit").addEventListener("click", () => Terminal.run(run() ? `polyfax audit ${run().run_id}` : "polyfax --help"));
+    document.addEventListener("keydown", (event) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key === "`") { event.preventDefault(); Terminal.toggle(); return; }
+      if (document.activeElement === $("term-screen")) return;
+      if (event.key.toLowerCase() === "b") { event.preventDefault(); toggleRail(); }
+      else if (event.key.toLowerCase() === "i") { event.preventDefault(); toggleInspector(); }
+    });
+  }
+
+  async function halt(action) {
+    try { await api(projectUrl(`/runs/${run().run_id}/halt`), { method: "POST", body: { action } }); } catch (error) { report(error); }
+  }
+
+  // A reader at the foot of the chat stays there when the log or the window changes the room it has.
+  function keepChatPinned() {
+    const box = $("chat");
+    const size = () => `${box.clientWidth}x${box.clientHeight}`;
+    let pinned = true;
+    let seen = size();
+    // A scroll that comes with a new size is the browser re-anchoring, not the reader moving.
+    box.addEventListener("scroll", () => { if (size() === seen) pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40; });
+    new ResizeObserver(() => { seen = size(); if (pinned) box.scrollTop = box.scrollHeight; }).observe(box);
+  }
+
+  async function start() {
+    Terminal.init();
+    Inspector.init({
+      api,
+      note,
+      openInspector,
+      runUrl: () => projectUrl(`/runs/${run().run_id}`),
+      design: () => (run() && run().design && run().design.units ? run().design : card() ? card().design : null),
+      capabilities: () => state.capabilities,
+      gates: () => (state.capabilities ? state.capabilities.gates : []),
+      auditResult: () => updateAuditPill(),
+    });
+    bind();
+    keepChatPinned();
+    resetDeck();
+    if (window.innerWidth < 1100) shell().classList.add("insp-collapsed");
+    try {
+      state.capabilities = await api("/api/v1/capabilities");
+    } catch (error) {
+      note(error.status === 401 ? "Open the link that `polyfax serve` printed: it carries the access token." : error.message);
+      return;
+    }
+    renderCapabilities();
+    await loadProjects();
+    const wanted = location.hash.slice(1);
+    if (state.projects.some((p) => p.project_id === wanted)) await selectProject(wanted);
+    else renderAll();
+    $("prompt").focus();
+  }
+
+  start().catch(report);
+})();

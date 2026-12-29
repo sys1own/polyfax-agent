@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0A0D16">
+  <title>Polyfax-Agent Workspace</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32x32.png">
+  <link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="top-left">
+      <button type="button" id="rail-toggle" class="icon-btn" title="Toggle projects and context (Ctrl+B)" aria-label="Toggle left rail">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM6 3v10" /></svg>
+      </button>
+      <div class="brand">
+        <img src="/static/polyfax-emblem.svg" alt="Polyfax emblem" class="brand-mark" width="60" height="32">
+        <span class="brand-name"><strong>POLYFAX</strong><em>AGENT</em></span>
+      </div>
+      <span class="airgap-pill" title="Chat and uploads stay in Plane 1. The builder in Plane 2 receives only the locked design.">Plane 1 Workspace <b>&#8869;</b> Plane 2 Clean-Room</span>
+    </div>
+    <div class="top-right">
+      <button type="button" id="toolchain-pill" class="pill" title="Open toolchain detail"><span class="dot" id="toolchain-dot"></span><span id="toolchain-text">Toolchain</span></button>
+      <span class="spend num" id="spend-readout">Planner $0.0000 / $0.50 &#183; Run $0.0000</span>
+      <button type="button" id="audit-pill" class="pill" title="Re-check the seals of the latest run">AUDIT: NO RUN</button>
+      <button type="button" id="inspector-toggle" class="icon-btn" title="Toggle inspector (Ctrl+I)" aria-label="Toggle inspector">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v10H2zM10 3v10" /></svg>
+      </button>
+      <button type="button" id="terminal-toggle" class="icon-btn" title="Toggle terminal (Ctrl+`)" aria-label="Toggle terminal">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4l4 4-4 4M8 12h5" /></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="shell" id="shell">
+    <aside class="rail" id="rail" aria-label="Projects and workspace context">
+      <section class="rail-projects">
+        <div class="rail-head">
+          <span class="micro-label">Projects</span>
+          <button type="button" id="new-project" class="link-btn">+ New</button>
+        </div>
+        <input type="search" id="project-search" class="well" placeholder="Search projects" aria-label="Search projects">
+        <select id="verdict-filter" class="well" aria-label="Filter by verdict">
+          <option value="">All verdicts</option>
+          <option value="CERTIFIED">Certified</option>
+          <option value="INFEASIBLE PROOF">Infeasible proof</option>
+          <option value="ESCALATION PAUSED">Escalation paused</option>
+          <option value="CHECKPOINTED">Checkpointed</option>
+          <option value="RUNNING">Running</option>
+          <option value="REFUSED">Refused</option>
+          <option value="AWAITING APPROVAL">Awaiting approval</option>
+          <option value="DRAFT">Draft</option>
+        </select>
+        <div class="segmented tight" id="link-mode" role="radiogroup" aria-label="What picking a project does">
+          <button type="button" role="radio" aria-checked="true" data-link="Auto" class="active" title="Open the project">Auto</button>
+          <button type="button" role="radio" aria-checked="false" data-link="Resume" title="Open and resume its checkpoint">Resume</button>
+          <button type="button" role="radio" aria-checked="false" data-link="Iterate" title="Start a new project from its request">Iterate</button>
+          <button type="button" role="radio" aria-checked="false" data-link="Ask" title="Summarise from disk without a model call">Ask</button>
+        </div>
+        <ul id="projects-list" class="projects"></ul>
+        <button type="button" id="undo-trash" class="ghost-btn" hidden>Undo move to trash</button>
+      </section>
+
+      <details class="rail-context" id="context-box" open>
+        <summary><span class="micro-label">Plane 1 Workspace Context</span></summary>
+        <div class="context-body">
+          <div class="dropzone" id="dropzone">
+            <span>Drop .md .pdf .json .yaml .csv or code here</span>
+            <button type="button" id="pick-file" class="link-btn">Upload files</button>
+          </div>
+          <input type="file" id="file-input" multiple hidden>
+          <ul id="file-pills" class="file-pills"></ul>
+          <div class="token-row">
+            <progress id="token-meter" max="6800" value="0" aria-label="Planner context used"></progress>
+            <span class="num" id="token-text">0 / 6,800 tok</span>
+          </div>
+          <label class="micro-label" for="repo-path">Attach local repo (brownfield)</label>
+          <input type="text" id="repo-path" class="well" placeholder="/path/to/repository" spellcheck="false">
+          <button type="button" id="repo-scan" class="ghost-btn">Scan with context-bundler</button>
+          <div id="repo-report" class="repo-report"></div>
+        </div>
+      </details>
+    </aside>
+
+    <main class="studio" id="studio">
+      <section class="deck" id="deck" aria-label="Builder telemetry">
+        <div class="mode-wrap" id="mode-wrap">
+          <ol class="mode-strip" id="mode-strip">
+            <li data-mode="SEED_SKELETON">Seed</li>
+            <li data-mode="KAHN_WAVE_SYNTH">Kahn Synth</li>
+            <li data-mode="LOCAL_REPAIR">Local Repair</li>
+            <li data-mode="PRIMAL_ARCH_PIVOT">Arch Pivot</li>
+            <li data-mode="DUAL_AUDIT_AND_INFEASIBILITY">Dual Audit</li>
+            <li data-mode="TERMINATE">Terminate</li>
+          </ol>
+        </div>
+        <div class="hud">
+          <span class="phase" id="phase-badge" role="status">IDLE</span>
+          <span class="num hud-item" id="hud-clock" title="Elapsed">00:00</span>
+          <span class="hud-item" title="Committed Kahn waves">Waves <b class="num" id="hud-waves">0/0</b></span>
+          <span class="hud-item pips" id="hud-gates" title="Wave overlay gates"><i data-gate="G1">G1</i><i data-gate="G2">G2</i><i data-gate="G3">G3</i><i data-gate="G4">G4</i><i data-gate="G5">G5</i></span>
+          <span class="hud-item" title="Change in the progress functional">&#916;P <b class="num" id="hud-delta">&#8212;</b></span>
+          <span class="hud-item" title="Primal-dual belief that the current architecture cannot work">p<sub>imp</sub> <b class="num" id="hud-belief">&#8212;</b></span>
+          <span class="hud-item" title="Prompt tokens served from the provider cache">KV <b class="num" id="hud-cache">&#8212;</b></span>
+          <span class="hud-item" title="Builder spend against its cap"><b class="num" id="hud-spend">$0.0000</b> / <b class="num" id="hud-cap">&#8212;</b></span>
+        </div>
+        <div class="log-wrap">
+          <details class="log" id="log-box">
+            <summary><span class="micro-label">Live processing log</span> <span class="num muted" id="log-count">0 entries</span></summary>
+            <ol id="log" aria-live="polite"></ol>
+          </details>
+          <span class="hud-controls">
+            <button type="button" id="run-pause" class="ghost-btn" hidden>Pause</button>
+            <button type="button" id="run-stop" class="ghost-btn danger" hidden>Stop</button>
+            <button type="button" id="run-resume" class="ghost-btn" hidden>Resume</button>
+          </span>
+        </div>
+      </section>
+
+      <section class="chat" id="chat" aria-label="Planner chat">
+        <div class="stream" id="stream"></div>
+      </section>
+
+      <form class="composer" id="composer" autocomplete="off">
+        <div class="slash-menu" id="slash-menu" role="listbox" hidden></div>
+        <div class="composer-top">
+          <div class="segmented" id="composer-mode" role="radiogroup" aria-label="Composer mode">
+            <button type="button" role="radio" aria-checked="true" data-compose="chat" class="active">Plan with Flash</button>
+            <button type="button" role="radio" aria-checked="false" data-compose="direct">Direct Builder</button>
+            <button type="button" role="radio" aria-checked="false" data-compose="command">/Command</button>
+          </div>
+          <button type="button" id="add-file" class="link-btn">+ File</button>
+          <button type="button" id="add-repo" class="link-btn">+ Repo</button>
+          <label class="budget">Budget cap (USD) <input type="number" id="budget" class="well num" min="0.05" step="0.05" value="0.50"></label>
+        </div>
+        <textarea id="prompt" class="well" rows="2" placeholder="Describe the system you want built. The planner drafts a card; nothing is built until you approve it." aria-label="Message the planner"></textarea>
+        <div class="composer-bottom">
+          <span class="muted" id="composer-hint">Enter to send, Shift+Enter for a new line. Type / for zero-token commands.</span>
+          <span class="num muted" id="char-count">0</span>
+          <button type="submit" id="send" class="primary-btn">Send</button>
+        </div>
+      </form>
+    </main>
+
+    <aside class="inspector" id="inspector" aria-label="Engineering inspector">
+      <div class="tabs" role="tablist" id="tabs">
+        <button type="button" role="tab" data-tab="waves" class="active" aria-selected="true" title="Waves and code"><span class="tab-short">W</span><span class="tab-long">Waves &amp; Code</span></button>
+        <button type="button" role="tab" data-tab="dossier" aria-selected="false" title="Sealed build dossier"><span class="tab-short">D</span><span class="tab-long"><i class="hex" aria-hidden="true"></i>Dossier (0x16)</span></button>
+        <button type="button" role="tab" data-tab="spec" aria-selected="false" title="Unsealed architecture note"><span class="tab-short">A</span><span class="tab-long"><i class="amber-dot" aria-hidden="true"></i>Arch Spec</span></button>
+        <button type="button" role="tab" data-tab="primal" aria-selected="false" title="Oracles, counterexamples and ledger"><span class="tab-short">P</span><span class="tab-long">Primal&#8211;Dual</span></button>
+        <button type="button" role="tab" data-tab="audit" aria-selected="false" title="Audit and export"><span class="tab-short">X</span><span class="tab-long">Audit &amp; Export</span></button>
+        <button type="button" id="inspector-wide" class="link-btn" title="Widen to half the window" aria-label="Widen inspector" aria-pressed="false">&#10530;</button>
+      </div>
+
+      <div class="tab-body" id="tab-waves" role="tabpanel">
+        <div id="wave-grid" class="wave-grid"></div>
+        <div class="code-bar">
+          <div class="segmented tight" id="code-mode" role="radiogroup" aria-label="View">
+            <button type="button" role="radio" aria-checked="true" data-view="file" class="active">File</button>
+            <button type="button" role="radio" aria-checked="false" data-view="diff">changes.diff</button>
+          </div>
+          <span class="badge" id="identity-badge" hidden></span>
+        </div>
+        <ul id="file-tree" class="file-tree"></ul>
+        <pre class="code" id="code-view" tabindex="0"></pre>
+      </div>
+
+      <div class="tab-body" id="tab-dossier" role="tabpanel" hidden>
+        <div class="seal-banner" id="seal-banner">No sealed dossier yet.</div>
+        <div class="doc" id="dossier-doc"></div>
+      </div>
+
+      <div class="tab-body" id="tab-spec" role="tabpanel" hidden>
+        <div class="trust-wall">
+          <div class="trust-banner"><strong>[UNSEALED &#183; EXPLORATORY]</strong> ARCHITECTURE_SPEC.md is a working note. It is not part of the certificate and may be edited freely.</div>
+          <button type="button" id="spec-refresh" class="ghost-btn" title="One metered Flash call">Generate / Refresh Spec (metered)</button>
+          <div class="doc" id="spec-doc"></div>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-primal" role="tabpanel" hidden>
+        <div id="primal-body"></div>
+      </div>
+
+      <div class="tab-body" id="tab-audit" role="tabpanel" hidden>
+        <div class="audit-banner" id="audit-banner">No run to audit.</div>
+        <div class="button-row">
+          <button type="button" id="audit-run" class="ghost-btn">Run polyfax audit</button>
+          <button type="button" id="verify-run" class="ghost-btn">Rebuild and re-check</button>
+        </div>
+        <h3 class="micro-label">Leak-scanned export</h3>
+        <div class="button-row">
+          <button type="button" id="export-archive" class="ghost-btn">Verified Archive</button>
+          <button type="button" id="export-patch" class="ghost-btn">Brownfield changes.diff</button>
+          <button type="button" id="export-merge" class="ghost-btn">Atomic Staged Merge-Back</button>
+        </div>
+        <div id="export-result" class="export-result"></div>
+        <h3 class="micro-label">Toolchain inventory (0x18)</h3>
+        <div id="toolchain-table"></div>
+      </div>
+    </aside>
+  </div>
+
+  <section class="terminal" id="terminal" aria-label="Embedded terminal">
+    <div class="term-resize" id="term-resize" title="Drag to resize"></div>
+    <div class="term-bar">
+      <button type="button" id="term-expand" class="term-title" aria-expanded="false">&gt;_ Terminal</button>
+      <span class="muted mono" id="term-cwd">no workspace</span>
+      <span class="term-actions">
+        <button type="button" class="chip" id="term-audit">polyfax audit</button>
+        <button type="button" class="chip" id="term-git">git status</button>
+        <button type="button" class="chip" id="term-cd" title="Change to the selected project">cd project</button>
+        <button type="button" class="chip" id="term-clear">Clear</button>
+        <button type="button" class="chip" id="term-tall" title="Toggle a taller terminal">Tall</button>
+      </span>
+    </div>
+    <div class="term-screen" id="term-screen" tabindex="0" role="textbox" aria-label="Terminal input and output" aria-multiline="true">
+      <div id="term-rows"></div>
+      <span class="term-measure" id="term-measure" aria-hidden="true">MMMMMMMMMM</span>
+    </div>
+  </section>
+
+  <script src="/static/formatters.js"></script>
+  <script src="/static/vendor/marked.min.js"></script>
+  <script src="/static/vendor/katex/katex.min.js"></script>
+  <script src="/static/terminal.js"></script>
+  <script src="/static/inspector.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

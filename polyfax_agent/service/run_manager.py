@@ -1,0 +1,236 @@
+"""Background builder runs: strict admission, immediate telemetry, cooperative pause and stop, resume."""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import asdict
+from typing import Any
+
+from polyfax_agent.control import service
+from polyfax_agent.control.deepseek_provider import Transport
+from polyfax_agent.control.run_model import RunResult
+from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.governance.budget import Pricing
+from polyfax_agent.service import builds
+from polyfax_agent.service.errors import ServiceError
+from polyfax_agent.service.plan_service import PlanService
+from polyfax_agent.service.project_service import ProjectStore
+from polyfax_agent.service.sse_v2 import EventBroker
+
+_NAMES = {"SEED_SKELETON": "Seed skeleton", "KAHN_WAVE_SYNTH": "Kahn-wave synthesis",
+          "LOCAL_REPAIR": "Local repair", "PRIMAL_ARCH_PIVOT": "Architecture pivot",
+          "DUAL_AUDIT_AND_INFEASIBILITY": "Dual audit", "TERMINATE": "Terminate"}
+INITIATION = "INIT_LOCK 0x07 verified - starting Cycle 0 unified skeleton and preflight..."
+
+
+def describe(event: dict[str, Any]) -> str:
+    kind = event["type"]
+    if kind == "mode":
+        detail = ""
+        if event.get("unit"):
+            detail = f" on {event['unit']}"
+        elif event.get("wave") is not None:
+            detail = f" wave {event['wave']}: {', '.join(event.get('units', []))}"
+        return f"Mode: {_NAMES.get(event['mode'], event['mode'])}{detail}"
+    if kind == "gate":
+        return "Five-stage specification audit " + ("passed" if event["passed"] else "reported findings")
+    if kind == "plan":
+        emitted = sum(u["lane"] != "LLM_BLU_NARROW" for u in event["units"].values())
+        return (f"Kahn plan: {len(event['waves'])} wave(s), {len(event['units'])} unit(s), "
+                f"{emitted} from deterministic emitters")
+    if kind == "unit":
+        return f"Compiling {event['unit']} (wave {event['wave']}, attempt {event['attempt']})"
+    if kind == "gates":
+        if event.get("ok"):
+            return f"Wave {event['wave']}: all overlay gates passed"
+        return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:220]}"
+    if kind == "wave_commit":
+        return f"Wave {event['wave']} committed: {', '.join(event['units'])} (root {event['wave_root'][:12]})"
+    if kind == "wave_restored":
+        return f"Wave {event['wave']} restored from the checkpoint at no cost: {', '.join(event['units'])}"
+    if kind == "progress":
+        return f"Progress {event['progress']:.4f} (change {event['delta']:+.4f}) after {event['cause']}"
+    if kind == "rung0_block":
+        return f"Rung-0 rejected a repeated body for {event['unit']} without running it"
+    if kind == "dual":
+        return (f"Dual critic on {event['unit']}: {event['proposed']} inputs proposed, "
+                f"{event['confirmed']} counterexample(s) confirmed by the host")
+    if kind == "dual_skipped":
+        return f"Dual critic skipped for {event['unit']}: {event['reason']}"
+    if kind == "escalation":
+        return f"Builder stopped on an undecided behaviour in {event['unit']}: {event['ambiguous'][:220]}"
+    if kind == "baseline":
+        return f"Brownfield baseline sealed; {event['legacy_tests']} legacy test(s) must keep passing"
+    if kind == "terminate":
+        return f"Builder finished: {event['verdict']} (exit {event['exit_code']}); sealing the dossier"
+    return kind
+
+
+class _Active:
+    def __init__(self, project_id: str, run_id: str, cap: float, spent: float):
+        self.project_id, self.run_id, self.cap = project_id, run_id, cap
+        self.halt: str | None = None
+        self.thread: threading.Thread | None = None
+        self.telemetry = {"spent_usd": spent, "budget_cap_usd": cap, "prompt_tokens": 0, "cached_tokens": 0,
+                          "calls": 0}
+        self.waves: list[list[str]] = []
+
+
+class RunManager:
+    def __init__(self, store: ProjectStore, broker: EventBroker, plans: PlanService, *,
+                 pricing: Pricing | None = None, transport: Transport | None = None, max_run_usd: float = 2.0):
+        self.store, self.broker, self.plans = store, broker, plans
+        self.pricing, self.transport, self.max_run_usd = pricing, transport, max_run_usd
+        self._active: dict[str, _Active] = {}
+        self._admission = threading.Lock()
+
+    def active_run(self, project_id: str) -> str | None:
+        return next((a.run_id for a in list(self._active.values()) if a.project_id == project_id), None)
+
+    def _budget(self, value: Any) -> float:
+        try:
+            budget = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ServiceError(400, "budget_cap_usd must be a number") from exc
+        if not 0 < budget <= self.max_run_usd:
+            raise ServiceError(400, f"budget_cap_usd must be above 0 and at most {self.max_run_usd:g}")
+        return budget
+
+    def launch(self, project_id: str, *, session_id: str | None, blueprint_digest: str | None,
+               assumptions_digest: str | None, approved_assumption_ids: list[str], budget_cap_usd: Any,
+               resume_run_id: str | None = None) -> dict[str, Any]:
+        """Admit exactly one approved card. 400 missing digest, 409 stale or unapproved, 422 infeasible."""
+        with self._admission:
+            if self.active_run(project_id):
+                raise ServiceError(409, "a build is already running in this project")
+            budget = self._budget(budget_cap_usd)
+            project = self.store.project(project_id)
+            planner = self.plans.planner(project_id)
+            spent = 0.0
+            if resume_run_id:
+                run_id, approval, session_id, repo, hidden, budget = self._resume(
+                    project_id, resume_run_id, blueprint_digest, assumptions_digest, approved_assumption_ids, budget)
+                spent = self.store.spent(project_id, run_id)
+                text = (f"Resuming {run_id}: verified waves are restored from the checkpoint and not bought "
+                        f"again; cap {budget:g} USD")
+            else:
+                if not session_id:
+                    raise ServiceError(400, "session_id is required")
+                self.plans.check_session(project_id, session_id)
+                approval = planner.approve(session_id, blueprint_digest, assumptions_digest,
+                                           approved_assumption_ids, budget)
+                payload = project.planner_db().load_session(session_id)[1]
+                run_id, repo, hidden = service.new_run_id(), payload.get("repo"), []
+                text = INITIATION
+            project.run_dir(run_id).mkdir(parents=True, exist_ok=True)
+            self.store.add_run(project_id, run_id)
+            self.store.update(project_id, budget_cap_usd=budget)
+            active = _Active(project_id, run_id, budget, spent)
+            self._active[run_id] = active
+            self.broker.publish(project_id, run_id, "run_initiated", {
+                "text": text, "telemetry": dict(active.telemetry), "resumed": bool(resume_run_id),
+                "blueprint_digest": approval.locked.blueprint_digest})
+            active.thread = threading.Thread(
+                target=self._work, args=(active, approval, session_id, repo, hidden),
+                name=f"polyfax-{run_id}", daemon=True)
+            active.thread.start()
+        return {"run_id": run_id, "budget_cap_usd": budget}
+
+    def _resume(self, project_id: str, run_id: str, blueprint: str | None, assumptions: str | None,
+                ids: list[str], budget: float) -> tuple:
+        project = self.store.project(project_id)
+        run_dir = self.store.run_dir(project_id, run_id)
+        if (run_dir / "run_manifest.json").is_file():
+            audit_run(run_dir)
+        if not (run_dir / "run.json").is_file():
+            raise ServiceError(409, "that run stopped before it recorded anything to resume")
+        record = service.read_json(run_dir / "run.json")
+        state = service.checkpoint(project, run_id)
+        certificate = service.read_json(run_dir / "certificate.json") \
+            if (run_dir / "certificate.json").is_file() else None
+        if certificate and certificate["exit_code"] in (0, 2, 6):
+            raise ServiceError(409, f"that run is final: {certificate['verdict']}")
+        if certificate and certificate["verdict"] == "OPERATOR_STOPPED":
+            raise ServiceError(409, "that run was stopped; approve a new card to build again")
+        cap = max(state["budget_cap_usd"], budget)
+        if cap > self.max_run_usd:
+            raise ServiceError(400, f"the persisted cap exceeds the server limit of {self.max_run_usd:g}")
+        planner = self.plans.planner(project_id)
+        session = record["session_id"]
+        if certificate and certificate["certificate_tag"] == 0x27:
+            approval = planner.approve(session, blueprint, assumptions, ids, cap)
+        else:
+            approval = builds.resume_approval(project, planner, run_id, cap)
+        return run_id, approval, session, record["repo"], record["hidden_cases"], cap
+
+    # ---- the worker -------------------------------------------------------------------------------------
+
+    def _publish(self, active: _Active, kind: str, data: dict[str, Any]) -> None:
+        self.broker.publish(active.project_id, active.run_id, kind, {**data, "telemetry": dict(active.telemetry)})
+
+    def _on_event(self, active: _Active, event: dict[str, Any]) -> None:
+        if event["type"] == "plan":
+            active.waves = event["waves"]
+        data = {k: v for k, v in event.items() if k != "type"}
+        self._publish(active, event["type"], {**data, "text": describe(event)})
+
+    def _on_model(self, active: _Active, phase: str, record: dict[str, Any]) -> None:
+        role = record["role"].replace("_", " ")
+        if phase == "start":
+            text = f"{record['model']} call started ({role}, {record.get('label', '')})"
+        else:
+            totals = active.telemetry
+            totals["spent_usd"] = round(totals["spent_usd"] + record["usd"], 8)
+            totals["prompt_tokens"] += record["prompt_tokens"]
+            totals["cached_tokens"] += record["cached_tokens"]
+            totals["calls"] += 1
+            text = (f"{record['model']} call finished ({role}): {record['prompt_tokens']} prompt, "
+                    f"{record['cached_tokens']} cached, {record['completion_tokens']} out, "
+                    f"{record['usd']:.6f} USD")
+        self._publish(active, "model_call", {"phase": phase, "text": text, **record})
+
+    def _work(self, active: _Active, approval, session_id: str, repo: str | None, hidden: list) -> None:
+        project = self.store.project(active.project_id)
+        try:
+            result = builds.run_approved(
+                project, approval, run_id=active.run_id, session_id=session_id, repo=repo, hidden=hidden,
+                budget=active.cap, pricing=self.pricing, transport=self.transport,
+                on_event=lambda e: self._on_event(active, e),
+                observer=lambda p, r: self._on_model(active, p, r), halt_requested=lambda: active.halt)
+            self._summarise(active, result)
+            self._active.pop(active.run_id, None)
+            self._publish(active, "run_finished", {
+                "text": f"Sealed BUILD_DOSSIER.md (0x16): {result.verdict} (exit {int(result.exit_code)})",
+                "exit_code": int(result.exit_code), "verdict": result.verdict})
+        except Exception as exc:  # the thread must always end with an event a person can read
+            self._active.pop(active.run_id, None)
+            self._publish(active, "run_failed", {"text": f"The build stopped: {type(exc).__name__}: {exc}"[:800]})
+        finally:
+            self._active.pop(active.run_id, None)
+
+    def _summarise(self, active: _Active, result: RunResult) -> None:
+        """Unsealed telemetry for the inspector. The certificate and dossier stay the record of truth."""
+        value = asdict(result)
+        value["exit_code"] = int(result.exit_code)
+        value["waves"] = active.waves
+        value.pop("events", None)
+        value.pop("certificates", None)
+        path = self.store.project(active.project_id).run_dir(active.run_id) / "run_summary.json"
+        path.write_text(json.dumps(value, default=str), encoding="utf-8")
+
+    def halt(self, project_id: str, run_id: str, how: str) -> dict[str, Any]:
+        if how not in ("pause", "stop"):
+            raise ServiceError(400, "action must be pause or stop")
+        active = self._active.get(run_id)
+        if active is None or active.project_id != project_id:
+            raise ServiceError(409, "that run is not active")
+        active.halt = how
+        self._publish(active, "halt_requested", {
+            "text": f"{how.title()} requested; the builder halts at the next unit boundary", "action": how})
+        return {"run_id": run_id, "requested": how}
+
+    def wait(self, run_id: str, timeout: float = 120.0) -> None:
+        active = self._active.get(run_id)
+        if active and active.thread:
+            active.thread.join(timeout)

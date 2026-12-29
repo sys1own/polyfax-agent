@@ -1,0 +1,349 @@
+"""Projects on disk, and read-only views over their sealed runs and SQLite state.
+
+Each project is a directory under --projects-dir with its own .polyfax/ state, the same layout the command line
+uses, so `polyfax --project <dir> audit <run_id>` works on anything the web workspace built.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import re
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.control import service
+from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.export import packager
+from polyfax_agent.governance.budget import ledger_rows, verify_chain
+from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
+from polyfax_agent.service.errors import ServiceError
+from polyfax_agent.storage.manifest import verify_manifest
+from polyfax_agent.storage.sealing import Tag, seal_jcs
+
+_PROJECT_ID = re.compile(r"^p_[0-9a-f]{10}$")
+_RUN_ID = re.compile(r"^run_[0-9a-f]{12}$")
+_MAX_VIEW_BYTES = 400_000
+DOCUMENTS = {"dossier": "BUILD_DOSSIER.md", "spec": "ARCHITECTURE_SPEC.md", "progress": "PROGRESS_LOG.md"}
+
+# Gate pips shown to a person, each mapped to the wave harness stage that has to pass for it to light.
+GATES = (
+    {"id": "G1", "label": "Interface, emitter hash and purity", "stage": 1},
+    {"id": "G2", "label": "Call-edge boundaries", "stage": 2},
+    {"id": "G3", "label": "Unified native build", "stage": 3},
+    {"id": "G4", "label": "Locked cases, mutation and integration", "stage": 5},
+    {"id": "G5", "label": "Outbound secret and path scan", "stage": 6},
+)
+
+
+def verdict_group(exit_code: int | None, verdict: str, certificate_tag: int = 0) -> str:
+    if exit_code is None:
+        return "DRAFT"
+    if exit_code == 0:
+        return "CERTIFIED"
+    if exit_code == 2:
+        return "INFEASIBLE PROOF"
+    if certificate_tag == 0x27:
+        return "ESCALATION PAUSED"
+    if exit_code == 3 or verdict == "OPERATOR_PAUSED":
+        return "CHECKPOINTED"
+    if verdict == "OPERATOR_STOPPED":
+        return "STOPPED"
+    if exit_code == 6:
+        return "SECURITY HALT"
+    if exit_code == 7:
+        return "TOOLCHAIN FAULT"
+    if exit_code == 4:
+        return "STALLED"
+    return "UNVERIFIED"
+
+
+class ProjectStore:
+    def __init__(self, root: Path | str):
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.trash_root = self.root / ".trash"
+        self._lock = threading.RLock()
+
+    # ---- metadata --------------------------------------------------------------------------------------
+
+    def _dir(self, project_id: str, base: Path | None = None) -> Path:
+        if not _PROJECT_ID.match(project_id or ""):
+            raise ServiceError(404, "unknown project")
+        return (base or self.root) / project_id
+
+    def path(self, project_id: str) -> Path:
+        directory = self._dir(project_id)
+        if not (directory / "project.json").is_file():
+            raise ServiceError(404, "unknown project")
+        return directory
+
+    def project(self, project_id: str) -> service.Project:
+        return service.Project(self.path(project_id))
+
+    def meta(self, project_id: str) -> dict[str, Any]:
+        with self._lock:
+            return json.loads((self.path(project_id) / "project.json").read_text(encoding="utf-8"))
+
+    def _write(self, directory: Path, meta: dict[str, Any]) -> None:
+        staged = directory / "project.json.tmp"
+        staged.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        staged.replace(directory / "project.json")
+
+    def update(self, project_id: str, **changes: Any) -> dict[str, Any]:
+        with self._lock:
+            meta = {**self.meta(project_id), **changes, "updated": time.time()}
+            self._write(self.path(project_id), meta)
+            return meta
+
+    def create(self, name: str = "", parent_id: str | None = None) -> dict[str, Any]:
+        if parent_id:
+            self.path(parent_id)
+        project_id = "p_" + uuid.uuid4().hex[:10]
+        directory = self.root / project_id
+        directory.mkdir()
+        meta = {"project_id": project_id, "name": (name or "Untitled project").strip()[:120],
+                "created": time.time(), "updated": time.time(), "parent_id": parent_id, "repo": None,
+                "budget_cap_usd": None, "session_id": None, "runs": []}
+        self._write(directory, meta)
+        return meta
+
+    def add_run(self, project_id: str, run_id: str) -> None:
+        with self._lock:
+            runs = [r for r in self.meta(project_id)["runs"] if r != run_id] + [run_id]
+            self.update(project_id, runs=runs)
+
+    def listing(self) -> list[dict[str, Any]]:
+        found = []
+        for directory in self.root.iterdir():
+            if directory.is_dir() and _PROJECT_ID.match(directory.name) and (directory / "project.json").is_file():
+                found.append(self.card(directory.name))
+        return sorted(found, key=lambda item: item["updated"], reverse=True)
+
+    def card(self, project_id: str) -> dict[str, Any]:
+        meta = self.meta(project_id)
+        run_id = meta["runs"][-1] if meta["runs"] else None
+        record = self._certificate(project_id, run_id) if run_id else None
+        group = verdict_group(record["exit_code"], record["verdict"], record["certificate_tag"]) if record \
+            else "DRAFT"
+        if record is None and meta.get("session_id"):
+            stored = self.project(project_id).planner_db().load_session(meta["session_id"])
+            state = stored[0] if stored else ""
+            group = {"REFUSED": "REFUSED", "NEEDS_CLARIFICATION": "AWAITING ANSWER"}.get(
+                state, "AWAITING APPROVAL" if state else "DRAFT")
+        return {**meta, "latest_run": run_id, "group": group}
+
+    def trash(self, project_id: str) -> None:
+        with self._lock:
+            source = self.path(project_id)
+            self.trash_root.mkdir(exist_ok=True)
+            source.rename(self.trash_root / project_id)
+
+    def restore(self, project_id: str) -> dict[str, Any]:
+        with self._lock:
+            source = self._dir(project_id, self.trash_root)
+            if not source.is_dir():
+                raise ServiceError(404, "nothing to restore")
+            source.rename(self.root / project_id)
+            return self.card(project_id)
+
+    # ---- runs ------------------------------------------------------------------------------------------
+
+    def run_dir(self, project_id: str, run_id: str) -> Path:
+        if not _RUN_ID.match(run_id or ""):
+            raise ServiceError(404, "unknown run")
+        directory = self.project(project_id).run_dir(run_id)
+        if not directory.is_dir():
+            raise ServiceError(404, "unknown run")
+        return directory
+
+    def _certificate(self, project_id: str, run_id: str) -> dict[str, Any] | None:
+        path = self.project(project_id).run_dir(run_id) / "certificate.json"
+        if not path.is_file():
+            return None
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) and "exit_code" in value else None
+        except (ValueError, UnicodeDecodeError):
+            return {"exit_code": 6, "verdict": "UNREADABLE_CERTIFICATE", "certificate_tag": 0, "certificates": []}
+
+    def audit(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Re-check every seal. Tampering raises IntegrityError, which the web layer answers with 422."""
+        run_dir = self.run_dir(project_id, run_id)
+        if not (run_dir / "run_manifest.json").is_file():
+            raise ServiceError(409, "this run has not been sealed yet")
+        return audit_run(run_dir, self.project(project_id).home / "state.sqlite")
+
+    def verify(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Audit, then rebuild the sealed code and run its locked checks again. No model is used."""
+        summary = self.audit(project_id, run_id)
+        return {"audit": summary, "replay": service.replay(self.run_dir(project_id, run_id))}
+
+    def run_view(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Everything the telemetry deck and inspector need, rebuilt from disk so a reload loses nothing."""
+        project = self.project(project_id)
+        run_dir = self.run_dir(project_id, run_id)
+        record = self._certificate(project_id, run_id)
+        state = project.state_db()
+        checkpoint = state.load_checkpoint(run_id) or {}
+        design = service.read_json(run_dir / "design.json") if (run_dir / "design.json").is_file() else {}
+        summary = service.read_json(run_dir / "run_summary.json") if (run_dir / "run_summary.json").is_file() \
+            else {}
+        certificates = (record or {}).get("certificates", [])
+        tag = (record or {}).get("certificate_tag", 0)
+        build = certificates[0] if tag == 0x0C and certificates else {}
+        rows = state.query("SELECT wave_id, uid FROM wave_states WHERE run_id=? ORDER BY wave_id", (run_id,))
+        exit_code = record["exit_code"] if record else None
+        verdict = record["verdict"] if record else "RUNNING"
+        sealed = (run_dir / "run_manifest.json").is_file()
+        return {
+            "run_id": run_id, "exit_code": exit_code, "verdict": verdict, "sealed": sealed,
+            "group": verdict_group(exit_code, verdict, tag) if record else "RUNNING",
+            "certificate_tag": tag, "certificates": certificates,
+            "certificate_digest_0x0c": seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build) if build else None,
+            "calls": summary.get("calls", []),
+            "tcb_tier": build.get("tcb_tier") or summary.get("tcb_tier"),
+            "gate_results": json.loads(build["gate_results_jcs"]) if build.get("gate_results_jcs") else {},
+            "budget_cap_usd": checkpoint.get("budget_cap_usd"),
+            "completed_waves": checkpoint.get("completed_wave_ids", []),
+            "wave_root_0x0e": checkpoint.get("wave_root_0x0e", ""),
+            "blueprint_digest_0x07": checkpoint.get("blueprint_digest", ""),
+            "committed_units": len(rows),
+            "resumable": bool(record) and exit_code not in (0, 2, 6) and verdict != "OPERATOR_STOPPED",
+            "design": {key: design.get(key) for key in ("title", "mode", "summary", "units", "assumptions")},
+            "units": summary.get("units", []), "waves": summary.get("waves", []),
+            "mutation": summary.get("mutation", {}), "message": summary.get("message", ""),
+            "spent_usd": self.spent(project_id, run_id),
+        }
+
+    def spent(self, project_id: str, run_id: str) -> float:
+        rows = ledger_rows(self.project(project_id).state_db(), run_id)
+        return round(sum(r["usd"] for r in rows), 8)
+
+    def files(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Only files the manifest seals are listed, so what is shown is what was verified."""
+        self.audit(project_id, run_id)
+        run_dir = self.run_dir(project_id, run_id)
+        sealed = verify_manifest(run_dir)["sealed_files"]
+        names = sorted(n.removeprefix("workspace/") for n in sealed if n.startswith("workspace/"))
+        base = {n.removeprefix("baseline/"): d for n, d in sealed.items() if n.startswith("baseline/")}
+        files = []
+        for name in names:
+            digest = sealed["workspace/" + name]
+            status = "new" if not base or name not in base else ("unchanged" if base[name] == digest else "modified")
+            files.append({"path": name, "size": (run_dir / "workspace" / name).stat().st_size, "status": status})
+        identity = None
+        if base:
+            changed = {f["path"] for f in files if f["status"] != "unchanged"} | (set(base) - set(names))
+            untouched = [n for n in base if n not in changed]
+            identity = sum(sealed.get("workspace/" + n) == base[n] for n in untouched) / len(untouched) \
+                if untouched else 1.0
+        return {"files": files, "brownfield": bool(base), "untouched_byte_identity": identity}
+
+    def read_file(self, project_id: str, run_id: str, path: str) -> dict[str, Any]:
+        self.audit(project_id, run_id)
+        run_dir = self.run_dir(project_id, run_id)
+        if "workspace/" + path not in verify_manifest(run_dir)["sealed_files"]:
+            raise ServiceError(404, "no such file in the verified workspace")
+        target = (run_dir / "workspace" / path).resolve()
+        if not target.is_relative_to((run_dir / "workspace").resolve()):
+            raise ServiceError(404, "no such file in the verified workspace")
+        data = target.read_bytes()
+        binary = b"\x00" in data[:4096]
+        return {"path": path, "binary": binary, "truncated": len(data) > _MAX_VIEW_BYTES,
+                "text": "" if binary else data[:_MAX_VIEW_BYTES].decode("utf-8", "replace")}
+
+    def diff(self, project_id: str, run_id: str) -> dict[str, Any]:
+        listing = self.files(project_id, run_id)
+        run_dir = self.run_dir(project_id, run_id)
+        if listing["brownfield"]:
+            text = packager.unified_patch(run_dir).decode("utf-8", "replace")
+        else:
+            chunks = []
+            for entry in listing["files"]:
+                content = (run_dir / "workspace" / entry["path"]).read_bytes()
+                if b"\x00" in content[:4096]:
+                    continue
+                lines = content.decode("utf-8", "replace").splitlines(keepends=True)
+                chunks.extend(difflib.unified_diff([], lines, "/dev/null", "b/" + entry["path"]))
+                if chunks and not chunks[-1].endswith("\n"):
+                    chunks[-1] += "\n"
+            text = "".join(chunks)
+        return {"diff": text[:_MAX_VIEW_BYTES], "truncated": len(text) > _MAX_VIEW_BYTES,
+                "brownfield": listing["brownfield"], "untouched_byte_identity": listing["untouched_byte_identity"]}
+
+    def document(self, project_id: str, run_id: str, kind: str) -> dict[str, Any]:
+        if kind not in DOCUMENTS:
+            raise ServiceError(404, "unknown document")
+        run_dir = self.run_dir(project_id, run_id)
+        sealed = kind == "dossier"
+        audit = self.audit(project_id, run_id) if sealed else None
+        path = run_dir / DOCUMENTS[kind]
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        return {"kind": kind, "name": DOCUMENTS[kind], "sealed": sealed, "text": text[:_MAX_VIEW_BYTES],
+                "manifest_digest_0x15": audit["manifest_digest_0x15"] if audit else None}
+
+    def evidence(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Locked oracles, counterexamples, exclusions, niches and the billing chain."""
+        project = self.project(project_id)
+        run_dir = self.run_dir(project_id, run_id)
+        state = project.state_db()
+        verify_chain(state)
+        pack = service.read_json(run_dir / "oracle_pack.json") if (run_dir / "oracle_pack.json").is_file() else {}
+        record = service.read_json(run_dir / "run.json") if (run_dir / "run.json").is_file() else {}
+        ledger = ledger_rows(state, run_id)
+        if record.get("session_id"):
+            ledger += ledger_rows(state, record["session_id"])
+        witnesses = [json.loads(r["payload"]) for r in
+                     state.query("SELECT payload FROM dual_witness_pool WHERE run_id=?", (run_id,))]
+        return {
+            "oracle_pack": pack, "witnesses": witnesses,
+            "refutations": state.query("SELECT mep_id, uid, ast_hash, directive, structural_wall FROM "
+                                       "refutation_ledger WHERE run_id=?", (run_id,)),
+            "niches": state.query("SELECT cell, node_id, objectives FROM mome_cvt_cells WHERE run_id=?",
+                                  (run_id,)),
+            "ledger": sorted(ledger, key=lambda r: r["seq"]), "chain_verified": True,
+        }
+
+    # ---- delivery --------------------------------------------------------------------------------------
+
+    def export(self, project_id: str, run_id: str, mode: str) -> dict[str, Any]:
+        self.audit(project_id, run_id)
+        run_dir = self.run_dir(project_id, run_id)
+        out = self.path(project_id) / "exports" / run_id
+        try:
+            if mode == "archive":
+                result = packager.export_archive(run_dir, out / f"{run_id}_verified.zip")
+                return {"mode": mode, "download": f"{run_id}_verified.zip", "digest_0x17": result["digest_0x17"]}
+            if mode == "patch":
+                result = packager.export_patch(run_dir, out)
+                return {"mode": mode, "download": "changes.diff", "changed": result["changed"],
+                        "untouched_byte_identity": result["untouched_byte_identity"], "git_apply_check": True}
+            if mode == "staged_merge":
+                record = service.read_json(run_dir / "run.json")
+                if not record.get("repo"):
+                    raise ServiceError(409, "staged merge-back needs a run built against an attached repository")
+                return {"mode": mode, "target": record["repo"],
+                        "merged": packager.merge_back(run_dir, Path(record["repo"]))}
+        except packager.NotCertified as exc:
+            raise ServiceError(409, str(exc)) from exc
+        raise ServiceError(400, "mode must be archive, patch or staged_merge")
+
+    def export_path(self, project_id: str, run_id: str, name: str) -> Path:
+        self.audit(project_id, run_id)
+        if name not in (f"{run_id}_verified.zip", "changes.diff"):
+            raise ServiceError(404, "no such export")
+        path = self.path(project_id) / "exports" / run_id / name
+        if not path.is_file():
+            raise ServiceError(404, "export it first")
+        return path
+
+    def purge_trash(self) -> None:
+        shutil.rmtree(self.trash_root, ignore_errors=True)
+
+
+EXIT_NAMES = {int(code): code.name for code in PolyfaxExitCode}

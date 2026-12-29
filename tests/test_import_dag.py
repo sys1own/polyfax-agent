@@ -12,7 +12,7 @@ LAYER = {
     "verify_core": 2, "overlay": 2, "emitters": 2, "contracts": 2, "consistency": 2,
     "governance": 3,
     "control": 4, "planner": 4,
-    "docs_writer": 5, "export": 5, "cli": 5,
+    "docs_writer": 5, "export": 5, "cli": 5, "service": 5, "web": 5,
 }
 SOURCES = sorted(p for p in PACKAGE.rglob("*.py") if "__pycache__" not in p.parts)
 
@@ -62,8 +62,14 @@ def test_builder_plane_never_imports_the_planner():
 
 def test_layer_five_never_imports_the_sandbox_or_toolchain_directly():
     for path in SOURCES:
-        if _unit(path) in {"docs_writer", "export", "cli"}:
+        if _unit(path) in {"docs_writer", "export", "cli", "service", "web"}:
             assert not {"sandbox", "toolchain"} & {t for t, _ in _imported_units(path)}, path
+
+
+def test_the_web_server_reaches_only_services_and_schemas():
+    for path in SOURCES:
+        if _unit(path) == "web":
+            assert {t for t, _ in _imported_units(path)} <= {"service", "schemas", "web"}, path
 
 
 @pytest.mark.parametrize("path", SOURCES, ids=lambda p: str(p.relative_to(PACKAGE)))

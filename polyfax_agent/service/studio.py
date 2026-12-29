@@ -1,0 +1,96 @@
+"""The one object the web layer talks to. It composes the services and overlays live run state."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from polyfax_agent.control import service
+from polyfax_agent.control.deepseek_provider import Transport
+from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
+from polyfax_agent.service.plan_service import PlanService
+from polyfax_agent.service.project_service import GATES, ProjectStore
+from polyfax_agent.service.run_manager import RunManager
+from polyfax_agent.service.sse_v2 import EventBroker
+from polyfax_agent.service.terminal_service import TerminalManager
+
+DEFAULT_RUN_USD = 0.50
+MAX_RUN_USD = 2.00
+
+
+class Studio:
+    def __init__(self, projects_dir: Path | str, *, provider: str = "deepseek", pricing: str | Path | None = None,
+                 transport: Transport | None = None):
+        if provider != "deepseek":
+            raise ValueError("the only provider is deepseek")
+        self.provider_name = provider
+        self.pricing = Pricing.load(pricing)
+        self.transport = transport
+        self.max_run_usd = float(os.environ.get("POLYFAX_WEB_MAX_RUN_USD") or MAX_RUN_USD)
+        self.store = ProjectStore(projects_dir)
+        self.broker = EventBroker(self.store.root / ".events.sqlite")
+        self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport)
+        self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
+                               max_run_usd=self.max_run_usd)
+        self.terminals = TerminalManager(self.store.root)
+
+    def capabilities(self) -> dict[str, Any]:
+        found = service.capabilities()
+        toolchain = found["toolchain"]
+        ready = {
+            "rust": found["languages"]["rust"]["available"],
+            "python": found["languages"]["python"]["available"],
+            "z3": "z3" in toolchain["python_modules"],
+            "context_builder": "context-builder" in toolchain["tools"],
+        }
+        has_key = bool(os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API"))
+        return {**found, "ready": ready, "provider": {
+            "name": self.provider_name, "ready": has_key or self.transport is not None},
+            "max_run_usd": self.max_run_usd, "default_run_usd": min(DEFAULT_RUN_USD, self.max_run_usd),
+            "planner_daily_usd": PLANNER_DAILY_USD, "gates": list(GATES), "projects_dir": str(self.store.root)}
+
+    def _overlay(self, card: dict[str, Any]) -> dict[str, Any]:
+        active = self.runs.active_run(card["project_id"])
+        if active:
+            return {**card, "group": "RUNNING", "active_run": active}
+        return {**card, "active_run": None}
+
+    def projects(self) -> list[dict[str, Any]]:
+        return [self._overlay(card) for card in self.store.listing()]
+
+    def run(self, project_id: str, run_id: str) -> dict[str, Any]:
+        view = self.store.run_view(project_id, run_id)
+        active = self.runs.active_run(project_id) == run_id
+        if active:
+            view.update(group="RUNNING", verdict="RUNNING", exit_code=None, resumable=False, sealed=False)
+        elif view["exit_code"] is None:
+            view.update(group="INTERRUPTED", verdict="INTERRUPTED", resumable=True)
+        view["active"] = active
+        return view
+
+    def project(self, project_id: str) -> dict[str, Any]:
+        """Everything a reload needs: the card list entry, chat, current card, latest run and spend."""
+        summary = self._overlay(self.store.card(project_id))
+        session = summary.get("session_id")
+        card = self.plans.card(project_id, session) if session else None
+        run_id = summary.get("latest_run")
+        return {"project": summary, "workspace_dir": str(self.store.path(project_id)),
+                "chat": self.plans.transcript(project_id), "card": card,
+                "run": self.run(project_id, run_id) if run_id else None,
+                "context": self.plans.context_view(project_id),
+                "planner_spent_today": self.plans.planner_spent_today(project_id)}
+
+    def trash(self, project_id: str) -> None:
+        from polyfax_agent.service.errors import ServiceError
+
+        if self.runs.active_run(project_id):
+            raise ServiceError(409, "stop the running build before moving the project to the trash")
+        self.store.trash(project_id)
+
+    def close(self) -> None:
+        for card in self.store.listing():
+            active = self.runs.active_run(card["project_id"])
+            if active:
+                self.runs.halt(card["project_id"], active, "pause")
+        self.terminals.close_all()

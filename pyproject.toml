@@ -24,6 +24,10 @@ dependencies = [
     "tree-sitter-javascript>=0.23",
     "tree-sitter-cpp>=0.23",
     "tree-sitter-go>=0.23",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "python-multipart>=0.0.9",
+    "websockets>=12",
 ]
 
 [project.optional-dependencies]
@@ -37,7 +41,7 @@ polyfax = "polyfax_agent.cli:main"
 include = ["polyfax_agent*"]
 
 [tool.setuptools.package-data]
-polyfax_agent = ["pricing.json", "FROZEN_CORE.lock"]
+polyfax_agent = ["pricing.json", "FROZEN_CORE.lock", "static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

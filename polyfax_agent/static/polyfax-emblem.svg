@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-312 -166 624 332" width="624" height="332" role="img" aria-label="Polyfax-Agent emblem">
+  <g stroke-width="7.5" stroke-linecap="butt" stroke-linejoin="round">
+    <g stroke="#64748B" fill="#64748B">
+      <path d="M-235.5 -149.5L-295.5 -115.5V-29" fill="none"/>
+      <path d="M-295.5 30V116.5L-235.5 150.5" fill="none"/>
+      <circle cx="-235.5" cy="-149.5" r="11" stroke="none"/>
+      <circle cx="-235.5" cy="150.5" r="11" stroke="none"/>
+    </g>
+    <g stroke="#E2ECF5" fill="#E2ECF5">
+      <path d="M-171.5 -144.5L-238.5 -106.5V-21" fill="none"/>
+      <path d="M-238.5 22V107.5L-171.5 145.5" fill="none"/>
+      <circle cx="-171.5" cy="-144.5" r="11" stroke="none"/>
+      <circle cx="-171.5" cy="145.5" r="11" stroke="none"/>
+    </g>
+    <g stroke="#64748B" fill="#64748B">
+      <path d="M-107.5 -136.5L-180.5 -94.5V-21" fill="none"/>
+      <path d="M-180.5 22V95.5L-107.5 137.5" fill="none"/>
+      <circle cx="-107.5" cy="-136.5" r="11" stroke="none"/>
+      <circle cx="-107.5" cy="137.5" r="11" stroke="none"/>
+    </g>
+    <path d="M-295.5 0.5H-128.5" stroke="#2DD4BF" fill="none"/>
+    <circle cx="-295.5" cy="0.5" r="12.5" fill="#2DD4BF" stroke="none"/>
+  </g>
+  <g transform="scale(-1 1)" stroke-width="7.5" stroke-linecap="butt" stroke-linejoin="round">
+    <g stroke="#64748B" fill="#64748B">
+      <path d="M-235.5 -149.5L-295.5 -115.5V-29" fill="none"/>
+      <path d="M-295.5 30V116.5L-235.5 150.5" fill="none"/>
+      <circle cx="-235.5" cy="-149.5" r="11" stroke="none"/>
+      <circle cx="-235.5" cy="150.5" r="11" stroke="none"/>
+    </g>
+    <g stroke="#E2ECF5" fill="#E2ECF5">
+      <path d="M-171.5 -144.5L-238.5 -106.5V-21" fill="none"/>
+      <path d="M-238.5 22V107.5L-171.5 145.5" fill="none"/>
+      <circle cx="-171.5" cy="-144.5" r="11" stroke="none"/>
+      <circle cx="-171.5" cy="145.5" r="11" stroke="none"/>
+    </g>
+    <g stroke="#64748B" fill="#64748B">
+      <path d="M-107.5 -136.5L-180.5 -94.5V-21" fill="none"/>
+      <path d="M-180.5 22V95.5L-107.5 137.5" fill="none"/>
+      <circle cx="-107.5" cy="-136.5" r="11" stroke="none"/>
+      <circle cx="-107.5" cy="137.5" r="11" stroke="none"/>
+    </g>
+    <path d="M-295.5 0.5H-128.5" stroke="#2DD4BF" fill="none"/>
+    <circle cx="-295.5" cy="0.5" r="12.5" fill="#2DD4BF" stroke="none"/>
+  </g>
+  <path d="M0 -148.5L128.5 -74.5V74.5L0 148.5L-128.5 74.5V-74.5Z" fill="none" stroke="#2DD4BF" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M0 -122.5L107.5 -60.5V61.5L0 124.5L-107.5 61.5V-60.5Z" fill="#5B21B6" stroke="#6D28D9" stroke-width="2" stroke-linejoin="round"/>
+  <g fill="#F1F5F9">
+    <path d="M-83.5 0.5L-35.5 -47.5L-22.5 -34.5L-57.5 0.5L-22.5 35.5L-35.5 48.5Z"/>
+    <path d="M83.5 0.5L35.5 -47.5L22.5 -34.5L57.5 0.5L22.5 35.5L35.5 48.5Z"/>
+    <rect x="-4" y="-62.5" width="8" height="127"/>
+    <circle cx="0" cy="-62.5" r="13"/>
+    <circle cx="0" cy="63.5" r="13"/>
+    <path d="M0 -24.5L25 0.5L0 25.5L-25 0.5Z"/>
+  </g>
+</svg>

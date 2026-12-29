@@ -1,0 +1,395 @@
+"""Plane 1 for the web workspace: uploads, repository scans, chat turns and Action Cards.
+
+Nothing here builds anything. Chat text and uploads live under the project's planner store and planner database,
+which the builder never reads; only the structured design on an approved card crosses the air gap.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from polyfax_agent.contracts.cbir_bridge import CbirBridge
+from polyfax_agent.control import service
+from polyfax_agent.control.deepseek_provider import Provider, Transport, estimate_tokens
+from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
+from polyfax_agent.planner import workspace_context
+from polyfax_agent.planner.action_card_service import PlannerService, assumption_ids
+from polyfax_agent.schemas.action_card import ActionCard
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.service import builds
+from polyfax_agent.service.errors import ServiceError
+from polyfax_agent.service.project_service import ProjectStore
+from polyfax_agent.service.sse_v2 import EventBroker
+
+_SESSION_ID = re.compile(r"^plan_[0-9a-f]{12}$")
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+_CHAT_SCHEMA = ("CREATE TABLE IF NOT EXISTS chat (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, role TEXT, "
+                "session_id TEXT, payload TEXT)")
+MAX_UPLOAD_BYTES = workspace_context.MAX_FILE_BYTES
+_UNIT_FIELDS = ("spec", "signature", "language", "preconditions", "postconditions", "invariants")
+
+SPEC_PROTOCOL = """You write the exploratory architecture note for a build that already exists. It is read by a
+person and is not a certificate. Reply with exactly one JSON object: {"markdown": "<the note>"}. Describe the
+units, how they call each other, data shapes, error behaviour and sensible next steps. Do not claim anything was
+proved or verified. Use plain Markdown without emoji."""
+
+
+class PlanService:
+    def __init__(self, store: ProjectStore, broker: EventBroker, *, pricing: Pricing | None = None,
+                 transport: Transport | None = None):
+        self.store, self.broker, self.pricing, self.transport = store, broker, pricing, transport
+        self._locks: dict[str, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def _lock(self, project_id: str) -> threading.Lock:
+        with self._guard:
+            return self._locks.setdefault(project_id, threading.Lock())
+
+    # ---- plumbing ---------------------------------------------------------------------------------------
+
+    def provider(self, project_id: str, session_id: str) -> Provider:
+        project = self.store.project(project_id)
+        governor = BudgetGovernor(project.state_db(), session_id, "planner", PLANNER_DAILY_USD, self.pricing)
+        provider = Provider(governor, self.transport)
+
+        def observe(phase: str, record: dict[str, Any]) -> None:
+            text = f"Planner model call started ({record.get('label', '')})" if phase == "start" else (
+                f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
+                f"cached, {record['completion_tokens']} completion tokens, {record['usd']:.6f} USD")
+            self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})
+
+        provider.observer = observe
+        return provider
+
+    def planner(self, project_id: str) -> PlannerService:
+        project = self.store.project(project_id)
+        return PlannerService(project.home, project.planner_db(),
+                              lambda session_id: self.provider(project_id, session_id), self.pricing)
+
+    def planner_spent_today(self, project_id: str) -> float:
+        governor = BudgetGovernor(self.store.project(project_id).state_db(), "web", "planner", PLANNER_DAILY_USD,
+                                  self.pricing)
+        return round(PLANNER_DAILY_USD - governor.available("planner"), 8)
+
+    def _say(self, project_id: str, role: str, session_id: str, payload: dict[str, Any]) -> None:
+        db = self.store.project(project_id).planner_db()
+        db.execute(_CHAT_SCHEMA)
+        db.execute("INSERT INTO chat (ts, role, session_id, payload) VALUES (?,?,?,?)",
+                   (time.time(), role, session_id, json.dumps(payload)))
+
+    def transcript(self, project_id: str) -> list[dict[str, Any]]:
+        db = self.store.project(project_id).planner_db()
+        db.execute(_CHAT_SCHEMA)
+        return [{"seq": r["seq"], "ts": r["ts"], "role": r["role"], "session_id": r["session_id"],
+                 **json.loads(r["payload"])} for r in db.query("SELECT * FROM chat ORDER BY seq")]
+
+    def check_session(self, project_id: str, session_id: str) -> None:
+        if not _SESSION_ID.match(session_id or "") or \
+                self.store.project(project_id).planner_db().load_session(session_id) is None:
+            raise ServiceError(404, "unknown plan session")
+
+    # ---- workspace context ------------------------------------------------------------------------------
+
+    def _upload_dir(self, project_id: str) -> Path:
+        return self.store.project(project_id).home / "planner_store" / "uploads"
+
+    def upload(self, project_id: str, name: str, data: bytes) -> dict[str, Any]:
+        """Screen one file and keep it only if it passes. A secret or a malformed schema refuses it."""
+        safe = _SAFE_NAME.sub("_", Path(name or "").name).strip("._")[:80]
+        if not safe:
+            raise ServiceError(400, "the upload needs a file name")
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise ServiceError(400, "uploads are limited to 2 MB each")
+        project = self.store.project(project_id)
+        with tempfile.TemporaryDirectory(prefix="polyfax_upload_") as scratch:
+            staged = Path(scratch) / safe
+            staged.write_bytes(data)
+            item = workspace_context.ingest(project.home, [staged])[0]
+            if CbirBridge.available():
+                from_bundle = Path(scratch) / "bundle"
+                from_bundle.mkdir()
+                shutil.copy2(staged, from_bundle / safe)
+                workspace_context.impact_slice(from_bundle, safe)
+            directory = self._upload_dir(project_id)
+            directory.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(staged, directory / safe)
+        self.broker.publish(project_id, "context", "upload", {"text": f"Added {safe} to the planner workspace",
+                                                              "name": safe, "digest": item.digest})
+        return self.context_view(project_id)
+
+    def remove_upload(self, project_id: str, name: str) -> dict[str, Any]:
+        for path in self._uploads(project_id):
+            if path.name == name:
+                path.unlink()
+        return self.context_view(project_id)
+
+    def _uploads(self, project_id: str) -> list[Path]:
+        directory = self._upload_dir(project_id)
+        return sorted(p for p in directory.glob("*") if p.is_file()) if directory.is_dir() else []
+
+    def context_view(self, project_id: str) -> dict[str, Any]:
+        paths = self._uploads(project_id)
+        items, used = [], 0
+        if paths:
+            with tempfile.TemporaryDirectory(prefix="polyfax_context_") as scratch:
+                artifacts = workspace_context.ingest(Path(scratch), paths)
+            text, selected = workspace_context.pack(artifacts)
+            used = estimate_tokens(text)
+            items = [{"name": p.name, "size": p.stat().st_size, "representation": selected.get(p.name, "omitted")}
+                     for p in paths]
+        meta = self.store.meta(project_id)
+        return {"files": items, "tokens_used": used, "token_budget": workspace_context.POOL_TOKENS,
+                "repo": meta.get("repo"), "repo_report": meta.get("repo_report")}
+
+    def attach_repo(self, project_id: str, path: str) -> dict[str, Any]:
+        """Scan a local repository for a brownfield patch: topology and the cone a request would touch."""
+        if not path:
+            self.store.update(project_id, repo=None, repo_report=None)
+            return self.context_view(project_id)
+        repo = Path(path).expanduser()
+        if not repo.is_dir():
+            raise ServiceError(400, "that path is not a directory")
+        repo = repo.resolve()
+        if repo == self.store.root or self.store.root.is_relative_to(repo):
+            raise ServiceError(400, "choose a repository outside the projects directory")
+        asked = [m["text"] for m in self.transcript(project_id) if m["role"] == "user"]
+        _, report = workspace_context.impact_slice(repo, asked[-1] if asked else "")
+        files = workspace_context.repository_files(repo)
+        signatures = sum(bool(workspace_context._SIGNATURE.match(line))
+                         for text in files.values() for line in text.splitlines())
+        summary = {"backend": report["backend"], "modules": report["files"], "units": signatures,
+                   "seeds": report["seeds"][:40], "dirty_cone": report["dirty_cone"][:40],
+                   "dirty_cone_size": len(report["dirty_cone"])}
+        self.store.update(project_id, repo=str(repo), repo_report=summary)
+        self.broker.publish(project_id, "context", "repo", {
+            "text": f"Scanned {summary['modules']} modules with {summary['backend']}", **summary})
+        return self.context_view(project_id)
+
+    # ---- chat and cards ---------------------------------------------------------------------------------
+
+    def view(self, project_id: str, card: ActionCard) -> dict[str, Any]:
+        design = self.planner(project_id).design(card.plan_session_id)
+        units = design.units
+        by_name = {u.name: u for u in units}
+        waves: list[list[str]] = []
+        placed: set[str] = set()
+        while len(placed) < len(units):
+            wave = [u.name for u in units if u.name not in placed
+                    and all(c in placed or c not in by_name for c in u.callees)]
+            wave = wave or [u.name for u in units if u.name not in placed]
+            waves.append(wave)
+            placed.update(wave)
+        return {"card": card.model_dump(mode="json"), "design": design.model_dump(mode="json"),
+                "shape": {"mode": design.mode, "languages": sorted({u.language for u in units}), "waves": waves,
+                          "emitted": [u.name for u in units if u.emitter_kind],
+                          "model_compiled": [u.name for u in units if not u.emitter_kind]}}
+
+    @staticmethod
+    def _reply(view: dict[str, Any]) -> str:
+        card = view["card"]
+        summary = card["architecture_summary"]
+        state = card["card_state"]
+        head = summary["summary"] or summary["title"]
+        if state == "INFEASIBLE":
+            return "These requirements contradict each other. The solver's proof is below; nothing was built."
+        if state == "REFUSED":
+            return "The design still fails its audit after several rounds, so this card cannot be approved."
+        if state == "NEEDS_CLARIFICATION":
+            questions = " ".join(card["open_questions"][:3]) or " ".join(card["autospec_audit"].get("findings", [])[:3])
+            return f"{head}\n\nI need one decision before this can be locked. {questions}"
+        if state == "AWAITING_ASSUMPTIONS_APPROVAL":
+            return f"{head}\n\nReview the assumptions I inferred. Nothing is built until you approve them."
+        return f"{head}\n\nThe design passed its audit. Check the card, then approve it to start the builder."
+
+    def turn(self, project_id: str, message: str, *, session_id: str | None = None,
+             direct: bool = False) -> dict[str, Any]:
+        """One chat turn. It drafts or refines a card and never starts a build."""
+        message = (message or "").strip()
+        if not message:
+            raise ServiceError(400, "the message is empty")
+        if len(message) > 12_000:
+            raise ServiceError(400, "the message is longer than the planner accepts")
+        if session_id:
+            self.check_session(project_id, session_id)
+        lock = self._lock(project_id)
+        if not lock.acquire(blocking=False):
+            raise ServiceError(409, "the planner is still working on the previous message")
+        try:
+            meta = self.store.meta(project_id)
+            planner = self.planner(project_id)
+            refine = False
+            if session_id:
+                previous = planner.card(session_id)
+                refine = previous.card_state not in ("LOCKED_DISPATCHED", "INFEASIBLE") \
+                    and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct
+            self._say(project_id, "user", session_id or "", {
+                "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
+                "direct": direct})
+            self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
+                "text": "Planner request received; Flash is drafting the contract. Nothing is being built."})
+            try:
+                if refine:
+                    card = planner.clarify(session_id, message)
+                else:
+                    repo = meta.get("repo")
+                    card = planner.draft(
+                        message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_FLASH_PLANNER",
+                        files=self._uploads(project_id), repo=Path(repo) if repo else None)
+            except Exception as exc:
+                self.broker.publish(project_id, session_id or "plan", "plan_failed",
+                                    {"text": f"Planning stopped: {exc}"[:600]})
+                self._say(project_id, "error", session_id or "", {"text": str(exc)[:600]})
+                raise
+            view = self.view(project_id, card)
+            self.store.update(project_id, session_id=card.plan_session_id)
+            if meta["name"] == "Untitled project":
+                self.store.update(project_id, name=card.architecture_summary["title"][:120] or message[:60])
+            self._say(project_id, "planner", card.plan_session_id, {
+                "text": self._reply(view), "chips": list(card.clarification_chips)[:3]
+                if card.card_state == "NEEDS_CLARIFICATION" else []})
+            self.broker.publish(project_id, card.plan_session_id, "card_ready", {
+                "text": f"Action card ready: {card.card_state}", "state": card.card_state})
+            if card.card_state == "INFEASIBLE":
+                view["run_id"] = self.certify(project_id, card.plan_session_id)
+            return view
+        finally:
+            lock.release()
+
+    def certify(self, project_id: str, session_id: str) -> str:
+        """Seal an infeasible specification as its own zero-build run."""
+        project = self.store.project(project_id)
+        design = self.planner(project_id).design(session_id)
+        payload = project.planner_db().load_session(session_id)[1]
+        result = builds.certify_infeasible(project, design, payload["request"], session_id, self.pricing)
+        self.store.add_run(project_id, result.run_id)
+        clauses = [f"{c['prover_backend']}: {', '.join(c['mus_clause_ids'])}" for c in result.certificates
+                   if "mus_clause_ids" in c]
+        self.broker.publish(project_id, result.run_id, "terminate", {
+            "text": "SPEC_INFEASIBILITY_CERTIFIED (exit 2) at 0.00 USD builder spend. " + "; ".join(clauses),
+            "exit_code": int(result.exit_code), "verdict": result.verdict})
+        return result.run_id
+
+    def card(self, project_id: str, session_id: str) -> dict[str, Any]:
+        self.check_session(project_id, session_id)
+        return self.view(project_id, self.planner(project_id).card(session_id))
+
+    def import_design(self, project_id: str, design: dict[str, Any], request: str = "",
+                      direct: bool = False) -> dict[str, Any]:
+        """A structured design supplied by the user: audited, no model involved."""
+        card = self.planner(project_id).import_design(
+            self._validate(design), request, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_FLASH_PLANNER")
+        view = self.view(project_id, card)
+        self.store.update(project_id, session_id=card.plan_session_id)
+        self._say(project_id, "user", "", {"text": request or "Imported a structured design.", "files": [],
+                                           "repo": None, "direct": direct})
+        self._say(project_id, "planner", card.plan_session_id, {"text": self._reply(view), "chips": []})
+        if card.card_state == "INFEASIBLE":
+            view["run_id"] = self.certify(project_id, card.plan_session_id)
+        return view
+
+    @staticmethod
+    def _validate(design: dict[str, Any]) -> BuildSpec:
+        try:
+            return BuildSpec.model_validate(design)
+        except ValidationError as exc:
+            first = exc.errors()[0]
+            where = ".".join(str(part) for part in first["loc"])
+            raise ServiceError(400, f"not a polyfax.design.v1 document: {where}: {first['msg']}") from exc
+
+    def patch(self, project_id: str, session_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        """Manual edits. They void both digests until the card is audited again."""
+        self.check_session(project_id, session_id)
+        planner = self.planner(project_id)
+        design = planner.design(session_id)
+        data = design.model_dump(mode="json")
+        ids = assumption_ids(design)
+        edits = {str(e.get("id")): e for e in changes.get("assumptions") or [] if isinstance(e, dict)}
+        unknown = set(edits) - set(ids)
+        if unknown:
+            raise ServiceError(409, "that assumption is no longer on the card")
+        kept = []
+        for identifier, assumption in zip(ids, data["assumptions"], strict=True):
+            edit = edits.get(identifier)
+            if edit and edit.get("remove"):
+                continue
+            if edit:
+                for key in ("statement", "value_jcs"):
+                    if key in edit:
+                        assumption[key] = str(edit[key])
+                assumption["provenance"] = "USER_EXPLICIT"
+            kept.append(assumption)
+        data["assumptions"] = kept
+        by_name = {u["name"]: u for u in data["units"]}
+        for edit in changes.get("units") or []:
+            unit = by_name.get(str(edit.get("name")))
+            if unit is None:
+                raise ServiceError(400, "that unit is not on the card")
+            unit.update({k: edit[k] for k in _UNIT_FIELDS if k in edit})
+        for key in ("mode", "title", "summary"):
+            if key in changes:
+                data[key] = changes[key]
+        design = self._validate(data)
+        card = planner.edit(session_id, design)
+        self.broker.publish(project_id, session_id, "card_stale", {
+            "text": "Card edited by hand; both digests are void until it is audited again."})
+        return self.view(project_id, card)
+
+    def reaudit(self, project_id: str, session_id: str) -> dict[str, Any]:
+        self.check_session(project_id, session_id)
+        planner = self.planner(project_id)
+        if planner.card(session_id).card_state == "LOCKED_DISPATCHED":
+            raise ServiceError(409, "this card was already dispatched")
+        card = planner.reaudit(session_id)
+        self.broker.publish(project_id, session_id, "card_ready", {
+            "text": f"Five-stage audit re-run: {card.card_state}", "state": card.card_state})
+        view = self.view(project_id, card)
+        if card.card_state == "INFEASIBLE":
+            view["run_id"] = self.certify(project_id, session_id)
+        return view
+
+    def escalation(self, project_id: str, session_id: str, run_id: str, answer: str) -> dict[str, Any]:
+        """A revision card answering a builder that stopped on an undecided behaviour."""
+        self.check_session(project_id, session_id)
+        if not (answer or "").strip():
+            raise ServiceError(400, "a decision is required")
+        record = service.read_json(self.store.run_dir(project_id, run_id) / "certificate.json")
+        if record["certificate_tag"] != 0x27:
+            raise ServiceError(409, "that run is not waiting on a decision")
+        self.broker.publish(project_id, session_id, "plan_initiated", {
+            "text": "Planner is writing a revision card from your decision."})
+        card = self.planner(project_id).revise(session_id, record["certificates"][0], answer)
+        self._say(project_id, "user", session_id, {"text": answer, "files": [], "repo": None, "direct": False})
+        view = self.view(project_id, card)
+        self._say(project_id, "planner", session_id, {"text": self._reply(view), "chips": []})
+        return view
+
+    # ---- exploratory architecture note ------------------------------------------------------------------
+
+    def refresh_spec(self, project_id: str, run_id: str) -> dict[str, Any]:
+        """Rewrite the unsealed ARCHITECTURE_SPEC.md with one metered Flash call."""
+        run_dir = self.store.run_dir(project_id, run_id)
+        design = service.read_json(run_dir / "design.json")
+        record = service.read_json(run_dir / "run.json")
+        workspace = run_dir / "workspace"
+        code = "".join(f"\n## {p.relative_to(workspace).as_posix()}\n{p.read_text(errors='replace')[:2500]}\n"
+                       for p in sorted(workspace.rglob("*")) if p.is_file()) if workspace.is_dir() else ""
+        user = (f"DESIGN\n{json.dumps({k: design[k] for k in ('title', 'summary', 'units', 'types')})[:9000]}\n"
+                f"CODE\n{code[:12000]}")
+        provider = self.provider(project_id, record["session_id"])
+        reply = provider.call("planner", SPEC_PROTOCOL, user, label="plan:spec")
+        if not reply or not str(reply.get("markdown", "")).strip():
+            raise PreflightError("the model returned no note; the file was left unchanged")
+        banner = "> Unsealed and exploratory. Written by a model after the build; it certifies nothing.\n\n"
+        (run_dir / "ARCHITECTURE_SPEC.md").write_text(banner + str(reply["markdown"]).strip() + "\n",
+                                                      encoding="utf-8")
+        return self.store.document(project_id, run_id, "spec")
