@@ -39,6 +39,7 @@ from polyfax_agent.control.deepseek_provider import (
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
+    DISPUTED,
     card_flags,
     constant_gaps,
     constant_request,
@@ -75,6 +76,10 @@ MAX_PREVIEW_CASES = 60
 MAX_PARALLEL_CALLS = 4
 REVIEW_ENV = "POLYFAX_PLANNER_REVIEW"
 _UNAPPROVED = "0" * 64
+_PRE_CASE_CONTRACT_CODES = frozenset({
+    "WIRE_RANGE_OVERFLOW_UNHANDLED", "UNBOUND_SPEC_PREDICATE", "TAUTOLOGICAL_ASSERTION",
+    "CONTRADICTORY_PRECONDITIONS", "IMPOSSIBLE_NUMERIC_BOUNDS", "MALFORMED_CONSTRAINT",
+})
 
 
 @dataclass(frozen=True)
@@ -85,6 +90,7 @@ class Approval:
     request: str
     parent_blueprint_digest: str | None
     approval_digest: str
+    approved_resolutions: tuple[dict[str, str], ...] = ()
 
 
 def _text(value: Any) -> str:
@@ -609,13 +615,14 @@ class PlannerService:
             cases += cases_from_reply(reply, set(batch), len(cases))
         return cases
 
-    def _repair_contract(self, payload: dict[str, Any], mode: str, design: BuildSpec) -> BuildSpec:
+    def _repair_contract(self, payload: dict[str, Any], mode: str, design: BuildSpec) -> tuple[BuildSpec, set[str]]:
         """One attempt, before any case is paid for, at what the card would otherwise have to flag. The redraw is
         taken only when it keeps every unit, breaks nothing structural and leaves fewer such problems."""
         request = payload["request"]
         problems = contract_problems(design, request)
         if not problems:
-            return design
+            return design, set()
+        asked = {key.partition(":")[2] for key, _ in problems if key.startswith("rejection:")}
         if self.notify:
             self.notify(payload["session_id"], f"Revising the contract before writing cases. "
                                                f"{'; '.join(m for _, m in problems)}"[:900])
@@ -626,7 +633,7 @@ class PlannerService:
                 "PROBLEMS TO FIX": "\n".join(m for _, m in problems)[:1500]})
             fixed = design_from_reply(reply, mode, request[:80])
         except (ProviderError, BudgetExhausted, PreflightError):
-            return design  # what could not be repaired is flagged on the card
+            return design, set()  # what could not be repaired is flagged on the card
 
         def structural(candidate: BuildSpec) -> int:
             return sum(f.stage != 4 for f in audit(candidate, request, coverage=False, drafted=True).findings)
@@ -635,8 +642,8 @@ class PlannerService:
         if not keeps or audit(fixed, request, coverage=False, drafted=True).infeasible \
                 or structural(fixed) > structural(design) \
                 or len(contract_problems(fixed, request)) >= len(problems):
-            return design
-        return fixed
+            return design, set()
+        return fixed, asked
 
     def _draft_design(self, payload: dict[str, Any], mode: str, supplied_cases: list[dict],
                       supplied_tests: list[dict]) -> tuple[BuildSpec, AuditOutcome]:
@@ -693,18 +700,22 @@ class PlannerService:
                     return design, early
                 disputed, contract_notes, cases = (design, early), wire_conflict_note(wires), []
                 continue
-            # A stage 1 finding means the audit cannot even read the design, so no case could be checked against it.
-            broken = "\n".join(f"{f.code}: {f.message}" for f in early.findings if f.stage == 1)
+            # Contract-level defects (dangling symbols, cycles, wire-range overflow, unparseable predicates)
+            # cannot be fixed by writing cases, so send the contract back before paying for `plan:cases`.
+            broken = "\n".join(
+                f"{f.code}: {f.message}" for f in early.findings
+                if f.stage == 1 or f.code in _PRE_CASE_CONTRACT_CODES)
             if broken and spare:
                 round_number, spare = round_number - 1, spare - 1
                 contract_notes = broken[:1500]
                 if self.notify:
                     self.notify(payload["session_id"], f"Sending the design back before writing cases. {broken}"[:900])
                 continue
-            if mode == "GREENFIELD" and not repaired:
+            if mode == "GREENFIELD" and not repaired and not broken:
                 repaired = True
-                fixed = self._repair_contract(payload, mode, design)
+                fixed, pre_asked = self._repair_contract(payload, mode, design)
                 if fixed is not design:
+                    asked |= pre_asked
                     cases, design = _still_apply(design, fixed, cases), fixed
             llm_units = [u.name for u in design.units if not u.emitter_kind]
             if mode == "GREENFIELD":
@@ -1063,9 +1074,15 @@ class PlannerService:
             raise CardError(400, f"no case {case_id!r} on this card")
         if payload["entry_flow"] == "ORACLE_ENRICHMENT" and case_id not in payload.get("added_case_ids", []):
             raise CardError(409, "an enrichment card never alters or removes a case that is already locked")
+        was_disputed = any(
+            f.get("code") == DISPUTED and f.get("case_id") == case_id
+            for f in payload.get("flags", []))
         fix = {"unit": case["unit"], "input_jcs": case["input_jcs"], "drop": drop}
         if drop:
             data["cases"] = [c for c in data["cases"] if c["case_id"] != case_id]
+            payload["resolved_disputes"] = [
+                r for r in payload.get("resolved_disputes", [])
+                if (r.get("unit"), r.get("input")) != (case["unit"], case["input_jcs"])]
         else:
             try:
                 answer = canonical_jcs(expect)
@@ -1079,6 +1096,11 @@ class PlannerService:
                 kind = second or ("ok" if "err" in json.loads(case["expect_jcs"]) else case["kind"])
             case.update(kind=kind, expect_jcs=answer, authority="HUMAN_SUPPLIED")
             fix.update(kind=kind, expect_jcs=answer)
+            if was_disputed:
+                resolved = [r for r in payload.get("resolved_disputes", [])
+                            if (r.get("unit"), r.get("input")) != (case["unit"], case["input_jcs"])]
+                resolved.append({"unit": case["unit"], "input": case["input_jcs"], "expect": answer})
+                payload["resolved_disputes"] = resolved
         payload["corrections"] = [c for c in payload.get("corrections", [])
                                   if _case_key(c) != _case_key(fix)] + [fix]
         design = BuildSpec.model_validate(data)
@@ -1131,8 +1153,27 @@ class PlannerService:
             "approved": sorted(approved_assumption_ids), "budget_cap_usd": str(budget_cap_usd),
             **({"accepted_checks": sorted(f["id"] for f in flags)} if flags else {})})
         locked = lock_design(design, approval)
+        # Carry user-approved DISPUTED_CASE resolutions (both accepted flags and manual corrections) to Builder.
+        by_id = {c.case_id: c for c in design.cases}
+        current_cases = {(c.unit, c.input_jcs): c.expect_jcs for c in design.cases}
+        resolutions: list[dict[str, str]] = []
+        seen_res: set[tuple[str, str]] = set()
+        for item in payload.get("resolved_disputes", []):
+            key = (str(item.get("unit", "")), str(item.get("input", "")))
+            if key in current_cases and key not in seen_res:
+                seen_res.add(key)
+                resolutions.append({"unit": key[0], "input": key[1], "expect": current_cases[key]})
+        for flag in flags:
+            if flag.get("code") == DISPUTED and flag.get("id") in accepted_flag_ids:
+                case_obj = by_id.get(flag.get("case_id", ""))
+                if case_obj is not None:
+                    key = (case_obj.unit, case_obj.input_jcs)
+                    if key not in seen_res:
+                        seen_res.add(key)
+                        resolutions.append({"unit": key[0], "input": key[1], "expect": case_obj.expect_jcs})
         self._save("LOCKED_DISPATCHED", payload)
-        return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval)
+        return Approval(design, locked, budget_cap_usd, payload["request"], payload.get("parent"), approval,
+                        tuple(resolutions))
 
     def dispatched_design(self, session_id: str) -> BuildSpec:
         """The design that was last approved, even while a later card for this session awaits approval."""

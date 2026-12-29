@@ -106,10 +106,12 @@ def _witness(z3: Any, request: dict[str, Any]) -> dict[str, Any]:
         elif verdict == z3.unknown:
             undecided = True
     if undecided and not models:
+        unbounded = request.get("unbounded")
         for index, fixed in enumerate(request["samples"]):
             if check(decls + request["outputs"] + fixed + request["claimed"])[0] == z3.unsat:
-                samples.append(index)
-                break
+                if not unbounded or check(decls + request["outputs"] + fixed + unbounded)[0] == z3.sat:
+                    samples.append(index)
+                    break
     return {"status": "ok", "models": models, "samples": samples, "undecided": undecided,
             "z3_version": z3.get_version_string()}
 

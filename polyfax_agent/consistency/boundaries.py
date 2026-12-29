@@ -139,6 +139,18 @@ def _bare(text: str) -> str:
     return text.replace("input.", "")
 
 
+_LEN_CALL = re.compile(r"^len\(input\.[\w.]+\)$")
+_MAX_LEN_FIXTURE = 16
+
+
+def _is_large_len_cap(left: str, right: str) -> bool:
+    """A large collection-length ceiling (e.g. len(input.items) <= 1000) cannot be materialized as a JSON case."""
+    for expr, other in ((left, right), (right, left)):
+        if _LEN_CALL.match(expr.strip()) and other.strip().isdigit() and int(other.strip()) > _MAX_LEN_FIXTURE:
+            return True
+    return False
+
+
 def _comparison_gaps(spec: Any, fields: dict[str, str], inputs: list[dict], domain: _Domain) -> list[str]:
     numeric = {p for p, kind in fields.items() if kind in ("int", "float")}
     stated: list[tuple[str, str, str]] = []
@@ -161,7 +173,7 @@ def _comparison_gaps(spec: Any, fields: dict[str, str], inputs: list[dict], doma
     for left, symbol, right in stated:
         pair = tuple(sorted((left, right)))
         ordered = symbol in ("<", "<=", ">", ">=")
-        if "input." not in left + right or (pair, ordered) in seen:
+        if "input." not in left + right or (pair, ordered) in seen or _is_large_len_cap(left, right):
             continue
         seen.add((pair, ordered))
         probes = {-1: "<", 0: "==", 1: ">"} if ordered else {0: "==", 1: "!="}

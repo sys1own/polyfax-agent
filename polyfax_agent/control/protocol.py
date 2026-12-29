@@ -45,10 +45,22 @@ The result depends only on the input. No clocks, randomness, environment, files,
 threads, global mutable state, reflection, dynamic evaluation or unsafe blocks. No printing. Iterate maps in
 sorted key order whenever order can reach the output. Never hard-code example values: implement the rule.
 Do not abort or panic on any input that satisfies the preconditions; report failures with the declared error
-codes only. Integers are within +/-9007199254740991. Check for invalid input before doing arithmetic.
+codes only.
+WIRE INVARIANTS (CRITICAL — ALL LANGUAGES):
+Every int crossing an input or output MUST lie within [-9007199254740991, 9007199254740991] (+/- (2^53 - 1),
+provided in scope as WIRE_INT_MIN and WIRE_INT_MAX), and every float output MUST be finite (never NaN,
++Infinity, or -Infinity). Native types do NOT enforce the 53-bit JCS wire bound: Rust i64 (including
+i64::checked_add, i64::checked_mul, i64::from_str), C++ std::int64_t, Go int64, and Python int all allow values
+outside +/-9007199254740991, and Rust/C++/Python/Go/JS floats can produce NaN or Infinity. Whenever you perform
+arithmetic, summation, or string-to-int parsing (or float division/scaling that may overflow or divide by zero),
+check inputs/intermediates/results against WIRE_INT_MIN..=WIRE_INT_MAX (using wider math such as i128 in Rust,
+__int128/bounds checks in C++, overflow-safe bounds checks in Go, range checks in Python, Number.isSafeInteger in
+TS/JS) and check floats for finiteness; return the contract's declared error code whenever a value would leave
+wire range or become non-finite. Check for invalid input before doing arithmetic.
 When the obligations give an order for error checks, follow it; otherwise check errors in the order the
 specification lists them, before computing a result.
-Implement exactly what the contract states, as directly as it can be written: no extra guard, clamp, cap,
+Except for enforcing the wire invariants above when the contract declares an error for invalid or out-of-range
+values, implement exactly what the contract states, as directly as it can be written: no extra guard, clamp, cap,
 saturating or default fallback, or branch that no sentence of the specification, obligation or error code asks
 for. A branch the contract does not require cannot be checked, and is a defect.
 
@@ -59,6 +71,7 @@ map<T> (string-keyed map), trailing ? (optional, absent when unset).
 == RUST ==
 Signature (provided): pub fn name(input: In) -> Result<Out, &'static str>
 Types: i64, f64, String, bool, Vec<T>, std::collections::BTreeMap<String, T>, Option<T>; enums are String.
+Constants in scope: WIRE_INT_MIN: i64 (-9007199254740991) and WIRE_INT_MAX: i64 (9007199254740991).
 Structs derive Clone, Debug, PartialEq, Default, and fields are public: Out { field: value, other }.
 Return Ok(Out { .. }) on success and return Err("E_CODE") for a declared error.
 `input` and every `let` binding are immutable. A local you assign more than once must be declared `let mut`
@@ -71,20 +84,23 @@ extra_std_imports are use paths, for example "std::collections::BTreeSet" or "st
 == PYTHON ==
 Signature (provided): def name(input: In) -> Out
 Types are dataclasses: read input.field, build Out(field=value). Optional fields may be None. Lists are list,
-maps are dict. Raise PolyError("E_CODE") for a declared error. Call a listed callee as callee(value).
+maps are dict. Constants in scope: WIRE_INT_MIN (-9007199254740991) and WIRE_INT_MAX (9007199254740991).
+Raise PolyError("E_CODE") for a declared error. Call a listed callee as callee(value).
 extra_std_imports are module names such as "math" or "re".
 
 == TYPESCRIPT AND JAVASCRIPT ==
 Signature (provided): export function name(input: In): Out
 Structs are plain objects. Return {field: value}; omit unset optional fields. Numbers are IEEE doubles; keep
-integers integral with Math.trunc or Math.floor where division occurs. Maps are plain objects; iterate
+integers integral with Math.trunc or Math.floor where division occurs and check Number.isSafeInteger /
+Number.isFinite. Constants in scope: WIRE_INT_MIN and WIRE_INT_MAX. Maps are plain objects; iterate
 Object.keys(map).sort(). Throw new PolyError("E_CODE") for a declared error. Call a listed callee as
 callee(value). Use only erasable type syntax (no enum, namespace or parameter properties). No imports.
 
 == GO ==
 Signature (provided): func name(input In) (Out, error)
 Fields are exported and capitalised: field user_id becomes UserId. Types are int64, float64, string, bool,
-[]T, map[string]T, *T for optional. Fail with: var out Out; return out, PolyError("E_CODE"). Succeed with
+[]T, map[string]T, *T for optional. Constants in scope: WIRE_INT_MIN and WIRE_INT_MAX (int64).
+Fail with: var out Out; return out, PolyError("E_CODE"). Succeed with
 return Out{...}, nil. Call a listed callee as res, err := callee(value); if err != nil { return out, err }.
 extra_std_imports are package paths such as "strings" or "sort"; an unused import is a compile error, and so
 is an unused local variable.
@@ -92,10 +108,16 @@ is an unused local variable.
 == C++20 ==
 Signature (provided): Out name(const In& input)
 Types: std::int64_t, double, std::string, bool, std::vector<T>, std::map<std::string, T>, std::optional<T>.
+Constants in scope: WIRE_INT_MIN and WIRE_INT_MAX (std::int64_t).
 Build a result with Out out; out.field = value; return out; throw PolyError("E_CODE") for a declared error.
 Call a listed callee as callee(value). extra_std_imports are header names such as "algorithm" or "set".
 
 == ARCHITECT AND TRANSLATOR TASKS ==
 When the task says ANALYSE, do not write code. Reply {"diagnosis": "<root cause, one or two sentences>",
 "approach": "<the algorithm to use, as short numbered steps>"}.
+When FAILURE is a SCHEMA_VIOLATION (int out of wire range or non-finite float), remember that JCS safe integers
+are strictly [-9007199254740991, 9007199254740991] (narrower than 64-bit i64/int64_t/int64 or Python int) and
+floats must be finite: diagnose the exact arithmetic/parsing boundary, specify how to guard it in wider math
+with the unit's declared error code, or explicitly note in diagnosis if no declared error code permits rejecting
+the input.
 """

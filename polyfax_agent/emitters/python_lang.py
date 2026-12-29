@@ -12,7 +12,10 @@ ROOT = "py"
 
 RUNTIME = '''"""Generated codec runtime. Do not edit."""
 import dataclasses
+import math
 
+WIRE_INT_MIN = -9007199254740991
+WIRE_INT_MAX = 9007199254740991
 SCHEMAS = __SCHEMAS__
 
 
@@ -29,11 +32,13 @@ class SchemaViolation(Exception):
 def check(value, schema, path="$"):
     kind = schema.get("type")
     if kind == "integer":
-        if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+        if type(value) is not int:
             raise SchemaViolation(path + ": bad integer")
+        if not schema["minimum"] <= value <= schema["maximum"]:
+            raise SchemaViolation(f"{path}: int out of wire range: {value}")
     elif kind == "number":
-        if type(value) not in (int, float):
-            raise SchemaViolation(path + ": bad number")
+        if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+            raise SchemaViolation(f"{path}: non-finite float: {value!r}")
     elif kind == "string":
         if not isinstance(value, str) or ("enum" in schema and value not in schema["enum"]):
             raise SchemaViolation(path + ": bad string")
@@ -121,7 +126,7 @@ for line in sys.stdin:
         request = json.loads(line)
         reply = handle(request)
         reply["id"] = request.get("id")
-        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.write(json.dumps(reply, allow_nan=False) + "\\n")
         sys.stdout.flush()
 '''
 
@@ -193,7 +198,8 @@ def import_line(ws: Workspace, unit: Unit, callee: str) -> str:
 
 def unit_file(ws: Workspace, unit: Unit, body: str, imports: tuple[str, ...]) -> tuple[str, str]:
     head = ["from __future__ import annotations", "", *[f"import {m}" for m in imports],
-            "from pfruntime import PolyError  # noqa: F401", "from pftypes import *  # noqa: F403",
+            "from pfruntime import PolyError, WIRE_INT_MIN, WIRE_INT_MAX  # noqa: F401",
+            "from pftypes import *  # noqa: F403",
             *[import_line(ws, unit, c) for c in unit.callees], "", "", signature(ws, unit)]
     text = textwrap.dedent(body.strip("\n")).rstrip() or "pass"
     return f"{ROOT}/units/{unit.name}.py", "\n".join(head) + "\n" + textwrap.indent(text, "    ") + "\n"

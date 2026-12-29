@@ -300,7 +300,7 @@ def _decode(ref: TypeRef, v: str) -> str:
     if ref.kind == "int":
         return f"match {v} {{ Value::Int(i) if i.unsigned_abs() <= 9007199254740991 => Ok(*i), _ => Err(\"int\".to_string()) }}"
     if ref.kind == "float":
-        return f"match {v} {{ Value::Float(f) => Ok(*f), Value::Int(i) => Ok(*i as f64), _ => Err(\"float\".to_string()) }}"
+        return f"match {v} {{ Value::Float(f) if f.is_finite() => Ok(*f), Value::Int(i) => Ok(*i as f64), _ => Err(\"float\".to_string()) }}"
     if ref.kind == "string":
         return f"match {v} {{ Value::Str(s) => Ok(s.clone()), _ => Err(\"string\".to_string()) }}"
     if ref.kind == "bool":
@@ -317,12 +317,14 @@ def _decode(ref: TypeRef, v: str) -> str:
             f".collect::<Result<{type_text(bare)}, String>>(), _ => Err(\"map\".to_string()) }}")
 
 
-def _encode(ref: TypeRef, v: str) -> str:
+def _encode(ref: TypeRef, v: str, path: str = "$") -> str:
     """Expression of type Result<Value, String> encoding `v: &T`."""
     if ref.kind == "int":
-        return f"if ({v}).unsigned_abs() <= 9007199254740991 {{ Ok(Value::Int(*({v}))) }} else {{ Err(\"int out of wire range\".to_string()) }}"
+        return (f"if ({v}).unsigned_abs() <= 9007199254740991 {{ Ok(Value::Int(*({v}))) }} "
+                f"else {{ Err(format!(\"int out of wire range at {path}: {{}}\", *({v}))) }}")
     if ref.kind == "float":
-        return f"Ok::<Value, String>(Value::Float(*({v})))"
+        return (f"if ({v}).is_finite() {{ Ok(Value::Float(*({v}))) }} "
+                f"else {{ Err(format!(\"non-finite float at {path}: {{}}\", *({v}))) }}")
     if ref.kind == "string":
         return f"Ok::<Value, String>(Value::Str(({v}).clone()))"
     if ref.kind == "bool":
@@ -334,15 +336,17 @@ def _encode(ref: TypeRef, v: str) -> str:
     if ref.kind == "struct":
         return f"({v}).to_value()"
     if ref.kind == "list":
-        return f"({v}).iter().map(|x| {_encode(ref.item, 'x')}).collect::<Result<Vec<Value>, String>>().map(Value::Arr)"
-    return (f"({v}).iter().map(|(k, x)| ({_encode(ref.item, 'x')}).map(|t| (k.clone(), t)))"
+        return f"({v}).iter().map(|x| {_encode(ref.item, 'x', path + '[]')}).collect::<Result<Vec<Value>, String>>().map(Value::Arr)"
+    return (f"({v}).iter().map(|(k, x)| ({_encode(ref.item, 'x', path + '.*')}).map(|t| (k.clone(), t)))"
             f".collect::<Result<std::collections::BTreeMap<String, Value>, String>>().map(Value::Obj)")
 
 
 def types_module(ws: Workspace) -> str:
     out = ["//! Generated data model and codecs. Do not edit.",
            "#![allow(dead_code, unused_imports, unused_variables, non_snake_case, clippy::all)]",
-           "use crate::pfjson::Value;", ""]
+           "use crate::pfjson::Value;", "",
+           "pub const WIRE_INT_MIN: i64 = -9007199254740991;",
+           "pub const WIRE_INT_MAX: i64 = 9007199254740991;", ""]
     for name in ws.type_order():
         fields = ws.fields(name)
         out += ["#[derive(Debug, Clone, PartialEq, Default)]", f"pub struct {name} {{"]
@@ -366,9 +370,9 @@ def types_module(ws: Workspace) -> str:
                 "        let mut m = std::collections::BTreeMap::new();"]
         for f, r in fields:
             if r.optional:
-                out.append(f'        if let Some(x) = &self.{f} {{ m.insert("{f}".to_string(), ({_encode(r, "x")})?); }}')
+                out.append(f'        if let Some(x) = &self.{f} {{ m.insert("{f}".to_string(), ({_encode(r, "x", f"{name}.{f}")})?); }}')
             else:
-                out.append(f'        m.insert("{f}".to_string(), ({_encode(r, f"&self.{f}")})?);')
+                out.append(f'        m.insert("{f}".to_string(), ({_encode(r, f"&self.{f}", f"{name}.{f}")})?);')
         out += ["        Ok(Value::Obj(m))", "    }", "}", ""]
     return "\n".join(out)
 

@@ -15,8 +15,9 @@ from typing import Any
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_gaps
+from polyfax_agent.consistency.satisfiability import wire_overflow_witnesses
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
-from polyfax_agent.emitters.model import MAX_SAFE, Unit, Workspace, drop_nulls, violations
+from polyfax_agent.emitters.model import MAX_SAFE, WIRE_INT_MAX, WIRE_INT_MIN, Unit, Workspace, drop_nulls, violations
 from polyfax_agent.sandbox import z3_worker
 from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
@@ -27,6 +28,10 @@ from polyfax_agent.verify_core import formal, predicates, schema_prover
 BLUS_PER_MODULE = 3
 COVERAGE_GAP = "BOUNDARY_GAP"
 _NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.]*\d)(?![A-Za-z_])")
+_OVERFLOW_CODE = re.compile(r"(OVERFLOW|UNDERFLOW|RANGE|BOUNDS?|LIMIT|TOO_LARGE|SAFE_INT|INT_MAX|OUT_OF_RANGE)")
+_OVERFLOW_SPEC = re.compile(
+    r"(?i)\b(overflow|underflow|out[- ]of[- ]range|wire[- ]range|safe[- ]int|9007199254740991|2\^53|"
+    r"exceeds?\s+(?:the\s+)?(?:wire|safe|max|integer|range|limit|bound))")
 
 
 @dataclass(frozen=True)
@@ -353,6 +358,61 @@ def _output_mutants(output: Any) -> list[Any]:
     return mutants
 
 
+def _handles_wire_overflow(unit: Unit, spec: UnitDesign) -> bool:
+    """True when the unit declares an error code and explicitly specifies an overflow/wire-range rejection path."""
+    if not unit.errors:
+        return False
+    return any(_OVERFLOW_CODE.search(code) for code in unit.errors) or bool(_OVERFLOW_SPEC.search(spec.spec))
+
+
+def _has_int_output(ws: Workspace, type_name: str, depth: int = 0) -> bool:
+    if depth > 4:
+        return False
+    for _, ref in ws.fields(type_name):
+        if ref.kind == "int":
+            return True
+        if ref.kind == "struct" and _has_int_output(ws, ref.name, depth + 1):
+            return True
+    return False
+
+
+def _has_int_arithmetic(postconditions: tuple[str, ...]) -> bool:
+    for text in postconditions:
+        try:
+            tree = predicates.parse(text)
+        except PreflightError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+                return True
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "sum":
+                return True
+    return False
+
+
+def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
+    """Reject contracts whose postconditions force an integer output outside ±(2^53 - 1) without an overflow branch."""
+    designs = {u.name: u for u in design.units}
+    for name, unit in workspace.units.items():
+        if unit.lane != "LLM_BLU_NARROW":
+            continue
+        spec = designs[name]
+        if not spec.postconditions or _handles_wire_overflow(unit, spec):
+            continue
+        if not _has_int_output(workspace, unit.out_type) or not _has_int_arithmetic(spec.postconditions):
+            continue
+        witnesses = wire_overflow_witnesses(
+            design.types, unit.in_type, unit.out_type, spec.preconditions, spec.postconditions)
+        if witnesses:
+            outcome.fail(
+                3, "WIRE_RANGE_OVERFLOW_UNHANDLED",
+                f"unit {name}: allowed input {canonical_jcs(witnesses[0])[:240]} forces an integer output outside "
+                f"the JCS wire range [{WIRE_INT_MIN}, {WIRE_INT_MAX}] (±(2^53 - 1)) with no overflow error branch. "
+                "Bound input domains and collection lengths in preconditions so outputs stay in wire range, or "
+                "declare an overflow error code (e.g. E_OVERFLOW) and state in spec that out-of-range results "
+                "return it.")
+
+
 def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False) -> AuditOutcome:
     """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
     is already locked is re-audited by the builder on the terms it was approved on.
@@ -390,6 +450,8 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
     if workspace is not None or (not greenfield and design.units and not cycle):
         _precondition_contradictions(design, workspace, request, drafted, outcome)
+    if workspace is not None and not outcome.contradictions:
+        _wire_range_audit(design, workspace, outcome)
     if workspace is not None:
         _oracle_adequacy(design, workspace, outcome, coverage)
 

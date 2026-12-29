@@ -61,11 +61,13 @@ class BuilderOrchestrator:
     def __init__(self, run_dir: Path, design: BuildSpec, locked: Locked, *, db: StateDB, run_id: str,
                  provider: Provider | None = None, config: RunConfig | None = None,
                  on_event: EventHook | None = None, repo: Path | None = None, request: str = "",
-                 halt_requested: Callable[[], str | None] | None = None):
+                 halt_requested: Callable[[], str | None] | None = None,
+                 approved_resolutions: tuple[dict[str, str], ...] = ()):
         self.run_dir, self.design, self.locked, self.db, self.run_id = Path(run_dir), design, locked, db, run_id
         self.provider, self.config, self.hook = provider, config or RunConfig(), on_event
         self.repo, self.request = repo, request
         self.halt_requested = halt_requested
+        self.approved_resolutions = approved_resolutions
         self.result = RunResult(run_id, PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR, "INTERNAL_ERROR",
                                 budget_cap_usd=self.config.budget_usd)
         self.ledger = RefutationLedger(db, run_id)
@@ -328,7 +330,7 @@ class BuilderOrchestrator:
         harness.committed = []
         self.evidence: dict[str, Any] = {}
         self.dual_checked: set[str] = set()
-        compiler = SoftwareEpochContextCompiler(self.design, self.uids)
+        compiler = SoftwareEpochContextCompiler(self.design, self.uids, approved_resolutions=self.approved_resolutions)
         synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
         self.emit("plan", waves=[list(w) for w in waves],
                   units={n: {"lane": u.lane, "language": u.language} for n, u in ws.units.items()})
@@ -613,33 +615,116 @@ class BuilderOrchestrator:
                 self._pool(tuple(found[:4]))
                 self._repair_after_dual(harness, synthesizer, compiler, name, total_waves)
 
+    @staticmethod
+    def _classify_repair_failure(failure: Failure, *, has_declared_errors: bool) -> str:
+        text = f"{failure.counterexample or ''} {failure.slice}".lower()
+        if failure.stage == "STAGE_1":
+            return "purity_error"
+        if failure.stage == "STAGE_3":
+            return "compile_error"
+        if "schema_violation" in text or "violates=schema_violation" in text:
+            return "contract_wire_conflict" if not has_declared_errors else "schema_violation"
+        if "violates=postcondition" in text or "postcondition" in text:
+            return "postcondition_violation"
+        if failure.stage == "STAGE_4":
+            return "oracle_mismatch"
+        return "stage5_failure"
+
     def _repair_after_dual(self, harness: Harness, synthesizer: Synthesizer,
                            compiler: SoftwareEpochContextCompiler, name: str, total_waves: int) -> None:
         unit = harness.ws.units[name]
         witness = next(w for w in self._witness_pool() if w.unit_uid == unit.uid)
-        failure = refutation(witness, harness.specs[name].postconditions)
+        initial_failure = refutation(witness, harness.specs[name].postconditions, unit=unit)
+        failure = initial_failure
         previous = harness.code[name]
+        wave_rows = self.db.query("SELECT wave_id FROM wave_states WHERE run_id=? AND uid=?",
+                                  (self.run_id, unit.uid))
+        wave_id = wave_rows[0]["wave_id"] if wave_rows else 0
+        spec_text = " ".join([unit.spec, *[a.statement for a in self.design.assumptions]])
+        attempt_history: list[dict[str, Any]] = []
+        last_failure: Failure | None = None
+
         for attempt in range(1, self.config.max_unit_repairs + 1):
             self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt)
-            guidance = synthesizer.analyse(unit, failure, previous.body) \
-                if attempt == self.config.max_unit_repairs else ""
-            code, _ = synthesizer.compile(unit, failure=failure, previous=previous.body, guidance=guidance)
+            escalated = attempt == self.config.max_unit_repairs
+            guidance = ""
+            if escalated:
+                history_note = "; ".join(
+                    f"attempt {h['attempt']} ({h['role']}): {h['category']} [{h['stage']}]: {h['detail'][:160]}"
+                    for h in attempt_history)
+                analyse_failure = f"{failure}\nPRIOR ATTEMPTS: {history_note}" if history_note else failure
+                guidance = synthesizer.analyse(unit, analyse_failure, previous.body)
+            role = "role2_translator" if guidance else "role3_compiler"
+            code, reply = synthesizer.compile(unit, failure=failure, previous=previous.body, guidance=guidance)
+
+            # Never silently discard an escalated role2_translator reply that returned no body_code.
+            if code is None and reply and "escalation" in reply:
+                escalation = parse_escalation(reply, name, unit.uid, spec_text)
+                if escalation:
+                    self._escalate(escalation, wave_id, harness)
+            if code is None and escalated:
+                retry_note = (f"{failure}\nYour previous reply did not include a non-empty body_code "
+                              "(do not escalate unless the specification says undecided). "
+                              "Reply with one JSON object containing body_code.")
+                code, reply = synthesizer.compile(unit, failure=retry_note, previous=previous.body, guidance=guidance)
+                if code is None and reply and "escalation" in reply:
+                    escalation = parse_escalation(reply, name, unit.uid, spec_text)
+                    if escalation:
+                        self._escalate(escalation, wave_id, harness)
+
             if code is None:
+                reason = ("returned rejected escalation instead of body_code"
+                          if reply and "escalation" in reply else "reply lacked a usable body_code")
+                entry = {"attempt": attempt, "role": role, "stage": "NO_CODE", "category": "no_body_code",
+                         "detail": reason}
+                attempt_history.append(entry)
+                self.emit("repair_attempt", unit=name, phase="dual_audit", ok=False, **entry)
+                failure = f"{initial_failure}\nPrevious repair attempt failed: {reason}."
                 continue
+
             outcome = harness.verify_wave([name], {name: code}, self._witness_pool(),
                                           fuzz_seeds=self.config.fuzz_seeds)
+            self.emit("gates", wave=wave_id, phase="dual_audit", unit=name, attempt=attempt,
+                      stages_passed=outcome.stages_passed, ok=outcome.ok,
+                      detail="" if outcome.ok else outcome.failure.slice[:300])
             if outcome.ok:
+                self.emit("repair_attempt", unit=name, phase="dual_audit", attempt=attempt, role=role,
+                          stage="OK", category="ok", ok=True, detail="verified")
                 harness.commit(outcome, {name: code})
                 self.evidence.update(outcome.evidence)
-                wave = self.db.query("SELECT wave_id FROM wave_states WHERE run_id=? AND uid=?",
-                                     (self.run_id, unit.uid))
-                self._save_unit(wave[0]["wave_id"] if wave else 0, name, code)
+                self._save_unit(wave_id, name, code)
                 return
+
+            last_failure = outcome.failure
+            category = self._classify_repair_failure(outcome.failure, has_declared_errors=bool(unit.errors))
+            snippet = (outcome.failure.counterexample or outcome.failure.slice)[:220]
+            entry = {"attempt": attempt, "role": role, "stage": outcome.failure.stage, "category": category,
+                     "detail": snippet}
+            attempt_history.append(entry)
+            self.emit("repair_attempt", unit=name, phase="dual_audit", ok=False, **entry)
             self._route(outcome.failure, harness, outcome)
             failure = outcome.failure.counterexample or outcome.failure.slice
+
+        summary = "; ".join(
+            f"attempt {h['attempt']} ({h['role']}): {h['category']} [{h['stage']}]" for h in attempt_history)
+        short_failure = failure.split(" WIRE INVARIANT:")[0][:260]
+        detail = f"{short_failure} | Repair attempts: {summary}" if summary else short_failure
+        wire_conflict = (
+            witness.violated_id == "SCHEMA_VIOLATION"
+            and (last_failure is None
+                 or "schema_violation" in (last_failure.counterexample or last_failure.slice).lower()
+                 or any(h["category"] in ("schema_violation", "contract_wire_conflict") for h in attempt_history))
+        )
+        if wire_conflict:
+            conflict_note = (
+                " (contract-vs-wire conflict: unit declares no error codes to reject out-of-range inputs)"
+                if not unit.errors else " (repeated wire SCHEMA_VIOLATION across repair attempts)"
+            )
+            self._mismatch(name, f"schema_violation: {name}{conflict_note}: {detail}")
+        failing_stage = last_failure.stage if last_failure is not None else "STAGE_5"
         raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
-                    f"{name}: a confirmed counterexample could not be repaired: {failure[:400]}",
-                    self._bug_certificate(Failure("STAGE_5", None, (name,), failure, failure), [name]), 0x21)
+                    f"{name}: a confirmed counterexample could not be repaired: {detail[:500]}",
+                    self._bug_certificate(Failure(failing_stage, None, (name,), detail, failure), [name]), 0x21)
 
     def _certify(self, harness: Harness, ws, cases: list[dict[str, Any]]) -> None:
         replies = harness.runner.run_cases(ws, harness.current, cases)

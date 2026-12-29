@@ -467,6 +467,7 @@
     if (event.type === "vault_failed") return "bad";
     if (event.type === "terminate" || event.type === "run_finished") return code === 0 ? "ok" : code === 2 ? "proof" : code === 4 || code === 3 ? "warn" : "bad";
     if (event.type === "wave_commit") return "ok";
+    if (event.type === "repair_attempt") return event.data.ok ? "ok" : "warn";
     if (["escalation", "halt_requested", "card_stale", "rung0_block"].includes(event.type)) return "warn";
     if (["run_failed", "plan_failed"].includes(event.type)) return "bad";
     return "";

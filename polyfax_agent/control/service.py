@@ -74,7 +74,8 @@ def execute(project: Project, design: BuildSpec, locked: Locked, *, run_id: str,
             request: str = "", config: RunConfig | None = None, on_event: EventHook | None = None,
             model: bool = True, observer: Callable[[str, dict[str, Any]], None] | None = None,
             halt_requested: Callable[[], str | None] | None = None,
-            cancel_event: threading.Event | None = None) -> RunResult:
+            cancel_event: threading.Event | None = None,
+            approved_resolutions: tuple[dict[str, str], ...] = ()) -> RunResult:
     db = project.state_db()
     config = config or RunConfig()
     config.budget_usd = budget_usd
@@ -85,7 +86,8 @@ def execute(project: Project, design: BuildSpec, locked: Locked, *, run_id: str,
         provider.cancel_event = cancel_event
     builder = BuilderOrchestrator(project.run_dir(run_id), design, locked, db=db, run_id=run_id,
                                   provider=provider, config=config, on_event=on_event, repo=repo,
-                                  request=request, halt_requested=halt_requested)
+                                  request=request, halt_requested=halt_requested,
+                                  approved_resolutions=approved_resolutions)
     return builder.run()
 
 

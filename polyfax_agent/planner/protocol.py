@@ -67,10 +67,29 @@ Reply:
  "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
 CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
-or list: a function of one integer takes a record such as {"value": "int"} and returns one. Error codes look like E_NAME or ERR_NAME; keep a code the user or a document names exactly as
+or list: a function of one integer takes a record such as {"value": "int"} and returns one. Every record type
+named in any unit signature or field type MUST exist in "types" (never leave a dangling type name).
+Error codes look like E_NAME or ERR_NAME; keep a code the user or a document names exactly as
 written. Every code a unit returns as an error is listed after "!" in its signature. A document that puts a status
 code in a field of the response describes an ordinary output field, not an error of the signature. A unit is a pure function of its input. Keep at most 3 units per
 module.
+WIRE INVARIANTS AND REJECTION RULES (REQUIRED FOR EVERY GREENFIELD UNIT):
+- Every int crossing an input or output MUST lie in [-9007199254740991, 9007199254740991] (+/- (2^53 - 1)), and
+  every float MUST be finite (no NaN, +Infinity, or -Infinity). Any unit that performs integer arithmetic (+, -,
+  *, summation/aggregation), parses text into int/float, or performs float division/scaling MUST EITHER (a) bound
+  its input domains and collection lengths in "preconditions" so outputs are guaranteed to stay in wire range and
+  finite, OR (b) declare an explicit error code (for example E_OVERFLOW, E_RANGE, or E_INVALID_NUMBER) after "!"
+  in its signature and state in "spec" that inputs, intermediates or results outside [-9007199254740991,
+  9007199254740991] or non-finite floats return that error code.
+- Every model-compiled unit (emitter_kind == "") MUST have at least 2 distinct rejection ("nok") scenarios: either
+  declare at least one error code after "!" in its signature or define an explicit refusal value in its output
+  record (such as a boolean flag, an error status enum, or a non-empty errors list). Never draft a model-compiled
+  unit that accepts every input with no rejection path.
+- Whenever a unit returns error descriptions in an output field (for example errors: [string]), either use an
+  enum:... of error codes or state the exact literal error strings verbatim in "spec" so cases and implementations
+  match character-for-character. For line-oriented text or CSV inputs, explicitly state in "spec" how a single
+  trailing newline (\n or \r\n at EOF, ignored by standard line splitting), empty lines, and header rows are
+  handled.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -119,6 +138,9 @@ An "err" names a code from that unit's signature, spelled the same; a unit whose
 flag field is still kind "nok", for example {"kind": "nok", "expect": {"ok": {"status": 1, ..}}}.
 Text that the unit parses into a number or an enum (an argv flag, a string field) is held to that type: where
 the spec says a flag is an integer, "4.5" is never expected to succeed.
+Never invent literal error message strings that "spec" does not state verbatim: use only the exact error codes or
+literal strings defined in "spec". Follow "spec"'s exact rule for trailing newlines, empty lines, and header rows
+on text or CSV inputs.
 Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
 distinct "nok" cases is refused. Inputs match the input type
 and satisfy the preconditions. Every case of a unit has a different input. A unit is a pure function, so one

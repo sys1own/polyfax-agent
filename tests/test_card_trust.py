@@ -556,9 +556,12 @@ def test_the_web_workspace_corrects_a_case_and_admits_only_an_answered_card(tmp_
 TOTAL_TYPES = {"TIn": {"amounts": "[int]"}, "TOut": {"total": "int"}}
 
 
+_SAFE_AMOUNTS = ["len(input.amounts) <= 100", "all(abs(x) <= 1000000 for x in input.amounts)"]
+
+
 def total(errors="", spec="The sum of amounts."):
     unit = {"name": "total", "language": "rust", "signature": f"total(TIn) -> TOut{errors}", "spec": spec,
-            "preconditions": [], "postconditions": ["output.total == sum(input.amounts)"]}
+            "preconditions": _SAFE_AMOUNTS, "postconditions": ["output.total == sum(input.amounts)"]}
     return {"title": "total", "types": TOTAL_TYPES, "units": [unit]}
 
 
@@ -580,11 +583,11 @@ def total_truth(unit, value):
 
 def test_a_unit_that_refuses_nothing_is_given_a_rejection_the_approver_is_told_of(tmp_path):
     transport = Reviewer(total_truth, planner={
-        "CONTRACT": [total(), REFUSING], "CASES": [total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
+        "CONTRACT": [total(), REFUSING], "CASES": [total_cases(*SUMS, refused=([-1], [3, -2]))]})
     card = service(tmp_path, transport).draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    assert _modes(transport) == ["CONTRACT", "CASES", "CONTRACT", "CASES", "REVIEW"]
-    assert "declares no error" in transport.payloads[2]["messages"][1]["content"]
+    assert _modes(transport) == ["CONTRACT", "CONTRACT", "CASES", "REVIEW"]
+    assert "declares no error" in transport.payloads[1]["messages"][1]["content"]
     [added] = [a for a in card.assumptions if "refuses some input" in a["statement"]]
     for said in ("total refuses some input with E_NEGATIVE", "Reject a negative"):
         assert said in added["statement"]
@@ -609,8 +612,10 @@ ROUND_LOST = [{"units": ["not a unit"]}] * 3
 
 def test_cases_dropped_with_the_old_contract_are_all_written_again(tmp_path):
     # One round is already gone, as in the live run, so there is none to spare.
+    # Spec hints at invalid-input handling so pre-case check lets CASES run first, then round 2 redraws the contract.
+    ambiguous = total(spec="The sum of amounts; invalid inputs are handled.")
     transport = Frugal(total_truth, planner={
-        "CONTRACT": [*ROUND_LOST, total(), REFUSING],
+        "CONTRACT": [*ROUND_LOST, ambiguous, REFUSING],
         "CASES": [total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
     card = service(tmp_path, transport).draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
@@ -635,7 +640,7 @@ STATED = "code is always 0"
 
 def coded(spec="The sum of amounts, with a status code."):
     unit = {"name": "total", "language": "rust", "signature": "total(TIn) -> TOut ! E_NEGATIVE",
-            "spec": "Reject a negative amount with E_NEGATIVE. " + spec, "preconditions": [],
+            "spec": "Reject a negative amount with E_NEGATIVE. " + spec, "preconditions": _SAFE_AMOUNTS,
             "postconditions": ["output.total == sum(input.amounts)"]}
     return {"title": "total", "types": CODED_TYPES, "units": [unit]}
 

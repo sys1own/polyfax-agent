@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.emitters.model import Workspace, drop_nulls, values_equal
+from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, values_equal
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.workspace import (
     Runner,
@@ -72,18 +72,45 @@ def case_passes(reply: dict[str, Any], expect: dict[str, Any]) -> bool:
     return reply.get("err") == expect["err"]
 
 
-def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...]) -> str:
+def _wire_violation_guidance(observed: str, unit: Unit | None = None) -> str:
+    """Actionable wire-bound diagnostics injected whenever a unit returns a SCHEMA_VIOLATION."""
+    lower = observed.lower()
+    errors = ", ".join(unit.errors) if unit and unit.errors else "none declared"
+    if any(tok in lower for tok in ("float", "nan", "inf", "number")):
+        return (
+            " WIRE INVARIANT: every float output must be finite (no NaN, +Infinity, or -Infinity). "
+            "Guard division by zero and extreme magnitudes before returning. "
+            f"Declared error codes for this unit: {errors}."
+        )
+    if any(tok in lower for tok in ("int", "wire range", "range")):
+        return (
+            " WIRE INVARIANT: every int output must be in [-9007199254740991, 9007199254740991] "
+            "(WIRE_INT_MIN..=WIRE_INT_MAX, i.e. ±(2^53 - 1)). "
+            "Native widths (Rust i64::checked_add/checked_mul/from_str, C++ int64_t, Go int64, Python int) "
+            "do NOT enforce this 53-bit JCS wire bound: check intermediates/results in wider arithmetic "
+            "(e.g. i128 in Rust) against WIRE_INT_MIN..=WIRE_INT_MAX before returning. "
+            f"Declared error codes for this unit: {errors}."
+        )
+    return f" WIRE INVARIANT: output violated the wire schema. Declared error codes for this unit: {errors}."
+
+
+def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...], *, unit: Unit | None = None) -> str:
     """A confirmed counterexample, naming the clause it breaks: a repair cannot work from a clause's number."""
     text = f"counterexample input={witness.input_jcs} observed={witness.observed_jcs} violates={witness.violated_id}"
     kind, _, index = witness.violated_id.partition(":")
     if kind == "POSTCONDITION" and index.isdigit() and int(index) < len(postconditions):
         text += f", which requires: {postconditions[int(index)]}"
+    elif witness.violated_id == "SCHEMA_VIOLATION" or "schema_violation" in witness.observed_jcs:
+        text += _wire_violation_guidance(witness.observed_jcs, unit)
     return text
 
 
-def describe(case: dict[str, Any], reply: dict[str, Any]) -> str:
-    return json.dumps({"unit": case["unit"], "input": case["input"], "expected": case["expect"],
+def describe(case: dict[str, Any], reply: dict[str, Any], *, unit: Unit | None = None) -> str:
+    text = json.dumps({"unit": case["unit"], "input": case["input"], "expected": case["expect"],
                        "observed": reply})[:700]
+    if "schema_violation" in reply:
+        text += _wire_violation_guidance(str(reply["schema_violation"]), unit)
+    return text
 
 
 class Harness:
@@ -198,8 +225,9 @@ class Harness:
             post = self.specs[case["unit"]].postconditions
             bad_post = "ok" in reply and not all(predicates.evaluate(p, case["input"], reply["ok"]) for p in post)
             if not case_passes(reply, case["expect"]) or bad_post:
-                return self._fail(outcome, "STAGE_4", (case["unit"],), describe(case, reply),
-                                  counterexample=describe(case, reply), sentinel_reached="sentinel" in reply,
+                detail = describe(case, reply, unit=ws.units[case["unit"]])
+                return self._fail(outcome, "STAGE_4", (case["unit"],), detail,
+                                  counterexample=detail, sentinel_reached="sentinel" in reply,
                                   interface_parity=0.0 if "schema_violation" in reply else 1.0)
         # Every unit of the wave is measured before any is refused, so one repair of the pack can cover them all.
         weak: list[tuple[str, mutation_audit.MutationReport]] = []
@@ -227,8 +255,10 @@ class Harness:
         earlier = self.cases_for(self.committed)
         for case, reply in zip(earlier, self.runner.run_cases(ws, self.staging, earlier), strict=True):
             if not case_passes(reply, case["expect"]):
-                return self._fail(outcome, "STAGE_5", (case["unit"],), "integration regression: "
-                                  + describe(case, reply), counterexample=describe(case, reply))
+                detail = describe(case, reply, unit=ws.units[case["unit"]])
+                return self._fail(outcome, "STAGE_5", (case["unit"],), "integration regression: " + detail,
+                                  counterexample=detail,
+                                  interface_parity=0.0 if "schema_violation" in reply else 1.0)
         execute = lambda cases: self.runner.run_cases(ws, self.staging, cases)  # noqa: E731
         found: list[DualFalsifierWitness] = []
         fuzzed: set[str] = set()
@@ -246,8 +276,10 @@ class Harness:
             first = min(found, key=lambda w: len(w.input_jcs))
             outcome.witnesses = tuple(found[:4])
             name = next(n for n in names if ws.units[n].uid == first.unit_uid)
-            text = refutation(first, self.specs[name].postconditions)
-            return self._fail(outcome, "STAGE_5", (name,), text[:700], counterexample=text[:700])
+            text = refutation(first, self.specs[name].postconditions, unit=ws.units[name])
+            parity = 0.0 if first.violated_id == "SCHEMA_VIOLATION" else 1.0
+            return self._fail(outcome, "STAGE_5", (name,), text[:1200], counterexample=text[:1200],
+                              interface_parity=parity)
         outcome.stages_passed = 5
 
         # Stage 6: outbound leak scan of everything newly written.

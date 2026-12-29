@@ -63,6 +63,10 @@ def describe(event: dict[str, Any]) -> str:
                 f"{event['confirmed']} counterexample(s) confirmed by the host")
     if kind == "dual_skipped":
         return f"Dual critic skipped for {event['unit']}: {event['reason']}"
+    if kind == "repair_attempt":
+        outcome = "verified" if event.get("ok") else f"{event.get('category', 'failed')} [{event.get('stage', '')}]"
+        detail = f" - {event['detail'][:180]}" if not event.get("ok") and event.get("detail") else ""
+        return f"Repair {event['unit']} attempt {event['attempt']} ({event.get('role', '')}): {outcome}{detail}"
     if kind == "escalation":
         return f"Builder stopped on an undecided behaviour in {event['unit']}: {event['ambiguous'][:220]}"
     if kind == "baseline":

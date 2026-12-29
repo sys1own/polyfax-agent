@@ -88,6 +88,13 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
     lines += _table(["Unit", "Source", "Violated"],
                     [[w["unit_uid"], w["source"], w["violated_id"]] for w in result.witnesses]) \
         if result.witnesses else []
+    repairs = [e for e in result.events if e.get("type") == "repair_attempt"]
+    if repairs:
+        lines += ["", "## Stage-5 repair attempts", ""]
+        lines += _table(
+            ["Unit", "Attempt", "Role", "Stage", "Outcome", "Detail"],
+            [[e.get("unit", ""), e.get("attempt", ""), e.get("role", ""), e.get("stage", ""),
+              e.get("category", ""), str(e.get("detail", ""))[:180]] for e in repairs])
     if result.certificate_tag and result.certificate_tag != 0x0C:
         lines += ["", f"## Certificate (tag 0x{result.certificate_tag:02x})", "", "```json",
                   json.dumps(result.certificates, indent=2)[:6000], "```"]

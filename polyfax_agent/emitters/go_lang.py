@@ -18,10 +18,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
 )
+
+const WIRE_INT_MIN int64 = -9007199254740991
+const WIRE_INT_MAX int64 = 9007199254740991
 
 var _ = exec.Command
 
@@ -49,12 +53,17 @@ func check(value any, schema map[string]any, path string) error {
 			return bad
 		}
 		i, err := n.Int64()
-		if err != nil || i > 9007199254740991 || i < -9007199254740991 {
-			return bad
+		if err != nil || i > WIRE_INT_MAX || i < WIRE_INT_MIN {
+			return fmt.Errorf("%s: int out of wire range: %s", path, n.String())
 		}
 	case "number":
-		if _, ok := value.(json.Number); !ok {
+		n, ok := value.(json.Number)
+		if !ok {
 			return bad
+		}
+		f, err := n.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("%s: non-finite float: %s", path, n.String())
 		}
 	case "string":
 		s, ok := value.(string)

@@ -8,6 +8,8 @@ import textwrap
 from polyfax_agent.emitters.model import TypeRef, Unit, Workspace
 
 RUNTIME = '''// Generated codec runtime. Do not edit.
+export const WIRE_INT_MIN = -9007199254740991;
+export const WIRE_INT_MAX = 9007199254740991;
 export class PolyError extends Error {
   code__T_DECL__;
   constructor(code__T_STR__) { super(code); this.code = code; }
@@ -19,9 +21,9 @@ export function check(value__T_ANY__, schema__T_ANY__, path__T_STR__ = "$")__T_V
   const kind = schema.type;
   const bad = () => { throw new SchemaViolation(path + ": bad " + kind); };
   if (kind === "integer") {
-    if (!Number.isSafeInteger(value)) bad();
+    if (!Number.isSafeInteger(value)) throw new SchemaViolation(path + ": int out of wire range: " + String(value));
   } else if (kind === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value)) bad();
+    if (typeof value !== "number" || !Number.isFinite(value)) throw new SchemaViolation(path + ": non-finite float: " + String(value));
   } else if (kind === "string") {
     if (typeof value !== "string" || (schema.enum && !schema.enum.includes(value))) bad();
   } else if (kind === "boolean") {
@@ -141,7 +143,7 @@ class NodeBackend:
 
     def unit_file(self, ws: Workspace, unit: Unit, body: str, imports: tuple[str, ...]) -> tuple[str, str]:
         head = [f'import * as {m.split(":")[-1]} from "{m}";' for m in imports]
-        head.append(f'import {{ PolyError }} from "../pfruntime.{self.ext}";')
+        head.append(f'import {{ PolyError, WIRE_INT_MIN, WIRE_INT_MAX }} from "../pfruntime.{self.ext}";')
         if self.typed:
             names = ", ".join(sorted(ws.types))
             head.append(f'import type {{ {names} }} from "../types.ts";')

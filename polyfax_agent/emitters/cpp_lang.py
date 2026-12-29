@@ -233,11 +233,11 @@ def _decode(ref: TypeRef, v: str) -> str:
             f"for (const auto& [k, x] : y.o) r[k] = {_decode(ref.item, 'x')}; return r; }}({v})")
 
 
-def _encode(ref: TypeRef, v: str) -> str:
+def _encode(ref: TypeRef, v: str, path: str = "$") -> str:
     if ref.kind == "int":
-        return f"enc_int({v})"
+        return f'enc_int({v}, "{path}")'
     if ref.kind == "float":
-        return f"pfj::Value::number({v})"
+        return f'enc_float({v}, "{path}")'
     if ref.kind == "string":
         return f"pfj::Value::text({v})"
     if ref.kind == "bool":
@@ -249,22 +249,33 @@ def _encode(ref: TypeRef, v: str) -> str:
         return f"({v}).to_value()"
     if ref.kind == "list":
         return (f"[&](const auto& y) {{ pfj::Value r = pfj::Value::array(); "
-                f"for (const auto& x : y) r.a.push_back({_encode(ref.item, 'x')}); return r; }}({v})")
+                f"for (const auto& x : y) r.a.push_back({_encode(ref.item, 'x', path + '[]')}); return r; }}({v})")
     return (f"[&](const auto& y) {{ pfj::Value r = pfj::Value::object(); "
-            f"for (const auto& [k, x] : y) r.o[k] = {_encode(ref.item, 'x')}; return r; }}({v})")
+            f"for (const auto& [k, x] : y) r.o[k] = {_encode(ref.item, 'x', path + '.*')}; return r; }}({v})")
 
 
-HELPERS = '''inline void want(const pfj::Value& v, pfj::Value::Kind k) { if (v.kind != k) throw SchemaError("kind"); }
+HELPERS = '''inline constexpr std::int64_t WIRE_INT_MIN = -9007199254740991LL;
+inline constexpr std::int64_t WIRE_INT_MAX = 9007199254740991LL;
+inline void want(const pfj::Value& v, pfj::Value::Kind k) { if (v.kind != k) throw SchemaError("kind"); }
 inline std::int64_t dec_int(const pfj::Value& v) {
     want(v, pfj::Value::Int);
-    if (v.i > 9007199254740991LL || v.i < -9007199254740991LL) throw SchemaError("int range");
+    if (v.i > WIRE_INT_MAX || v.i < WIRE_INT_MIN) throw SchemaError("int out of wire range");
     return v.i;
 }
-inline pfj::Value enc_int(std::int64_t i) { return pfj::Value::integer(dec_int(pfj::Value::integer(i))); }
+inline pfj::Value enc_int(std::int64_t i, const char* path = "$") {
+    if (i > WIRE_INT_MAX || i < WIRE_INT_MIN)
+        throw SchemaError(std::string("int out of wire range at ") + path + ": " + std::to_string(i));
+    return pfj::Value::integer(i);
+}
 inline double dec_float(const pfj::Value& v) {
     if (v.kind == pfj::Value::Int) return static_cast<double>(v.i);
     want(v, pfj::Value::Float);
+    if (!std::isfinite(v.f)) throw SchemaError("non-finite float");
     return v.f;
+}
+inline pfj::Value enc_float(double f, const char* path = "$") {
+    if (!std::isfinite(f)) throw SchemaError(std::string("non-finite float at ") + path);
+    return pfj::Value::number(f);
 }
 inline std::string dec_string(const pfj::Value& v) { want(v, pfj::Value::Str); return v.s; }
 inline bool dec_bool(const pfj::Value& v) { want(v, pfj::Value::Bool); return v.b; }
@@ -299,9 +310,9 @@ def types_header(ws: Workspace) -> str:
                 "        pfj::Value m = pfj::Value::object();"]
         for f, r in fields:
             if r.optional:
-                out.append(f'        if ({f}) m.o["{f}"] = {_encode(r, "(*" + f + ")")};')
+                out.append(f'        if ({f}) m.o["{f}"] = {_encode(r, "(*" + f + ")", f"{name}.{f}")};')
             else:
-                out.append(f'        m.o["{f}"] = {_encode(r, f)};')
+                out.append(f'        m.o["{f}"] = {_encode(r, f, f"{name}.{f}")};')
         out += ["        return m;", "    }", "};", ""]
     return "\n".join(out)
 

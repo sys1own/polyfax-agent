@@ -27,7 +27,22 @@ def _clip(text: str, tokens: int) -> str:
     return text if len(text.encode()) <= limit else text.encode()[:limit - 16].decode("utf-8", "ignore") + " ...[cut]"
 
 
-def contract_text(design: BuildSpec, uids: dict[str, str]) -> str:
+def _maybe_json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text[:240]
+
+
+def contract_text(design: BuildSpec, uids: dict[str, str],
+                  approved_resolutions: tuple[dict[str, str], ...] = ()) -> str:
+    by_unit: dict[str, list[dict[str, Any]]] = {}
+    for item in approved_resolutions:
+        name = str(item.get("unit", ""))
+        if name:
+            by_unit.setdefault(name, []).append(
+                {"input": _maybe_json(str(item.get("input", ""))),
+                 "expect": _maybe_json(str(item.get("expect", "")))})
     units = []
     for unit in design.units:
         entry: dict[str, Any] = {"uid": uids[unit.name], "name": unit.name, "language": unit.language,
@@ -36,13 +51,21 @@ def contract_text(design: BuildSpec, uids: dict[str, str]) -> str:
             value = getattr(unit, key)
             if value:
                 entry[key] = value
+        if unit.name in by_unit:
+            entry["approved_disputed_resolutions"] = by_unit[unit.name][:6]
         units.append(entry)
-    return _compact({"title": design.title, "mode": design.mode, "types": design.types, "units": units})
+    payload: dict[str, Any] = {"title": design.title, "mode": design.mode, "types": design.types, "units": units}
+    assumptions = [a.statement[:240] for a in design.assumptions
+                   if not a.statement.startswith(("Not machine-checkable", "Errors are checked by the locked cases"))]
+    if assumptions:
+        payload["approved_assumptions"] = assumptions[:8]
+    return _compact(payload)
 
 
 class SoftwareEpochContextCompiler:
-    def __init__(self, design: BuildSpec, uids: dict[str, str], *, repo_context: str = ""):
-        contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids)
+    def __init__(self, design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
+                 approved_resolutions: tuple[dict[str, str], ...] = ()):
+        contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions)
         if repo_context:
             contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
         self.block_a = POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract

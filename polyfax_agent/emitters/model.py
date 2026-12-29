@@ -6,6 +6,7 @@ Every unit is `name(InputStruct) -> OutputStruct ! E_CODE|E_CODE`.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -13,6 +14,8 @@ from typing import Any
 from polyfax_agent.schemas.errors import PreflightError
 
 MAX_SAFE = 2**53 - 1
+WIRE_INT_MIN = -MAX_SAFE
+WIRE_INT_MAX = MAX_SAFE
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 TYPE_RE = re.compile(r"^[A-Z][A-Za-z0-9]{0,47}$")
 # "ERR_" as well as "E_": a code a user's specification names is kept as written.
@@ -186,8 +189,8 @@ def violations(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]
         if type(value) is not int or not schema.get("minimum", -MAX_SAFE) <= value <= schema.get("maximum", MAX_SAFE):
             return [f"{path}: not an integer in range"]
     elif kind == "number":
-        if type(value) not in (int, float):
-            return [f"{path}: not a number"]
+        if type(value) not in (int, float) or (isinstance(value, float) and not math.isfinite(value)):
+            return [f"{path}: not a finite number"]
     elif kind == "string":
         if not isinstance(value, str) or ("enum" in schema and value not in schema["enum"]):
             return [f"{path}: not {'one of ' + str(schema['enum']) if 'enum' in schema else 'a string'}"]
@@ -229,6 +232,7 @@ def values_equal(a: Any, b: Any, tolerance: float = 1e-11) -> bool:
         return type(a) is type(b) and a == b
     if isinstance(a, float) or isinstance(b, float):
         return isinstance(a, (int, float)) and isinstance(b, (int, float)) and \
+            math.isfinite(a) and math.isfinite(b) and \
             abs(a - b) <= tolerance * max(1.0, abs(a), abs(b))
     if isinstance(a, dict):
         return isinstance(b, dict) and a.keys() == b.keys() and all(values_equal(a[k], b[k], tolerance) for k in a)

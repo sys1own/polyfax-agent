@@ -28,16 +28,18 @@ def run_approved(project: service.Project, approval: Approval, *, run_id: str, s
                  cancel_event: threading.Event | None = None) -> RunResult:
     run_dir = project.run_dir(run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
+    resolutions = list(approval.approved_resolutions)
     (run_dir / "run.json").write_text(json.dumps({
         "run_id": run_id, "session_id": session_id, "repo": repo, "approval_digest": approval.approval_digest,
-        "hidden_cases": hidden}), encoding="utf-8")
+        "hidden_cases": hidden, "approved_resolutions": resolutions}), encoding="utf-8")
     locked = approval.locked
     if hidden:
         locked = lock_design(approval.design, approval.approval_digest, hidden_suite=hidden)
     result = service.execute(project, approval.design, locked, run_id=run_id, budget_usd=budget, pricing=pricing,
                              transport=transport, repo=Path(repo) if repo else None, request=approval.request,
                              config=RunConfig(hidden_cases=tuple(hidden)), on_event=on_event, observer=observer,
-                             halt_requested=halt_requested, cancel_event=cancel_event)
+                             halt_requested=halt_requested, cancel_event=cancel_event,
+                             approved_resolutions=approval.approved_resolutions)
     finalize(run_dir, result, project.state_db(), session_id)
     return result
 
@@ -85,4 +87,5 @@ def resume_approval(project: service.Project, planner: PlannerService, run_id: s
         raise IntegrityError("the stored design or hidden suite no longer matches the locked blueprint")
     if card_blueprint_digest(design) != card_blueprint_digest(planner.dispatched_design(session)):
         raise IntegrityError("the run design differs from the approved card")
-    return Approval(design, locked, cap, payload["request"], None, record["approval_digest"])
+    resolutions = tuple(record.get("approved_resolutions") or ())
+    return Approval(design, locked, cap, payload["request"], None, record["approval_digest"], resolutions)

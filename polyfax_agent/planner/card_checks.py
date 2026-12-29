@@ -41,6 +41,18 @@ def contract_key(unit: UnitDesign, types: dict[str, dict[str, str]]) -> str:
                        canonical_jcs(types))
 
 
+_OVERFLOW_CODE = re.compile(r"(OVERFLOW|UNDERFLOW|RANGE|BOUNDS?|LIMIT|TOO_LARGE|SAFE_INT|INT_MAX|OUT_OF_RANGE)")
+_OVERFLOW_SPEC = re.compile(
+    r"(?i)\b(overflow|underflow|out[- ]of[- ]range|wire[- ]range|safe[- ]int|9007199254740991|2\^53|"
+    r"exceeds?\s+(?:the\s+)?(?:wire|safe|max|integer|range|limit|bound))")
+
+
+def _handles_wire_overflow(unit: UnitDesign, errors: tuple[str, ...]) -> bool:
+    if not errors:
+        return False
+    return any(_OVERFLOW_CODE.search(code) for code in errors) or bool(_OVERFLOW_SPEC.search(unit.spec))
+
+
 def witnesses(design: BuildSpec, known: dict[str, Any] | None = None) -> dict[str, Any]:
     """Per contract key, {"inputs": canonical JSON inputs for which that unit's postconditions allow no output,
     "complete": whether that question was answered in full}.
@@ -53,13 +65,14 @@ def witnesses(design: BuildSpec, known: dict[str, Any] | None = None) -> dict[st
             found[key] = known[key]
             continue
         try:
-            _, in_type, out_type, _ = parse_signature(unit.signature)
+            _, in_type, out_type, errors = parse_signature(unit.signature)
         except PreflightError:
             continue
         if unit.emitter_kind or design.mode != "GREENFIELD":
             continue
         inputs, complete = no_output_inputs(
-            design.types, in_type, out_type, unit.preconditions, unit.postconditions)
+            design.types, in_type, out_type, unit.preconditions, unit.postconditions,
+            enforce_wire_bounds=not _handles_wire_overflow(unit, errors))
         found[key] = {"inputs": [canonical_jcs(value) for value in inputs], "complete": complete}
     return found
 
@@ -75,11 +88,45 @@ def _errors(unit: UnitDesign) -> tuple[str, ...]:
         return ()
 
 
+_REFUSAL_FIELD = re.compile(
+    r"(?i)(^|_)(err|error|errors|status|code|valid|ok|allowed|reject|reason|flag|warning|message)($|_)")
+_REFUSAL_SPEC = re.compile(
+    r"(?i)\b(reject|refuse|deny|denied|invalid|error|fail|overflow|underflow|status|clamp|cap|"
+    r"never more than|at most|at least|out of range|cannot|forbid|disallow|malformed)\b")
+
+
+def units_without_rejection_path(design: BuildSpec) -> list[str]:
+    """Greenfield model-compiled units that declare no error code, have no refusal-capable output field, and state
+    no refusal/error/clamping rule in spec: catching these before `plan:cases` avoids wasted case-drafting calls."""
+    if design.mode != "GREENFIELD":
+        return []
+    found: list[str] = []
+    for unit in design.units:
+        if unit.emitter_kind or _errors(unit):
+            continue
+        try:
+            _, _, out_type, _ = parse_signature(unit.signature)
+        except PreflightError:
+            continue
+        fields = design.types.get(out_type) or {}
+        has_refusal_field = any(
+            kind.removesuffix("?") in ("bool", "string", "[string]")
+            or kind.removesuffix("?").startswith("enum:")
+            or _REFUSAL_FIELD.search(name)
+            for name, kind in fields.items()
+        )
+        if not has_refusal_field and not _REFUSAL_SPEC.search(unit.spec):
+            found.append(unit.name)
+    return found
+
+
 def contract_problems(design: BuildSpec, request: str) -> list[tuple[str, str]]:
     """(key, what to fix) for the contract alone, asked before any case is paid for."""
     problems = [(f"missing:{label}", f'{MISSING}: the request names "{quote}" but the design has no {label[2:]}. Add '
                  "it as its own unit and keep every unit the design has.")
                 for label, quote in missing_parts(request, design)]
+    for name in units_without_rejection_path(design):
+        problems.append((f"rejection:{name}", f"NO_REJECTION_SCENARIO: {rejection_request(name)}"))
     impossible = witnesses(design)
     for unit in design.units:
         inputs = _inputs(impossible, contract_key(unit, design.types))
@@ -106,8 +153,9 @@ def without_rejection(design: BuildSpec, codes_and_messages: list[tuple[str, str
 def rejection_request(name: str) -> str:
     return (f"unit {name} declares no error and none of its cases is a rejection, and the audit asks every unit for "
             "two. If it already refuses some input through a value it returns, keep its contract as it is. Otherwise "
-            "declare an error code in its signature for input that cannot be meant (such as a negative amount), say "
-            "which input in its spec, and record that choice in assumptions.")
+            "declare an error code in its signature for input that cannot be meant (such as a negative amount or "
+            "wire-range overflow outside ±9007199254740991), say which input in its spec, and record that choice in "
+            "assumptions.")
 
 
 def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
