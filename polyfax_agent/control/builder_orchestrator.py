@@ -13,6 +13,7 @@ from typing import Any
 from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit
 from polyfax_agent.consistency.blueprint_builder import Locked, oracle_cases, unit_uid, workspace_from_design
 from polyfax_agent.contracts.cbir_bridge import CbirBridge
+from polyfax_agent.control import resume_guard
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
 from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.inner_wave_loop import Escalation, Synthesizer, parse_escalation
@@ -240,9 +241,13 @@ class BuilderOrchestrator:
         if self.provider:
             result.spent_usd = round(self.provider.governor.spent(), 8)
             result.calls = [asdict(c) for c in self.provider.calls]
-        self._write("certificate.json", {"certificate_tag": result.certificate_tag,
-                                         "certificates": result.certificates, "exit_code": int(exit_code),
-                                         "run_id": self.run_id, "verdict": verdict})
+        record = {"certificate_tag": result.certificate_tag, "certificates": result.certificates,
+                  "exit_code": int(exit_code), "run_id": self.run_id, "verdict": verdict}
+        if result.certificate_tag == resume_guard.ORACLE_INADEQUACY_TAG:
+            # A resume is refused until it brings other checks than these.
+            record[resume_guard.JUDGED_KEY] = resume_guard.locked_checks_digest(
+                self.locked.oracle_pack.model_dump(mode="json"))
+        self._write("certificate.json", record)
         status = {0: "CERTIFIED", 3: "BUDGET_PAUSED", 4: "ESCALATED_OR_STALLED"}.get(int(exit_code), "CLOSED")
         self._checkpoint(status)
         self.emit("terminate", exit_code=int(exit_code), verdict=verdict)

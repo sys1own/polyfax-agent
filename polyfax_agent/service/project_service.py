@@ -17,7 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.control import service
+from polyfax_agent.control import resume_guard, service
 from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
@@ -83,7 +83,7 @@ def _tampered_view(run_id: str, problem: str) -> dict[str, Any]:
         "sealed": True, "group": "STALE CORE" if stale else "SECURITY HALT", "certificate_tag": 0, "certificates": [],
         "certificate_digest_0x0c": None, "calls": [], "tcb_tier": None, "gate_results": {}, "budget_cap_usd": None,
         "completed_waves": [], "wave_root_0x0e": "", "blueprint_digest_0x07": "", "committed_units": 0,
-        "resumable": False,
+        "resumable": False, "resume_blocked": None,
         "design": dict.fromkeys(("title", "mode", "summary", "units", "assumptions", "constraints")),
         "units": [], "waves": [], "mutation": {}, "message": problem[:600], "spent_usd": 0.0,
     }
@@ -174,7 +174,9 @@ class ProjectStore:
             state = stored[0] if stored else ""
             group = {"REFUSED": "REFUSED", "NEEDS_CLARIFICATION": "AWAITING ANSWER"}.get(
                 state, "AWAITING APPROVAL" if state else "DRAFT")
-        return {**meta, "latest_run": run_id, "group": group, "tampered": False}
+        weak = resume_guard.resume_refusal(self.project(project_id).run_dir(run_id), record) if record else None
+        return {**meta, "latest_run": run_id, "group": group, "tampered": False,
+                **({"resumable": False} if weak else {})}
 
     def trash(self, project_id: str) -> None:
         with self._lock:
@@ -286,6 +288,7 @@ class ProjectStore:
         if failed:
             exit_code, verdict = int(PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR), RUN_FAILED
             message = checkpoint["payload"].get("error", "")
+        refusal = resume_guard.resume_refusal(run_dir, record)
         return {
             "run_id": run_id, "tampered": False, "exit_code": exit_code, "verdict": verdict, "sealed": sealed,
             "group": verdict_group(exit_code, verdict, tag) if record or failed else "RUNNING",
@@ -301,7 +304,9 @@ class ProjectStore:
             "committed_units": len(rows),
             # A failed build can be resumed once the builder got far enough to store its design.
             "resumable": bool(record or (failed and design)) and exit_code not in FINAL_EXITS
-            and verdict != "OPERATOR_STOPPED" and checkpoint.get("checkpoint_digest", "") is not None,
+            and verdict != "OPERATOR_STOPPED" and checkpoint.get("checkpoint_digest", "") is not None
+            and not refusal,
+            "resume_blocked": refusal,
             "design": {key: design.get(key)
                        for key in ("title", "mode", "summary", "units", "assumptions", "constraints")},
             "units": summary.get("units", []), "waves": summary.get("waves", []),

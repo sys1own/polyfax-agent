@@ -14,7 +14,7 @@ from typing import Any
 import click
 from pydantic import ValidationError
 
-from polyfax_agent.control import credentials, service
+from polyfax_agent.control import credentials, resume_guard, service
 from polyfax_agent.control.deepseek_provider import Provider, cases_model, planner_model, pulse_text
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
@@ -453,6 +453,11 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
     cap = persisted if budget is None else budget
     session = record["session_id"]
     planner = context.planner()
+    # A run that ended on weak checks is bought again only against other checks, on a card approved here.
+    refusal = resume_guard.resume_refusal(run_dir, certificate)
+    enriching = bool(refusal and approve_blueprint and planner.pending_enrichment(session, run_id))
+    if refusal and not enriching:
+        raise PreflightError(refusal)
     if certificate["certificate_tag"] == 0x27:
         if answer:
             card = planner.revise(session, certificate["certificates"][0], answer)
@@ -466,10 +471,14 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
             click.echo(f"run {run_id} is waiting for your decision:")
             click.echo(f"  {certificate['certificates'][0]['ambiguous_contract_or_uid']}")
             sys.exit(4)
+    if certificate["certificate_tag"] == 0x27 or enriching:
         approval = _approve(context, session, approve_blueprint, approve_assumptions, approved, approve_all, cap,
                             accepted)
     else:
         approval = builds.resume_approval(context.project, planner, run_id, cap)
+    refusal = resume_guard.resume_refusal(run_dir, certificate, approval.locked.oracle_pack.model_dump(mode="json"))
+    if refusal:
+        raise PreflightError(refusal)
     _run(context, approval, run_id=run_id, session_id=session, repo=record["repo"], hidden=record["hidden_cases"],
          budget=cap, as_json=as_json)
 

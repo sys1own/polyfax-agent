@@ -117,7 +117,8 @@ class Studio:
         view = self.store.run_view(project_id, run_id)
         active = self.runs.active_run(project_id) == run_id
         if active:
-            view.update(group="RUNNING", verdict="RUNNING", exit_code=None, resumable=False, sealed=False)
+            view.update(group="RUNNING", verdict="RUNNING", exit_code=None, resumable=False, resume_blocked=None,
+                        sealed=False)
         elif view["exit_code"] is None:
             view.update(group="INTERRUPTED", verdict="INTERRUPTED", resumable=True)
         view["active"] = active

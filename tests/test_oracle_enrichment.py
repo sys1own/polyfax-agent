@@ -140,7 +140,8 @@ def _weak_run(tmp_path, compile_replies, enriched=None):
     view = client.get(f"/api/v1/projects/{project}").json()
     assert view["run"]["certificate_tag"] == 0x24, view["run"]["message"]
     assert view["run"]["certificates"][0]["reason"] == "LOW_EFF_MUTATION_SCORE"
-    assert view["run"]["completed_waves"] == [] and view["run"]["resumable"]
+    assert view["run"]["completed_waves"] == []
+    assert not view["run"]["resumable"] and "ORACLE_INADEQUACY" in view["run"]["resume_blocked"]
     return transport, studio, client, project, card, run_id
 
 
@@ -180,7 +181,7 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     assert "BOUNDARY_RELATIONAL" in asked and "line 2" not in asked and "input." not in asked.split("## SURVIVING")[1]
 
     # Nothing is built against the new pack without its approval.
-    assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 400
+    assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 409
     stale = _resume(project, run_id, card, blueprint_digest=first["blueprint_digest"])
     assert client.post("/api/v1/runs", json=stale).status_code == 409
 
@@ -199,15 +200,20 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
 
 
 @needs
-def test_enrichment_that_adds_nothing_cannot_be_approved_and_a_plain_retry_still_can(tmp_path):
+def test_enrichment_that_adds_nothing_cannot_be_approved_and_the_weak_pack_cannot_be_bought_again(tmp_path):
     transport, studio, client, project, _, run_id = _weak_run(tmp_path, body(TAKE_RUST), enriched=[])
     card = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()["card"]
     assert card["card_state"] == "NEEDS_CLARIFICATION"
     assert any(f.startswith("ENRICHMENT_EMPTY") for f in card["autospec_audit"]["findings"])
     assert client.post("/api/v1/runs", json=_resume(project, run_id, card)).status_code == 409
-    assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 200
-    studio.runs.wait(run_id)
-    assert [m for m, _ in transport.seen].count("COMPILE") == 2, "the same pack gets a fresh attempt"
+    state = studio.store.project(project).state_db()
+    billed = state.query("SELECT COUNT(*) AS n FROM billing_hash_chain")[0]["n"]
+    plain = client.post("/api/v1/runs", json=_resume(project, run_id))
+    assert plain.status_code == 409, plain.text
+    for said in ("ORACLE_INADEQUACY", "surviving mutant operator classes", "boundary cases"):
+        assert said in plain.text
+    assert state.query("SELECT COUNT(*) AS n FROM billing_hash_chain")[0]["n"] == billed
+    assert [m for m, _ in transport.seen].count("COMPILE") == 1, "the same pack is not bought again"
     studio.close()
 
 
@@ -236,10 +242,14 @@ def test_a_committed_body_is_repaired_when_added_cases_refute_it(tmp_path):
 
 @needs
 def test_a_resumed_run_with_a_local_repair_logs_every_call_to_the_end(tmp_path):
+    # The first body is off by one in a way only the added boundary cases see, so the resume has to repair it.
+    off_by_one = TAKE_RUST.replace("input.requested > 100", "input.requested > 101")
     transport, studio, client, project, _, run_id = _weak_run(
-        tmp_path, [body(TAKE_RUST), body(TAKE_E0384), body(TAKE_RUST)])
+        tmp_path, [body(off_by_one), body(TAKE_E0384), body(TAKE_RUST)], enriched=TAKE_BOUNDARY_CASES)
+    card = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()["card"]
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
     before = events(client, project)
-    assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 200
+    assert client.post("/api/v1/runs", json=_resume(project, run_id, card)).status_code == 200
     studio.runs.wait(run_id)
     everything = events(client, project)
     ids = [e["event_id"] for e in everything]
@@ -252,8 +262,10 @@ def test_a_resumed_run_with_a_local_repair_logs_every_call_to_the_end(tmp_path):
     assert [told[i][1] for i in calls] == ["start", "done"] * (len(calls) // 2) and len(calls) >= 4
     last_done = calls[-1]
     after_last_call = [e["type"] for e in resumed[last_done + 1:]]
-    for wanted in ("gates", "terminate", "run_finished"):
+    for wanted in ("terminate", "run_finished"):
         assert wanted in after_last_call, after_last_call
+    compiled = max(i for i in calls if resumed[i]["data"].get("label") == "take")
+    assert "gates" in [e["type"] for e in resumed[compiled + 1:]], "the repaired body's gates are logged"
     assert resumed[-1]["type"] == "run_finished" and "Sealed BUILD_DOSSIER.md" in resumed[-1]["data"]["text"]
     assert any(e["type"] == "mode" and e["data"]["mode"] == "LOCAL_REPAIR" for e in resumed)
 

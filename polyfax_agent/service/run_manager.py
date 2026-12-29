@@ -8,7 +8,7 @@ import time
 import traceback
 from typing import Any
 
-from polyfax_agent.control import credentials, service
+from polyfax_agent.control import credentials, resume_guard, service
 from polyfax_agent.control.deepseek_provider import Transport
 from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.service import builds
@@ -191,11 +191,19 @@ class RunManager:
         # so it too is built against only once approved; without one, a plain retry uses the pack already locked.
         enrichment = planner.pending_enrichment(session, run_id)
         approvable = enrichment in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL", "STALE_EDITED")
+        # A run that ended on weak checks is refused, before any spend, unless it brings an approval of others.
+        refusal = resume_guard.resume_refusal(run_dir, certificate)
+        if refusal and not (enrichment and (blueprint or assumptions)):
+            raise ServiceError(409, refusal)
         if (certificate and certificate["certificate_tag"] == 0x27) or approvable \
                 or (enrichment and (blueprint or assumptions)):
             approval = planner.approve(session, blueprint, assumptions, ids, cap, accepted)
         else:
             approval = builds.resume_approval(project, planner, run_id, cap)
+        refusal = resume_guard.resume_refusal(run_dir, certificate,
+                                              approval.locked.oracle_pack.model_dump(mode="json"))
+        if refusal:
+            raise ServiceError(409, refusal)
         return run_id, approval, session, record["repo"], record["hidden_cases"], cap
 
     # ---- the worker -------------------------------------------------------------------------------------
