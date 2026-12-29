@@ -26,6 +26,7 @@ from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain.discovery import language_blocker
+from polyfax_agent.verify_core import ast_guard
 
 LANGUAGES = ("python", "rust", "cpp20", "go", "typescript", "javascript")
 AVAILABLE = tuple(name for name in LANGUAGES if language_blocker(name) is None)
@@ -366,3 +367,16 @@ def test_an_exported_ffi_archive_builds_and_runs_in_one_step(tmp_path, capsys):
     subprocess.run(command, shell=True, cwd=workspace, check=True, capture_output=True)
     for a, b in ((40, 2), (-999, 998), (123, 456)):  # not among the locked cases
         assert ask(a, b)["ok"] == {"y": a + b}
+
+
+# ---- DBX2-03: <cfloat> is a pure C++20 header --------------------------------------------------------------
+
+
+def test_cpp_purity_allows_cfloat_and_still_refuses_files_and_the_environment():
+    body = "Out out; out.y = input.x > DBL_MAX / 2 ? DBL_MAX : input.x * 2; return out;"
+    for name in ("cfloat", "<cfloat>"):
+        assert ast_guard.purity_violations("cpp20", body, (name,)) == []
+    for name in ("fstream", "<fstream>", "cstdlib", "<cstdlib>", "cstdio", "filesystem", "thread"):
+        found = ast_guard.purity_violations("cpp20", body, ("cfloat", name))
+        assert len(found) == 1 and found[0].startswith("escape:"), (name, found)
+    assert ast_guard.purity_violations("cpp20", "#include <cfloat>\n" + body)[0].startswith("escape:")

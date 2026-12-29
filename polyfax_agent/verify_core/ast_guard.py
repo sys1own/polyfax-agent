@@ -66,7 +66,7 @@ IMPORT_ALLOW = {
     "go": frozenset({"sort", "strings", "strconv", "math", "errors", "unicode", "unicode/utf8", "slices", "maps",
                      "fmt", "bytes", "crypto/sha256", "crypto/sha512", "crypto/hmac", "encoding/hex",
                      "encoding/base64", "encoding/binary", "time", "regexp", "math/bits"}),
-    "cpp20": frozenset({"algorithm", "array", "cmath", "cstdint", "deque", "map", "optional", "set", "string",
+    "cpp20": frozenset({"algorithm", "array", "cfloat", "cmath", "cstdint", "deque", "map", "optional", "set", "string",
                         "string_view", "unordered_map", "unordered_set", "vector", "numeric", "limits",
                         "utility", "tuple", "functional", "charconv", "bit", "ranges", "iterator", "cctype"}),
     "typescript": frozenset(),

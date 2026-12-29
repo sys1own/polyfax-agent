@@ -2,7 +2,7 @@
   "schema_version": "polyfax.frozen_core.v1",
   "files": {
     "verify_core/__init__.py": "6b28a43efdefce293e0112b9e2d07280394f91e199b0739d5ccafece596d3a70",
-    "verify_core/ast_guard.py": "4d8e6da05078fc12d2b1e0b976c3e6c74d9f71f8b1a0e7dc475a5e7c645a4a22",
+    "verify_core/ast_guard.py": "bb69bd6b3afc5ff9cb3c09beeb9e93fdcfc87df7039837a9fcd94785734e63ac",
     "verify_core/dq_router.py": "081e262947d1163df1bce2ff762976f23391fd6f9d6f8a43c2598aa9aa3052a7",
     "verify_core/dual_falsifier.py": "53308047406efe0847b362f2a62fd4470f17a69d86eb0297cb57e1f03bb4cea5",
     "verify_core/formal.py": "61db676a00c0678e1ec9903f94964e3c9f3259d653a9923c8bb1106bdec3409b",
@@ -13,5 +13,5 @@
     "verify_core/predicates.py": "11cf58d95ef84cc51eee6538e182b9b7ea10bf3ddb19037345fe6c1fc65adccf",
     "verify_core/schema_prover.py": "93da48d18c079cf81ed0eb7997d0320a69bb450020951f1de6613dc48a22e2ac"
   },
-  "root_blake3": "df74a39bf11ee6c3571c21d2a1d3f31b93ae7681b072bff2754eb851f7cb8070"
+  "root_blake3": "3e19e0c2b1737d9648fa230e8bf5ce4118ed14b2fb06d51447e763f7d95feec8"
 }
