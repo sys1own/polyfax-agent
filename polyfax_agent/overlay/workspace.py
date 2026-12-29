@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,9 +18,16 @@ from polyfax_agent.emitters.router import BACKENDS, render_unit, uses_ffi, works
 from polyfax_agent.sandbox.runner import SENTINEL_EXIT, Sandbox, SandboxResult, classify_toolchain_fault
 from polyfax_agent.schemas.errors import ToolchainFault
 from polyfax_agent.storage.sealing import Tag, seal_file, seal_jcs
+from polyfax_agent.verify_core import leak_scanner
 
 _FICLONE = 0x40049409
-SKIP_DIRS = {".git", "target", "__pycache__", "bin", ".pytest_cache", "node_modules"}
+SKIP_DIRS = frozenset({".git", "target", "__pycache__", ".pytest_cache", "node_modules"})
+# `bin/` is as often source (Rust's `src/bin/`, a project's scripts) as build output, so its name alone decides nothing.
+# Beside one of these (.NET, Visual C++, Eclipse) it is output as a whole.
+_BIN_OUTPUT_MARKERS = (".csproj", ".fsproj", ".vbproj", ".vcxproj", ".classpath")
+# Anywhere else only its compiled files are: ELF, Mach-O, Java class, static archive and WebAssembly (PE is below).
+_COMPILED_MAGIC = (b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe",
+                   b"\xca\xfe\xba\xbe", b"!<arch>\n", b"\x00asm")
 # The `.env.*` names that by convention hold placeholders, not values. They are copied, and scanned like any file.
 ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
 
@@ -30,35 +38,60 @@ def is_env_file(name: str) -> bool:
 
 
 def clone_file(source: str, destination: str) -> None:
-    """Reflink where the filesystem allows it, else copy. Always yields a fresh mtime."""
+    """Reflink where the filesystem allows it, else copy. Always yields a fresh mtime. Of the source's mode only
+    the executable bits come across, so that a repository's scripts still run and a read-only file can be patched."""
     with open(source, "rb") as src, open(destination, "wb") as dst:
         try:
             fcntl.ioctl(dst.fileno(), _FICLONE, src.fileno())
         except OSError:
             shutil.copyfileobj(src, dst)
+        executable = os.fstat(src.fileno()).st_mode & 0o111
+        if executable:
+            os.fchmod(dst.fileno(), os.fstat(dst.fileno()).st_mode | executable)
+
+
+def _is_compiled(path: Path) -> bool:
+    if path.is_symlink() or not path.is_file():
+        return False
+    with open(path, "rb") as handle:
+        start = handle.read(64)
+    # Two letters are too little to know a Windows program by; its header also holds zero bytes.
+    return start.startswith(_COMPILED_MAGIC) or (start.startswith(b"MZ") and b"\0" in start)
+
+
+def walk_tree(root: Path) -> Iterator[tuple[Path, list[str]]]:
+    """Each directory of a tree with its files, in order, without version control data, caches or build output."""
+    for current, dirs, files in os.walk(root):
+        directory = Path(current)
+        output = any(name.endswith(_BIN_OUTPUT_MARKERS) for name in files)
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not (output and d == "bin"))
+        if "bin" in directory.relative_to(root).parts:
+            files = [name for name in files if not _is_compiled(directory / name)]
+        yield directory, sorted(files)
 
 
 def clone_tree(source: Path, destination: Path) -> None:
     if destination.exists():
         shutil.rmtree(destination)
     destination.mkdir(parents=True)
-    for current, dirs, files in os.walk(source):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        relative = Path(current).relative_to(source)
+    for directory, files in walk_tree(source):
+        relative = directory.relative_to(source)
         (destination / relative).mkdir(exist_ok=True)
         for name in files:
-            path = Path(current) / name
+            path = directory / name
             # An environment file holds credentials, so it is never copied into a run directory.
             if not is_env_file(name) and not path.is_symlink():
                 clone_file(str(path), str(destination / relative / name))
 
 
 def tree_files(root: Path) -> list[Path]:
-    found = []
-    for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        found += [Path(current) / f for f in sorted(files)]
-    return found
+    return [directory / name for directory, files in walk_tree(root) for name in files]
+
+
+def scan_workspace(root: Path) -> list[leak_scanner.Finding]:
+    """The leak scan over every regular file of a tree, chosen by the same rule that copies and seals it."""
+    return leak_scanner.scan_files({p.relative_to(root).as_posix(): p.read_bytes().decode("utf-8", "replace")
+                                    for p in tree_files(root) if p.is_file() and not p.is_symlink()})
 
 
 def tree_digests(root: Path) -> dict[str, str]:

@@ -153,6 +153,8 @@ def merge_back(run_dir: Path, target: Path) -> list[str]:
                     copy = staging / area / name
                     copy.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, copy)
+                    if area == "new" and (target / name).is_file():
+                        shutil.copymode(target / name, copy)  # a patched file keeps the mode the user gave it
         for name in changed:
             destination = target / name
             if name in after:

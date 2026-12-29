@@ -22,7 +22,14 @@ from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
 from polyfax_agent.overlay.brownfield import BrownfieldHarness
 from polyfax_agent.overlay.wave_harness import Failure, Harness, WaveOutcome, case_passes, refutation, unit_source
-from polyfax_agent.overlay.workspace import Runner, UnitCode, tree_digests, tree_root
+from polyfax_agent.overlay.workspace import (
+    Runner,
+    UnitCode,
+    clone_tree,
+    scan_workspace,
+    tree_digests,
+    tree_root,
+)
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas import certificates as cert
 from polyfax_agent.schemas.design import BuildSpec
@@ -40,8 +47,6 @@ from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_file, seal_jc
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain.discovery import inventory, require_languages
 from polyfax_agent.verify_core import dual_falsifier, formal, frozen, gates, leak_scanner, mutation_audit
-
-_SKIP = frozenset({".git", "target", "bin", "__pycache__", ".pytest_cache"})
 
 
 class _Halt(Exception):
@@ -642,7 +647,7 @@ class BuilderOrchestrator:
         hidden = list(self.config.hidden_cases)
         hidden_replies = harness.runner.run_cases(ws, harness.current, hidden) if hidden else []
         hidden_passed = sum(case_passes(r, c["expect"]) for r, c in zip(hidden_replies, hidden, strict=True))
-        leak_scanner.require_clean(leak_scanner.scan_tree(harness.current, _SKIP))
+        leak_scanner.require_clean(scan_workspace(harness.current))
         final = harness.runner.build(ws, harness.current)
         everything = replies + hidden_replies
         parity = 0.0 if any("schema_violation" in r for r in everything) else 1.0
@@ -679,9 +684,7 @@ class BuilderOrchestrator:
                                                   unit_source(ws, unit, harness.code.get(name))[0])}))
         self.result.hidden_total, self.result.hidden_passed = len(hidden), hidden_passed
         self.result.committed_wave_integration_errors = len(cases) - passed
-        target = self.run_dir / "workspace"
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.copytree(harness.current, target, ignore=shutil.ignore_patterns(*_SKIP))
+        clone_tree(harness.current, self.run_dir / "workspace")
         self._seal_certificate(tuple(units), declared=len(cases), executed=len(replies),
                                fidelity=passed / len(cases) if cases else 1.0, hidden_total=len(hidden),
                                hidden_passed=hidden_passed, wave_root=tree_root(harness.current),
@@ -842,8 +845,7 @@ class BuilderOrchestrator:
                 if generated in self.result.changed_files:
                     self.result.changed_files.remove(generated)
         for name, source in (("workspace", harness.current), ("baseline", harness.baseline_dir)):
-            shutil.rmtree(self.run_dir / name, ignore_errors=True)
-            shutil.copytree(source, self.run_dir / name, ignore=shutil.ignore_patterns(*_SKIP))
+            clone_tree(source, self.run_dir / name)
         declared = len(harness.legacy.passed | final.passed)
         units = tuple(gates.UnitEvidence(uid=self.uids[u.name], lane="LLM_BLU_NARROW", exercised=True,
                                          artifact_digest=self._artifact(harness.current, u.path))
