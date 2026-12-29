@@ -1,8 +1,13 @@
-# Polyfax-Agent
+<h2 align="left">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/polyfax-emblem-light.svg">
+    <img src="polyfax_agent/static/polyfax-emblem.svg" width="120" valign="middle" alt="Polyfax-Agent Emblem">
+  </picture>&nbsp;&nbsp;Polyfax-Agent
+</h2>
 
-Polyfax-Agent is a command-line tool that turns a locked specification into working code in Rust, Python, TypeScript, JavaScript, C++20 and Go, and records exactly how much that code was checked. A language model may draft plans and write function bodies. It never decides whether the result is correct: that is done by compilers, locked test cases, a mutation audit, a fuzzer, an SMT solver and digests computed on your machine.
+Polyfax-Agent is a local web workspace and command-line tool that turns a locked specification into working code in Rust, Python, TypeScript, JavaScript, C++20 and Go, and records exactly how much that code was checked. A language model may draft plans and write function bodies. It never decides whether the result is correct: that is done by compilers, locked test cases, a mutation audit, a fuzzer, an SMT solver and digests computed on your machine.
 
-A local web workspace is planned for the next milestone. This release is the core engine and the command line only.
+Start the workspace with `polyfax serve` (section 7), or drive the same engine from the command line (section 8).
 
 ---
 
@@ -202,7 +207,70 @@ polyfax verify RUN_ID
 
 ---
 
-## 7. Command reference
+## 7. Local web workspace
+
+```bash
+polyfax serve --projects-dir polyfax-projects
+```
+
+The command prints a link of the form `http://127.0.0.1:8000/?token=...`. Open that exact link; `--open` does it for you, and `--port`, `--pricing` and `--host` are available. The page is served entirely from the installed package: no build step, no external scripts or fonts, and no network request leaves your machine from the browser.
+
+### Planning chat first
+
+The centre of the window is the planning chat. The composer has three modes.
+
+| Mode | What happens |
+|---|---|
+| Plan with Flash | A conversation that drafts an Action Card. It never builds. Up to three clarification chips appear when the request leaves something open. |
+| Direct Builder | One planning pass. When defaults had to be inferred it stops at an amber assumptions card, before any build money is spent. |
+| /Command | Zero-token commands, listed below. |
+
+The **Action Card** sits inside the chat. It shows five audit badges (structure, bounds, solver, test cases, assumption list), the mode, languages and waves, the boundary contracts, the locked accepting and rejecting cases, an editable assumption list, a cost projection and a budget cap. Editing anything voids the card's digests and marks it `STALE_EDITED` until you press **Re-Audit Blueprint**. A build starts only when you press **Approve & Launch Builder**. A contradictory request shows a violet proof card with each conflicting set of clauses and no build.
+
+If the builder stops on a behaviour the specification does not decide, an **EscalationWitness** card shows the wave, a minimal reproduction and the digest of the waves already verified. Write your decision, approve the revision card it produces, and the run resumes without buying verified waves again.
+
+### Around the chat
+
+- **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. Below it, the planning context: upload Markdown, PDF, OpenAPI or JSON Schema, CSV or code files (2 MiB each; a file containing a secret is refused), or attach a local repository to patch.
+- **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
+
+### Engineering inspector (`Ctrl+I`)
+
+| Tab | Contents |
+|---|---|
+| Waves & Code | Each dependency wave and unit with how it was produced and its gates, a read-only file viewer and the unified `changes.diff`. |
+| Dossier (0x16) | The sealed dossier with its tier and certificate digest. |
+| Arch Spec | The unsealed description, framed in amber so it is not mistaken for evidence. Refreshing it is a metered model call. |
+| Primal–Dual | Gates, mutation scores, the locked oracle pack, counterexamples, proof clauses, progress log and billing chain. |
+| Audit & Export | A live `polyfax audit`, a rebuild and re-check, the detected toolchain, and leak-scanned exports: verified archive, `changes.diff`, or staged merge-back. |
+
+A sealed file that has been altered by one byte makes audit, diff, verify and export refuse with HTTP 422.
+
+### Terminal (``Ctrl+` ``)
+
+A real shell in a drawer at the bottom, opened in the current project directory, with shortcuts for `polyfax audit`, `git status` and changing directory when you switch projects. Variables whose names look like credentials, including the DeepSeek key, are removed from its environment.
+
+### Slash commands
+
+These read local state only and cost nothing.
+
+| Command | Effect |
+|---|---|
+| `/status` | Print the run state from disk. |
+| `/audit` | Re-check every seal. |
+| `/verify` | Rebuild the sealed code and rerun its locked checks. |
+| `/dossier`, `/spec`, `/waves`, `/diff`, `/export` | Open the matching inspector view. |
+| `/terminal` | Open or close the terminal. |
+
+### Who can reach it
+
+The workspace includes a shell, so treat the printed link like a password. Every API call and the terminal socket require the per-launch token, the server answers only to a localhost `Host` header, and requests from other origins are refused. Set `POLYFAX_WEB_TOKEN` to choose the token yourself. The terminal runs as the same user as the server: removing credential variables is hygiene, not isolation, and that shell can read any file the user can. Do not expose the port to a network.
+
+Spending limits: the planner has its own daily allowance of 0.50 USD, each run has the cap you approve (kept across reloads and resumes), and `POLYFAX_WEB_MAX_RUN_USD` sets the largest cap the server accepts (2.00 USD by default).
+
+---
+
+## 8. Command reference
 
 Global options come before the command: `--project DIR` (where `.polyfax/` lives), `--pricing FILE`, `--version`.
 
@@ -215,6 +283,7 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
 | `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
+| `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`. |
 | `polyfax capabilities` | Report languages, emitters, detected tools, sandbox backend and exit codes as JSON. |
 
 A prose request goes through approval:
@@ -241,7 +310,7 @@ The build cap is stored with the run and survives resume. A closing reserve (the
 
 ---
 
-## 8. Sandbox and fallbacks
+## 9. Sandbox and fallbacks
 
 Build and test commands run with an allowlisted program set, argument vectors with no shell, and resource limits. Secret-named environment variables are dropped, and `.git` is not copied into the work tree.
 
@@ -254,7 +323,7 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 
 ---
 
-## 9. Limits
+## 10. Limits
 
 - A certificate is about the approved card. It cannot show that the card is what you meant. Read it before approving.
 - Tier 2 is testing evidence. Inputs that no case, mutant, fuzzer or critic tried are not covered.
@@ -264,12 +333,14 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 - The `active` gate checks that cases exist for a unit; it does not measure branch coverage. Perturbation testing for lookup tables is limited to the syntax-tree check and the fuzzer.
 - Repository patches support Rust and Python only, certify at Tier 3, and report mutation scores as advisory. Wire-type and call-edge measurements apply to new builds only.
 - The Python to Rust bridge uses a plain C ABI with `ctypes`, not PyO3, and requires identical input and output types.
+- The mutation audit counts only faults caught by a test expectation, not by a crash. A unit that mostly joins strings can fail this gate with correct code, because most planted faults simply crash it. The run then ends with exit 1.
+- The terminal removes credential variables but is not a sandbox.
 - There is no gVisor or container launcher and no Windows support.
 - Running under `HOST_SCRUBBED_RLIMIT` does not lower the tier. Check the backend recorded in the dossier.
 
 ---
 
-## 10. Repository layout
+## 11. Repository layout
 
 | Path | Contents |
 |---|---|
@@ -281,10 +352,13 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 | `polyfax_agent/governance/` | Budget, refutation ledger, progress and search. |
 | `polyfax_agent/control/`, `planner/` | Builder and planner. |
 | `polyfax_agent/docs_writer/`, `export/`, `cli.py` | Dossier and audit, delivery, command line. |
+| `polyfax_agent/service/` | Headless projects, planning, runs, event stream and terminal sessions. |
+| `polyfax_agent/web/` | HTTP, server-sent events and WebSocket layer over `service/`. |
+| `polyfax_agent/static/` | The workspace page, styles, scripts, emblem and vendored `marked` and KaTeX. |
 | `tests/` | Offline and live suites. |
-| `docs/` | Specifications, blueprints and the live verification report. |
+| `docs/` | Specifications, blueprints, the live verification report and brand assets. |
 
-Run state lives in `.polyfax/` in your project directory: `state.sqlite`, `planner.sqlite`, `planner_store/` and `runs/RUN_ID/`.
+Run state lives in `.polyfax/` in your project directory: `state.sqlite`, `planner.sqlite`, `planner_store/` and `runs/RUN_ID/`. Each workspace project keeps its own `.polyfax/` under the `--projects-dir`.
 
 After any change to `verify_core/`, the lock must be rewritten, and runs certified by the earlier core will no longer audit:
 
@@ -294,7 +368,7 @@ python -m polyfax_agent.verify_core.frozen --write
 
 ---
 
-## 11. Tests
+## 12. Tests
 
 ```bash
 pip install -e ".[dev]"
@@ -312,6 +386,10 @@ pytest -m "not live"
 
 ```bash
 ruff check polyfax_agent tests
+```
+
+```bash
+ls polyfax_agent/static/*.js | xargs -n1 node --check
 ```
 
 Live, against the real DeepSeek API, under a ceiling of 2 USD:
