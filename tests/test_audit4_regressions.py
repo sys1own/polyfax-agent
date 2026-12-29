@@ -19,7 +19,8 @@ from polyfax_agent.emitters.router import render_unit, workspace_files
 from polyfax_agent.overlay.workspace import Runner, materialize
 from polyfax_agent.planner.action_card_service import cases_from_reply
 from polyfax_agent.sandbox.runner import Sandbox
-from polyfax_agent.schemas.design import BuildSpec, UnitDesign
+from polyfax_agent.schemas.design import BuildSpec, OracleCase, UnitDesign
+from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain.discovery import language_blocker
@@ -196,3 +197,113 @@ def test_only_different_locked_checks_reopen_a_weak_run(tmp_path):
     assert resume_guard.resume_refusal(tmp_path, judged) is None
     assert resume_guard.resume_refusal(tmp_path, {"certificate_tag": 0x21}) is None
     assert resume_guard.resume_refusal(tmp_path, None) is None
+
+
+# ---- DBX2-04: CLI_ARG_PARSER switches and defaulted flags --------------------------------------------------
+
+# Quotes, a backslash, control characters, NUL and text outside ASCII: each language must write it as a literal.
+AWKWARD = "q\"uo'te \\ tab\t line\n nul\x00 bell\x07 del\x7f é中\U0001f600 ${x} \ufeff\u202e"
+CLI_TYPES = {
+    "Argv": {"argv": "[string]"},
+    "Opts": {"verbose": "bool", "force": "bool?", "color": "bool", "timeout": "int", "low": "int", "tag": "string",
+             "odd": "string", "limit": "int?", "note": "string?", "name": "string"},
+}
+CLI_FLAGS = [
+    {"name": "verbose", "required": False}, {"name": "force"}, {"name": "color", "required": False, "default": True},
+    {"name": "timeout", "required": False, "default": 30}, {"name": "low", "default": -9007199254740991},
+    {"name": "tag", "required": False, "default": "default"}, {"name": "odd", "required": False, "default": AWKWARD},
+    {"name": "limit", "required": False}, {"name": "note", "required": False}, {"name": "name", "required": True},
+]
+DEFAULTS = {"verbose": False, "force": False, "color": True, "timeout": 30, "low": -9007199254740991,
+            "tag": "default", "odd": AWKWARD, "name": "x"}
+REFUSAL = {"err": "E_USAGE"}
+
+
+def _parsed(**given) -> dict:
+    return {"ok": {**DEFAULTS, **given}}
+
+
+CLI_CASES = [
+    (["--name", "x"], _parsed()),
+    (["--verbose", "--name", "x"], _parsed(verbose=True)),  # the switch leaves the next flag alone
+    (["--name", "x", "--verbose"], _parsed(verbose=True)),
+    (["--force", "--color", "--verbose", "--name=x"], _parsed(force=True, verbose=True)),
+    (["--name", "x", "--timeout", "5", "--tag", "a b"], _parsed(timeout=5, tag="a b")),
+    (["--timeout=0", "--low=7", "--tag=", "--name=x", "--odd", "plain"],
+     _parsed(timeout=0, low=7, tag="", odd="plain")),
+    (["--name", "x", "--limit", "-3", "--note=--verbose"], _parsed(limit=-3, note="--verbose")),
+    (["--name", "--verbose"], _parsed(name="--verbose")),  # a value flag still takes whatever follows it
+    ([], REFUSAL),
+    (["--verbose"], REFUSAL),
+    (["--verbose", "true", "--name", "x"], REFUSAL),
+    (["--verbose=true", "--name", "x"], REFUSAL),
+    (["--verbose=", "--name", "x"], REFUSAL),
+    (["--verbose", "--verbose", "--name", "x"], REFUSAL),
+    (["--name", "x", "--timeout"], REFUSAL),
+    (["--name", "x", "--timeout", "4.5"], REFUSAL),
+    (["--name", "x", "--timeout", "--verbose"], REFUSAL),
+    (["--name", "x", "--timeout", "1", "--timeout", "1"], REFUSAL),
+    (["--name", "x", "--other"], REFUSAL),
+    (["--name", "x", "stray"], REFUSAL),
+]
+
+
+def cli_design(flags=CLI_FLAGS, types=CLI_TYPES, languages=AVAILABLE) -> BuildSpec:
+    units = tuple(UnitDesign(name=f"opts_{lang}", language=lang, signature=f"opts_{lang}(Argv) -> Opts ! E_USAGE",
+                             emitter_kind="CLI_ARG_PARSER", emitter_spec_jcs=json.dumps({"flags": flags}))
+                  for lang in languages)
+    cases = tuple(OracleCase(case_id=f"{u.name}-{n}", unit=u.name, kind="nok" if expect == REFUSAL else "ok",
+                             input_jcs=json.dumps({"argv": argv}), expect_jcs=json.dumps(expect))
+                  for u in units for n, (argv, expect) in enumerate(CLI_CASES))
+    return BuildSpec(title="flags", types=types, units=units, cases=cases)
+
+
+def test_switches_and_defaults_parse_identically_in_every_language(tmp_path):
+    workspace, runner, tree = build_emitted(tmp_path, cli_design())
+    for lang in AVAILABLE:
+        replies = runner.run_cases(workspace, tree, [{"unit": f"opts_{lang}", "input": {"argv": argv}}
+                                                     for argv, _ in CLI_CASES])
+        for (argv, expect), reply in zip(CLI_CASES, replies, strict=True):
+            assert reply == expect, (lang, argv, reply)
+
+
+@needs_build
+def test_a_switch_and_default_build_certifies_audits_and_replays(tmp_path, capsys):
+    (tmp_path / "design.json").write_text(cli_design().model_dump_json())
+    project = tmp_path / "project"
+
+    def cli_exit(*args) -> int:
+        with pytest.raises(SystemExit) as found:
+            main(["--project", str(project), *args], ScriptedTransport())
+        return found.value.code
+
+    assert cli_exit("run", "--design", str(tmp_path / "design.json")) == 0, capsys.readouterr()
+    run_id = next((project / ".polyfax" / "runs").iterdir()).name
+    capsys.readouterr()
+    assert cli_exit("audit", run_id) == 0
+    assert cli_exit("verify", run_id) == 0
+    total = len(CLI_CASES) * len(AVAILABLE)
+    assert f'"passed": {total}' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("output", "flag", "said"), [
+    ("int", {"default": True}, '"default" must be a int'),
+    ("int", {"default": "30"}, '"default" must be a int'),
+    ("int", {"default": 2**53}, "within the wire range"),
+    ("bool", {"default": 1}, '"default" must be a bool'),
+    ("string", {"default": 5}, '"default" must be a string'),
+    ("int", {"required": False}, 'needs a "?" output type or a "default"'),
+    ("string", {"required": False, "default": None}, 'needs a "?" output type or a "default"'),
+    ("int?", {"required": True}, "a required flag has a plain output type"),
+    ("int", {"required": True, "default": 1}, 'a flag with a "default" is not required'),
+    ("bool", {"required": True}, "never required"),
+    ("int", {"required": "no"}, '"required" must be true or false'),
+    ("float", {}, "bool, int or string"),
+])
+def test_a_flag_that_cannot_always_fill_its_field_is_refused(output, flag, said):
+    design = BuildSpec(title="f", types={"Argv": {"argv": "[string]"}, "Opts": {"x": output}}, units=(
+        UnitDesign(name="opts", language="python", signature="opts(Argv) -> Opts ! E_USAGE",
+                   emitter_kind="CLI_ARG_PARSER", emitter_spec_jcs=json.dumps({"flags": [{"name": "x", **flag}]})),))
+    with pytest.raises(PreflightError) as refused:
+        workspace_from_design(design)
+    assert said in str(refused.value)

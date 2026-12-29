@@ -6,9 +6,10 @@ Each emitter takes a closed-world JSON spec and returns a function body per lang
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
-from polyfax_agent.emitters.model import Unit, Workspace
+from polyfax_agent.emitters.model import WIRE_INT_MAX, WIRE_INT_MIN, TypeRef, Unit, Workspace
 from polyfax_agent.schemas.errors import PreflightError
 
 EMITTER_VERSION = "1.0"
@@ -130,52 +131,142 @@ def _fsm(ws: Workspace, unit: Unit, language: str) -> str:
     return "\n".join([*lines, f"throw new PolyError({error});"])
 
 
+@dataclass(frozen=True)
+class _Flag:
+    name: str
+    ref: TypeRef
+    required: bool
+    default: Any  # None when the flag has none; a switch always has one
+
+    @property
+    def switch(self) -> bool:
+        return self.ref.kind == "bool"
+
+
+def _cli_flag(unit: Unit, flag: dict[str, Any], ref: TypeRef) -> _Flag:
+    """One flag's rules, refused unless every argument list gives its output field a value of its type.
+
+    A bool field is a switch: never required, false when omitted. Any other flag is required unless it has a
+    default (a plain output type) or its output type is optional."""
+    name, default = flag["name"], flag.get("default")
+    switch = ref.kind == "bool"
+    required = flag.get("required", default is None and not switch)
+
+    def refuse(why: str) -> PreflightError:
+        return PreflightError(f"CLI unit {unit.name}, flag {name}: {why}")
+
+    if ref.kind not in ("bool", "int", "string"):
+        raise refuse("CLI flags are bool, int or string")
+    if type(required) is not bool:
+        raise refuse('"required" must be true or false')
+    if switch and required:
+        raise refuse('a bool field is a switch, which is never required: set "required": false')
+    if required and ref.optional:
+        raise refuse('a required flag has a plain output type, not a "?" type')
+    if required and default is not None:
+        raise refuse('a flag with a "default" is not required: set "required": false')
+    if default is not None:
+        fits = {"bool": lambda: type(default) is bool,
+                "int": lambda: type(default) is int and WIRE_INT_MIN <= default <= WIRE_INT_MAX,
+                "string": lambda: isinstance(default, str) and not any("\ud800" <= c <= "\udfff" for c in default)}
+        if not fits[ref.kind]():
+            raise refuse(f'"default" must be a {ref.kind}' + (" within the wire range" if ref.kind == "int" else ""))
+    elif switch:
+        default = False
+    elif not required and not ref.optional:
+        raise refuse('an optional flag needs a "?" output type or a "default"')
+    return _Flag(name, ref, required, default)
+
+
+def _literal(value: Any, language: str) -> str:
+    """A default value as a source literal. Everything but printable ASCII is escaped."""
+    if type(value) is bool:
+        return str(value) if language == "python" else str(value).lower()
+    if type(value) is int:
+        return {"rust": f"{value}i64", "go": f"int64({value})",
+                "cpp20": f"std::int64_t{{{value}LL}}"}.get(language, str(value))
+    if language == "python":
+        return repr(value)
+    if language in ("typescript", "javascript"):
+        return json.dumps(value)
+    text = []
+    for char in value:
+        if char in '\\"':
+            text.append("\\" + char)
+        elif " " <= char <= "~":
+            text.append(char)
+        elif language == "rust":
+            text.append(f"\\u{{{ord(char):x}}}")
+        else:  # Go and C++ take the UTF-8 bytes; three octal digits never run into the next character
+            text.append("".join(f"\\x{b:02x}" if language == "go" else f"\\{b:03o}" for b in char.encode()))
+    quoted = '"' + "".join(text) + '"'
+    if language == "rust":
+        return f"String::from({quoted})"
+    if language == "cpp20":
+        return f"std::string({quoted}, {len(value.encode())})"  # the length keeps an embedded NUL
+    return quoted
+
+
 def _cli(ws: Workspace, unit: Unit, language: str) -> str:
-    """Input {argv: [string]}; output one field per flag. Accepts `--name value` and `--name=value`."""
+    """Input {argv: [string]}; output one field per flag. Accepts `--name value`, `--name=value` and, for a
+    bool field, the bare switch `--name`, which never takes the token after it."""
     flags = unit.emitter_spec["flags"]
     declared = {f: r for f, r in ws.fields(unit.out_type)}
     if [f for f, _ in ws.fields(unit.in_type)] != ["argv"] or not unit.errors or \
             {f["name"] for f in flags} != set(declared):
         raise PreflightError("CLI units take {argv}, declare one error code and one output field per flag")
-    for flag in flags:
-        ref = declared[flag["name"]]
-        if ref.kind not in ("int", "string") or flag.get("required", True) is ref.optional:
-            raise PreflightError("CLI flags are int or string; optional output fields mean optional flags")
+    rules = [_cli_flag(unit, flag, declared[flag["name"]]) for flag in flags]
     err = json.dumps(unit.errors[0])
-    known = [f["name"] for f in flags]
+    known = [f.name for f in rules]
+    switches = [f.name for f in rules if f.switch]
     if language == "python":
         out = ["seen = {}", "args = list(input.argv)", "while args:", "    token = args.pop(0)",
                "    if not token.startswith('--'):", f"        raise PolyError({err})",
-               "    name, eq, value = token[2:].partition('=')",
-               f"    if name not in {known!r} or name in seen or (not eq and not args):",
-               f"        raise PolyError({err})", "    seen[name] = value if eq else args.pop(0)"]
-        for flag in flags:
-            name = flag["name"]
-            if flag.get("required", True):
+               "    name, eq, value = token[2:].partition('=')"]
+        if switches:
+            out += [f"    if name in {switches!r}:", "        if eq or name in seen:",
+                    f"            raise PolyError({err})", "        seen[name] = True", "        continue"]
+        out += [f"    if name not in {known!r} or name in seen or (not eq and not args):",
+                f"        raise PolyError({err})", "    seen[name] = value if eq else args.pop(0)"]
+        for flag in rules:
+            name = flag.name
+            if flag.required:
                 out += [f"if {name!r} not in seen:", f"    raise PolyError({err})"]
-            if declared[name].kind == "int":
+            if flag.ref.kind == "int":
                 out += [f"if {name!r} in seen:", f"    text = seen[{name!r}]",
                         "    digits = text[1:] if text.startswith('-') else text",
                         "    if not (digits.isascii() and digits.isdigit() and len(digits) <= 15):",
                         f"        raise PolyError({err})", f"    seen[{name!r}] = int(text)"]
-        out.append(f"return {unit.out_type}(" + ", ".join(f"{n}=seen.get({n!r})" for n in known) + ")")
+        values = [f"{f.name}=seen.get({f.name!r})" if f.default is None
+                  else f"{f.name}=seen.get({f.name!r}, {_literal(f.default, language)})" for f in rules]
+        out.append(f"return {unit.out_type}(" + ", ".join(values) + ")")
         return "\n".join(out)
     if language == "rust":
         names = " | ".join(json.dumps(n) for n in known)
         out = ["let mut seen = std::collections::BTreeMap::<String, String>::new();",
                "let mut args = input.argv.into_iter();",
                "while let Some(token) = args.next() {",
-               f"    let rest = token.strip_prefix(\"--\").ok_or({err})?;",
-               "    let (name, value) = match rest.split_once('=') {",
+               f"    let rest = token.strip_prefix(\"--\").ok_or({err})?;"]
+        if switches:
+            out += [f"    if matches!(rest.split('=').next(), Some({' | '.join(map(json.dumps, switches))})) {{",
+                    "        if rest.contains('=') || seen.insert(rest.to_string(), String::new()).is_some() "
+                    f"{{ return Err({err}); }}",
+                    "        continue;", "    }"]
+        out += ["    let (name, value) = match rest.split_once('=') {",
                "        Some((n, v)) => (n.to_string(), v.to_string()),",
                f"        None => (rest.to_string(), args.next().ok_or({err})?),",
                "    };",
                f"    if !matches!(name.as_str(), {names}) || seen.insert(name, value).is_some() {{ return Err({err}); }}",
                "}"]
         fields = []
-        for flag in flags:
-            name = flag["name"]
-            if declared[name].kind == "int":
+        for flag in rules:
+            name = flag.name
+            if flag.switch:
+                value = f'seen.contains_key("{name}")' + (" || true" if flag.default else "")
+                out.append(f"let v_{name}: bool = {value};")
+                fields.append(f"{name}: Some(v_{name})" if flag.ref.optional else f"{name}: v_{name}")
+                continue
+            if flag.ref.kind == "int":
                 out += [f"let v_{name}: Option<i64> = match seen.get(\"{name}\") {{ None => None, Some(t) => {{",
                         "    let d = t.strip_prefix('-').unwrap_or(t);",
                         "    if d.is_empty() || d.len() > 15 || !d.bytes().all(|b| b.is_ascii_digit()) "
@@ -183,37 +274,54 @@ def _cli(ws: Workspace, unit: Unit, language: str) -> str:
                         f"    Some(t.parse().map_err(|_| {err})?) }} }};"]
             else:
                 out.append(f"let v_{name}: Option<String> = seen.get(\"{name}\").cloned();")
-            fields.append(f"{name}: v_{name}" + (f".ok_or({err})?" if flag.get("required", True) else ""))
+            if flag.default is not None:
+                value = f"v_{name}.unwrap_or_else(|| {_literal(flag.default, language)})"
+                fields.append(f"{name}: Some({value})" if flag.ref.optional else f"{name}: {value}")
+            else:
+                fields.append(f"{name}: v_{name}" + (f".ok_or({err})?" if flag.required else ""))
         out.append(f"Ok({unit.out_type} {{ {', '.join(fields)} }})")
         return "\n".join(out)
     if language == "go":
         names = ", ".join(json.dumps(n) + ": true" for n in known)
-        out = ["seen := map[string]string{}", f"known := map[string]bool{{{names}}}", f"var out {unit.out_type}",
+        bare = ["\tif switches[name] {", "\t\tif _, dup := seen[name]; dup || eq {", f"\t\t\treturn out, PolyError({err})",
+                "\t\t}", "\t\tseen[name] = \"\"", "\t\tcontinue", "\t}"] if switches else []
+        declare = ["switches := map[string]bool{" + ", ".join(json.dumps(n) + ": true" for n in switches) + "}"] \
+            if switches else []
+        out = ["seen := map[string]string{}", f"known := map[string]bool{{{names}}}", *declare,
+               f"var out {unit.out_type}",
                "for i := 0; i < len(input.Argv); i++ {", "\ttoken := input.Argv[i]",
                "\tif len(token) < 2 || token[:2] != \"--\" {", f"\t\treturn out, PolyError({err})", "\t}",
                "\tname, value, eq := token[2:], \"\", false",
                "\tfor j := 0; j < len(name); j++ {", "\t\tif name[j] == '=' {",
-               "\t\t\tname, value, eq = name[:j], name[j+1:], true", "\t\t\tbreak", "\t\t}", "\t}",
+               "\t\t\tname, value, eq = name[:j], name[j+1:], true", "\t\t\tbreak", "\t\t}", "\t}", *bare,
                "\tif !eq {", "\t\tif i+1 >= len(input.Argv) {", f"\t\t\treturn out, PolyError({err})", "\t\t}",
                "\t\ti++", "\t\tvalue = input.Argv[i]", "\t}",
                "\tif _, dup := seen[name]; dup || !known[name] {", f"\t\treturn out, PolyError({err})", "\t}",
                "\tseen[name] = value", "}"]
-        for flag in flags:
-            name = flag["name"]
+        for flag in rules:
+            name = flag.name
             field = "".join(p.title() for p in name.split("_"))
-            required = flag.get("required", True)
-            if required:
+            if flag.switch:
+                on = "on || true" if flag.default else "on"
+                out += ["{", f"\t_, on := seen[\"{name}\"]"]
+                out += [f"\tset := {on}", f"\tout.{field} = &set"] if flag.ref.optional else [f"\tout.{field} = {on}"]
+                out.append("}")
+                continue
+            if flag.required:
                 out += [f"if _, ok := seen[\"{name}\"]; !ok {{", f"\treturn out, PolyError({err})", "}"]
             out.append(f"if text, ok := seen[\"{name}\"]; ok {{")
-            if declared[name].kind == "int":
+            if flag.ref.kind == "int":
                 out += ["\tdigits := text", "\tif len(digits) > 0 && digits[0] == '-' {", "\t\tdigits = digits[1:]", "\t}",
                         "\tif len(digits) == 0 || len(digits) > 15 {", f"\t\treturn out, PolyError({err})", "\t}",
                         "\tvar n int64", "\tfor _, c := range digits {", "\t\tif c < '0' || c > '9' {",
                         f"\t\t\treturn out, PolyError({err})", "\t\t}", "\t\tn = n*10 + int64(c-'0')", "\t}",
                         "\tif text[0] == '-' {", "\t\tn = -n", "\t}",
-                        f"\tout.{field} = {'n' if required else '&n'}"]
+                        f"\tout.{field} = {'&n' if flag.ref.optional else 'n'}"]
             else:
-                out.append(f"\tout.{field} = {'text' if required else '&text'}")
+                out.append(f"\tout.{field} = {'&text' if flag.ref.optional else 'text'}")
+            if flag.default is not None:
+                out += ["} else {", f"\tfallback := {_literal(flag.default, language)}",
+                        f"\tout.{field} = {'&fallback' if flag.ref.optional else 'fallback'}"]
             out.append("}")
         return "\n".join([*out, "return out, nil"])
     if language == "cpp20":
@@ -222,43 +330,66 @@ def _cli(ws: Workspace, unit: Unit, language: str) -> str:
                "for (std::size_t i = 0; i < input.argv.size(); ++i) {",
                "    const std::string& token = input.argv[i];",
                f"    if (token.rfind(\"--\", 0) != 0) throw PolyError({err});",
-               "    std::string name = token.substr(2), value;",
+               "    std::string name = token.substr(2), value;"]
+        if switches:
+            test = " || ".join(f'key == "{n}"' for n in switches)
+            out += [f"    if (const std::string key = name.substr(0, name.find('=')); {test}) {{",
+                    f"        if (key != name || !seen.emplace(key, \"\").second) throw PolyError({err});",
+                    "        continue;", "    }"]
+        out += [
                "    if (auto at = name.find('='); at != std::string::npos) { value = name.substr(at + 1); name.resize(at); }",
                f"    else {{ if (i + 1 >= input.argv.size()) throw PolyError({err}); value = input.argv[++i]; }}",
                f"    if (({cond}) || !seen.emplace(name, value).second) throw PolyError({err});",
                "}", f"{unit.out_type} out;"]
-        for flag in flags:
-            name = flag["name"]
-            if flag.get("required", True):
+        for flag in rules:
+            name = flag.name
+            if flag.switch:
+                out.append(f"out.{name} = seen.count(\"{name}\") > 0" + (" || true;" if flag.default else ";"))
+                continue
+            if flag.required:
                 out.append(f"if (!seen.count(\"{name}\")) throw PolyError({err});")
             out.append(f"if (seen.count(\"{name}\")) {{")
             out.append(f"    const std::string t = seen.at(\"{name}\");")
-            if declared[name].kind == "int":
+            if flag.ref.kind == "int":
                 out += ["    const std::string d = !t.empty() && t[0] == '-' ? t.substr(1) : t;",
                         "    if (d.empty() || d.size() > 15 || d.find_first_not_of(\"0123456789\") != std::string::npos) "
                         f"throw PolyError({err});", f"    out.{name} = std::stoll(t);"]
             else:
                 out.append(f"    out.{name} = t;")
+            if flag.default is not None:
+                out += ["} else {", f"    out.{name} = {_literal(flag.default, language)};"]
             out.append("}")
         return "\n".join([*out, "return out;"])
     out = ["const seen = new Map();", "const args = [...input.argv];", "while (args.length) {",
            "  const token = args.shift();",
-           f"  if (!token.startsWith(\"--\")) throw new PolyError({err});",
-           "  const at = token.indexOf(\"=\");", "  const name = token.slice(2, at < 0 ? undefined : at);",
+           f"  if (!token.startsWith(\"--\")) throw new PolyError({err});"]
+    if switches:
+        out += [f"  if ({json.dumps(switches)}.includes(token.slice(2).split(\"=\")[0])) {{",
+                "    const bare = token.slice(2);",
+                f"    if (bare.includes(\"=\") || seen.has(bare)) throw new PolyError({err});",
+                "    seen.set(bare, \"\");", "    continue;", "  }"]
+    out += ["  const at = token.indexOf(\"=\");", "  const name = token.slice(2, at < 0 ? undefined : at);",
            f"  if (!{json.dumps(known)}.includes(name) || seen.has(name) || (at < 0 && !args.length)) "
            f"throw new PolyError({err});",
            "  seen.set(name, at < 0 ? args.shift() : token.slice(at + 1));", "}"]
     fields = []
-    for flag in flags:
-        name = flag["name"]
-        if flag.get("required", True):
-            out.append(f"if (!seen.has(\"{name}\")) throw new PolyError({err});")
-        if declared[name].kind == "int":
-            out.append(f"if (seen.has(\"{name}\") && !/^-?[0-9]{{1,15}}$/.test(seen.get(\"{name}\"))) "
+    for flag in rules:
+        name = flag.name
+        given = f"seen.has(\"{name}\")"
+        if flag.switch:
+            fields.append(f"{name}: {given}" + (" || true" if flag.default else ""))
+            continue
+        if flag.required:
+            out.append(f"if (!{given}) throw new PolyError({err});")
+        fallback = "undefined" if flag.default is None else _literal(flag.default, language)
+        if flag.ref.kind == "int":
+            out.append(f"if ({given} && !/^-?[0-9]{{1,15}}$/.test(seen.get(\"{name}\"))) "
                        f"throw new PolyError({err});")
-            fields.append(f"{name}: seen.has(\"{name}\") ? Number(seen.get(\"{name}\")) : undefined")
-        else:
+            fields.append(f"{name}: {given} ? Number(seen.get(\"{name}\")) : {fallback}")
+        elif flag.default is None:
             fields.append(f"{name}: seen.get(\"{name}\")")
+        else:
+            fields.append(f"{name}: {given} ? seen.get(\"{name}\") : {fallback}")
     out.append(f"return {{ {', '.join(fields)} }};")
     return "\n".join(out)
 

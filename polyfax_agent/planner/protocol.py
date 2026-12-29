@@ -24,8 +24,14 @@ Deterministic emitters (no model writes the body), set "emitter_kind" and "emitt
   NUMERICAL_MATH_KERNEL: {"numeric":"int"|"float","outputs":{field: expr}} where expr is {"var":f},
     {"const":n} or {"op": add|sub|mul|div|neg|min|max|if|lt|le|gt|ge|eq|and|or, "args":[..]}; no integer div.
   FSM_TRANSITION_TABLE: {"transitions":[[state,event,next],..]}; unit is {state,event} -> {state} ! E_CODE.
-  CLI_ARG_PARSER: {"flags":[{"name":f,"required":bool}]}; input {argv:[string]}, output one int or string
-    field per flag (optional flags use a "?" type), one error code.
+  CLI_ARG_PARSER: {"flags":[{"name":f,"required":bool,"default":value}]}; input {argv:[string]}, one output field
+    per flag, named like it, of type bool, int or string, and one error code. A bool field is a switch: "--f" alone
+    makes it true and omitting it false (or its "default"); it takes no value and never consumes the next token;
+    write {"name":f,"required":false}. A flag with a "default" of the field's type has "required":false and a plain
+    type, never "?"; an optional flag without a default uses a "?" type; any other flag is "required":true. Values
+    are given as "--f value" or "--f=value". An unknown or repeated flag, a token that is not a flag or its value, a
+    missing value, a value given to a switch, or an int that is not an optional "-" and 1 to 15 digits returns the
+    error code. State each default in the unit's "spec".
   DATA_SCHEMA_CODEC: {} ; input and output are the same record type.
   FFI_PYO3_CBINDGEN_GLUE: {} ; a python unit with one rust callee of identical input and output types.
 
