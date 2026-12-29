@@ -603,12 +603,15 @@ class Frugal(Reviewer):
         return super().complete(payload)
 
 
+# Unreadable replies: two come out of the separate allowance, the third takes the first drafting round.
+ROUND_LOST = [{"units": ["not a unit"]}] * 3
+
+
 def test_cases_dropped_with_the_old_contract_are_all_written_again(tmp_path):
-    # An unreadable signature takes the first round, as in the live run, so there is no round to spare.
-    garbled = total(" ! E_A | E_B")
+    # One round is already gone, as in the live run, so there is none to spare.
     transport = Frugal(total_truth, planner={
-        "CONTRACT": [garbled, total(), REFUSING],
-        "CASES": [total_cases(*SUMS), total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
+        "CONTRACT": [*ROUND_LOST, total(), REFUSING],
+        "CASES": [total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
     card = service(tmp_path, transport).draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert card.oracle_preview["total"]["ok"] == len(SUMS) and card.oracle_preview["total"]["nok"] == 2
@@ -692,7 +695,7 @@ class Forgetful(Reviewer):
 
 def test_a_number_of_the_request_that_only_cases_held_survives_a_redraw(tmp_path):
     types = {"TIn": {"amounts": "[float]"}, "TOut": {"total": "float"}}
-    drafts = [{**d, "types": types} for d in (total(" ! E_A | E_B"), total(), REFUSING)]
+    drafts = [*ROUND_LOST, *({**d, "types": types} for d in (total(), REFUSING))]
     transport = Forgetful(total_truth, planner={"CONTRACT": drafts})
     card = service(tmp_path, transport).draft("Add up a batch of amounts, such as 4.5 at once.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
@@ -716,3 +719,35 @@ def test_a_unit_whose_cases_went_with_its_contract_gets_a_whole_set_not_only_the
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     asked = [p["messages"][1]["content"] for p in transport.payloads]
     assert any("None of the earlier cases of total still stands" in text for text in asked)
+
+
+# ---- a design the audit cannot read ---------------------------------------------------------------------------
+
+def unreadable():
+    """A reserved field name, then a unit that calls itself: each stops the audit before any case."""
+    reserved = total(" ! E_NEGATIVE")
+    reserved = {**reserved, "types": {**TOTAL_TYPES, "TIn": {"amounts": "[int]", "elapsed-ms": "int"}}}
+    cyclic = {**REFUSING, "units": [{**REFUSING["units"][0], "callees": ["total"]}]}
+    return reserved, cyclic
+
+
+def test_an_unreadable_design_goes_back_before_any_case_is_paid_for(tmp_path):
+    accepted_only = total_cases(*SUMS)
+    transport = Reviewer(total_truth, planner={
+        "CONTRACT": [*unreadable(), REFUSING],
+        "CASES": [accepted_only, total_cases(*SUMS, refused=([-1], [3, -2]))]})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    # Both repairs came out of their own allowance, so a round was still there to fix the first cases.
+    assert _modes(transport) == ["CONTRACT", "CONTRACT", "CONTRACT", "CASES", "CASES", "REVIEW"]
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+
+
+def test_the_allowance_for_unreadable_designs_is_bounded(tmp_path):
+    transport = Reviewer(total_truth, planner={"CONTRACT": unreadable()[1], "CASES": total_cases(*SUMS)})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert _modes(transport).count("CONTRACT") == 5 and card.card_state == "NEEDS_CLARIFICATION"
+
+
+def test_spaces_between_error_codes_are_read_as_one_list():
+    design = design_from_reply(total(" ! E_NEGATIVE | E_TOO_MANY"), "GREENFIELD", "t")
+    assert design.units[0].signature.endswith("! E_NEGATIVE|E_TOO_MANY")

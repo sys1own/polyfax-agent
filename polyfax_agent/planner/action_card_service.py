@@ -68,6 +68,7 @@ from polyfax_agent.toolchain.discovery import REQUIRED, inventory
 from polyfax_agent.verify_core import predicates
 
 MAX_DRAFT_ROUNDS = 3
+MAX_SHAPE_REPAIRS = 2  # a design the audit cannot read goes back this often without using up a drafting round
 MAX_CLARIFY_ROUNDS = 3
 MAX_PREVIEW_CASES = 60
 MAX_PARALLEL_CALLS = 4
@@ -184,6 +185,8 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
         # "rust_take" signed "take(In) -> Out" means one unit: the unit's name is what callers and cases use.
         if unit.get("name") and isinstance(unit.get("signature"), str):
             unit["signature"] = re.sub(r"^\s*\w+(?=\()", str(unit["name"]).replace("\\", ""), unit["signature"])
+        if isinstance(unit.get("signature"), str):  # "! E_A | E_B" is the same list of codes as "! E_A|E_B"
+            unit["signature"] = re.sub(r"\s*\|\s*", "|", unit["signature"])
         unit["emitter_spec_jcs"] = _jcs_field(dict(raw), "emitter_spec") if unit.get("emitter_kind") else ""
         if unit.get("emitter_kind") and not unit["emitter_spec_jcs"]:
             unit["emitter_spec_jcs"] = "{}"
@@ -648,7 +651,9 @@ class PlannerService:
         carried: set[str] = set()  # numbers of the request that a case of this draft has held
         constants: set[tuple[str, str, str]] = set()  # open at the last audit
         stuck: set[tuple[str, str, str]] = set()  # and at the one before it too, though cases were asked for
-        for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
+        round_number, spare = 0, MAX_SHAPE_REPAIRS
+        while round_number < MAX_DRAFT_ROUNDS:
+            round_number += 1
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
                     "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
@@ -660,6 +665,8 @@ class PlannerService:
                     contract_notes = str(exc)
                     if disputed:
                         contract_notes += "\n" + wire_conflict_note(_wire_conflicts(*disputed))
+                    if spare:
+                        round_number, spare = round_number - 1, spare - 1
                     continue
                 if disputed:
                     # The solver's verdict stands unless the planner says the schemas were its own drafting.
@@ -682,6 +689,14 @@ class PlannerService:
                 if not wires or round_number == MAX_DRAFT_ROUNDS:
                     return design, early
                 disputed, contract_notes, cases = (design, early), wire_conflict_note(wires), []
+                continue
+            # A stage 1 finding means the audit cannot even read the design, so no case could be checked against it.
+            broken = "\n".join(f"{f.code}: {f.message}" for f in early.findings if f.stage == 1)
+            if broken and spare:
+                round_number, spare = round_number - 1, spare - 1
+                contract_notes = broken[:1500]
+                if self.notify:
+                    self.notify(payload["session_id"], f"Sending the design back before writing cases. {broken}"[:900])
                 continue
             if mode == "GREENFIELD" and not repaired:
                 repaired = True
