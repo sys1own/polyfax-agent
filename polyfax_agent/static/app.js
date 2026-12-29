@@ -708,7 +708,7 @@
     state.planning = true;
     $("log-box").open = true;
     renderDeck();
-    const approve = $("approve-run");
+    const approve = document.querySelector("#approve-run");
     if (approve) approve.disabled = true;
     try {
       await planned(url, body);

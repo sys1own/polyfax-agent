@@ -50,7 +50,7 @@ class Recorder:
     def complete(self, payload):
         done = self.real.complete(payload)
         system, user = (m["content"] for m in payload["messages"])
-        mode = re.match(r"(?:MODE: )?(\w+)", user)
+        mode = re.search(r"^MODE: (\w+)", user, re.M) or re.match(r"(\w+)", user)  # ANALYSE has no MODE line
         name = re.search(r"^TARGET .*?(?:name|file)=([\w./-]+)", user, re.M)
         self.log.append({"system": system, "user": user, "reply": done.text, "model": payload["model"],
                          "mode": mode.group(1) if mode else "", "name": name.group(1) if name else "",

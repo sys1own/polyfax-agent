@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import threading
 from pathlib import Path
 
@@ -197,7 +198,7 @@ class Truncating(ScriptedTransport):
         self.mode, self.times = mode, times
 
     def complete(self, payload):
-        if self.times and payload["messages"][1]["content"].startswith(f"MODE: {self.mode}"):
+        if self.times and re.search(rf"^MODE: {self.mode}$", payload["messages"][1]["content"], re.M):
             self.times -= 1
             self.payloads.append(payload)
             self.seen.append((self.mode, "cut"))

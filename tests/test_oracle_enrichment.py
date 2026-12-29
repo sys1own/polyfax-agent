@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 
 import pytest
@@ -147,7 +148,7 @@ def _weak_run(tmp_path, compile_replies, enriched=None):
 
 def _users(transport, mode):
     return [p["messages"][1]["content"] for p in transport.payloads
-            if p["messages"][1]["content"].startswith(f"MODE: {mode}")]
+            if re.search(rf"^MODE: {mode}$", p["messages"][1]["content"], re.M)]
 
 
 def _resume(project, run_id, card=None, **override):
