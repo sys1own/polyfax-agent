@@ -105,6 +105,8 @@ Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 An "err" names a code from that unit's signature, spelled the same; a unit whose signature lists none is expected
 to answer "ok" every time, including when it refuses through a status field.
+Text that the unit parses into a number or an enum (an argv flag, a string field) is held to that type: where
+the spec says a flag is an integer, "4.5" is never expected to succeed.
 Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
 distinct "nok" cases is refused. Inputs match the input type
 and satisfy the preconditions. Every case of a unit has a different input. A unit is a pure function, so one
@@ -136,7 +138,8 @@ Add cases, from the contract alone, that pin its boundaries and branches down. R
 every comparison, threshold, clamp and returned literal of its spec and add the boundary triples, zero and
 extreme values, and branch-telling outputs that are not covered yet. Only add cases with inputs that no
 existing case uses; you cannot change or remove one, and the contract stays as it is. Never write an expected
-value that the spec does not imply.
+value that the spec does not imply. A case you add must hold for every correct implementation: recompute it from the spec, and keep
+each input within the types the spec parses it into (an integer flag never succeeds with "4.5").
 
 == MODE: TESTS ==
 For a brownfield patch, write acceptance tests that fail before the change and pass after it, with no network
