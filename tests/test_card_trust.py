@@ -590,6 +590,30 @@ def test_a_unit_that_refuses_nothing_is_given_a_rejection_the_approver_is_told_o
         assert said in added["statement"]
 
 
+class Frugal(Reviewer):
+    """A case drafter that writes only what a finding calls missing, unless told that nothing earlier is kept."""
+
+    def complete(self, payload):
+        user = payload["messages"][1]["content"]
+        if re.search(r"^MODE: CASES$", user, re.M) and f"has {len(SUMS)} and 0" in user and "still stands" not in user:
+            self.payloads.append(payload)
+            self.seen.append(("CASES", "planner"))
+            text = json.dumps(total_cases(refused=([-1], [3, -2])))
+            return Completion(text, 900, 0, len(text) // 3)
+        return super().complete(payload)
+
+
+def test_cases_dropped_with_the_old_contract_are_all_written_again(tmp_path):
+    # An unreadable signature takes the first round, as in the live run, so there is no round to spare.
+    garbled = total(" ! E_A | E_B")
+    transport = Frugal(total_truth, planner={
+        "CONTRACT": [garbled, total(), REFUSING],
+        "CASES": [total_cases(*SUMS), total_cases(*SUMS), total_cases(*SUMS, refused=([-1], [3, -2]))]})
+    card = service(tmp_path, transport).draft("Add up a batch of amounts.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    assert card.oracle_preview["total"]["ok"] == len(SUMS) and card.oracle_preview["total"]["nok"] == 2
+
+
 def test_a_redraft_that_returns_no_cases_keeps_the_ones_already_written(tmp_path):
     # The planner keeps the contract, and then has nothing to add to the cases.
     transport = Reviewer(total_truth, planner={"CONTRACT": total(), "CASES": [total_cases(*SUMS), {"cases": []}]})

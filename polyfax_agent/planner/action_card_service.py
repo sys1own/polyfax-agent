@@ -436,6 +436,16 @@ def _not_replaced(cases: list[dict], drawn: list[dict], names: list[str]) -> lis
     return [c for c in cases if c["unit"] not in replaced]
 
 
+def _redraw_notes(notes: str, names: list[str], standing: set[str]) -> str:
+    """The findings as the case drafter hears them. A unit whose earlier cases were all dropped with its contract
+    must be told so: a finding such as "has 4 and 0" otherwise reads as a request for the missing half alone."""
+    bare = [n for n in names if n not in standing]
+    if not notes or not bare:
+        return notes
+    return (f"{notes}\nNone of the earlier cases of {', '.join(bare)} still stands: whatever is said above, give each "
+            "a full set, both ok and nok.")
+
+
 def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dict]:
     """A redraft that writes the same input again gets the approver's answer for it, not the model's."""
     by_key = {_case_key(c): c for c in corrections}
@@ -666,11 +676,12 @@ class PlannerService:
                     cases = add_cases(every, more)[len(supplied_cases):]
                     redo = [n for n in redo if n not in thin]
                     if redo:
-                        drawn = self._cases(payload, design, redo, case_notes)
+                        drawn = self._cases(payload, design, redo, _redraw_notes(case_notes, redo, drawn_for))
                         cases = add_cases(_not_replaced(cases, drawn, redo), drawn)
                 elif not cases or redo:
                     names = redo or wanted
-                    drawn = self._cases(payload, design, names, case_notes) if names else []
+                    told = _redraw_notes(case_notes, names, drawn_for)
+                    drawn = self._cases(payload, design, names, told) if names else []
                     cases = _not_replaced(cases, drawn, names) + drawn if names else []
             elif not supplied_tests:
                 reply = self._call(payload, "TESTS", {
