@@ -93,13 +93,17 @@ def unified_patch(run_dir: Path) -> bytes:
         return done.stdout
 
 
+def _added_lines(patch: bytes) -> str:
+    # Git ends a line with "\n" only; splitting on U+2028 or a form feed would hide the rest of a line from the scan.
+    return "\n".join(line[1:] for line in patch.decode("utf-8", "replace").split("\n")
+                     if line.startswith("+") and not line.startswith("+++"))
+
+
 def export_patch(run_dir: Path, out_dir: Path) -> dict[str, object]:
     run_dir, out_dir = Path(run_dir), Path(out_dir)
     _require_certified(run_dir)
     patch = unified_patch(run_dir)
-    added = "\n".join(line[1:] for line in patch.decode("utf-8", "replace").splitlines()
-                      if line.startswith("+") and not line.startswith("+++"))
-    _scan({"changes.diff": added})
+    _scan({"changes.diff": _added_lines(patch)})
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "changes.diff"
     target.write_bytes(patch)

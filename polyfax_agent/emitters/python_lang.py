@@ -216,7 +216,8 @@ def bridge_module(ws: Workspace, commands: dict[str, list[str]]) -> str:
            '    line = json.dumps({"id": 0, "unit": unit, "input": to_wire(value)}) + "\\n"',
            "    done = subprocess.run(argv, input=line, capture_output=True, text=True)",
            "    if done.returncode == 254:", "        sys.exit(254)",
-           '    reply = json.loads(done.stdout.splitlines()[-1]) if done.stdout.strip() else {"crash": done.stderr[-200:]}',
+           '    lines = done.stdout.rstrip("\\r\\n").split("\\n")  # NDJSON: U+2028 and U+0085 are data',
+           '    reply = json.loads(lines[-1]) if done.stdout.strip() else {"crash": done.stderr[-200:]}',
            '    if "ok" in reply:', '        return reply["ok"]',
            '    if "err" in reply:', '        raise PolyError(reply["err"])',
            '    raise RuntimeError("bridge failure: " + json.dumps(reply)[:200])']

@@ -59,7 +59,6 @@ export function toWire(value__T_ANY__)__T_ANY__ {
 '''
 
 DISPATCH = '''// Generated NDJSON dispatcher. Do not edit.
-import * as readline from "node:readline";
 import { PolyError, SchemaViolation, SCHEMAS, check, toWire } from "./pfruntime.__EXT__";
 __IMPORTS__
 const UNITS__T_ANY__ = { __UNITS__ };
@@ -80,18 +79,27 @@ function handle(request__T_ANY__)__T_ANY__ {
   }
 }
 
-readline.createInterface({ input: process.stdin }).on("line", (line__T_STR__) => {
+function serve(line__T_STR__)__T_VOID__ {
   if (!line.trim()) return;
   const request = JSON.parse(line);
   const reply = handle(request);
   reply.id = request.id;
   process.stdout.write(JSON.stringify(reply) + "\\n");
+}
+
+// NDJSON ends a record with "\\n" only. `readline` may also split on U+2028 and U+2029, which JSON leaves raw.
+let pending = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk__T_STR__) => {
+  const lines = (pending + chunk).split("\\n");
+  pending = lines.pop() ?? "";
+  lines.forEach(serve);
 });
+process.stdin.on("end", () => serve(pending));
 '''
 
 AMBIENT = '''// Generated ambient declarations so `tsc --noEmit` needs no @types/node.
 declare const process: any;
-declare module "node:readline";
 declare module "node:child_process";
 '''
 
@@ -153,7 +161,8 @@ class NodeBackend:
                 "\n".join(head) + f"\n\n{self.signature(ws, unit)} {{\n{text}\n}}\n")
 
     def sentinel_body(self, unit: Unit) -> str:
-        return f"process.exit(254); // polyfax_sentinel:{unit.uid}"
+        # `process` is ambient `any`, so only the throw tells `tsc` that no value is missing here.
+        return f'process.exit(254); throw new Error("polyfax sentinel"); // polyfax_sentinel:{unit.uid}'
 
     def bridge_module(self, ws: Workspace, commands: dict[str, list[str]]) -> str:
         t = self.typed

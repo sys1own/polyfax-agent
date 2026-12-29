@@ -205,7 +205,7 @@ class Runner:
         stdin = "".join(json.dumps({"id": i, "unit": c["unit"], "input": c["input"]}) + "\n" for i, c in items)
         result = self.launch(BACKENDS[language].run_argv(), root, stdin=stdin, timeout=timeout)
         replies: dict[int, dict] = {}
-        for line in result.stdout.splitlines():
+        for line in result.stdout.split("\n"):  # NDJSON: a JSON string may hold U+2028 or U+0085 raw
             try:
                 reply = json.loads(line)
                 replies[int(reply.pop("id"))] = reply
