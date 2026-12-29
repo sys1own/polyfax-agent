@@ -470,6 +470,13 @@ def test_a_signature_spelled_without_the_unit_name_is_that_units_signature():
     assert design_from_reply(reply, "GREENFIELD", "t").units[0].signature.startswith("check_quota(QIn)")
 
 
+def test_a_list_field_written_as_a_json_list_is_read_as_one():
+    """Live, this one slip had the contract redrawn twice, and the compact retry left a requested unit out."""
+    reply = planner_replies()["CONTRACT"]
+    reply = {**reply, "types": {**reply["types"], "Argv": {"argv": ["string"], "rows": [["int"]]}}}
+    assert design_from_reply(reply, "GREENFIELD", "t").types["Argv"] == {"argv": "[string]", "rows": "[[int]]"}
+
+
 # ---- names ---------------------------------------------------------------------------------------------------
 
 def test_no_surface_still_calls_the_planner_by_its_old_model():

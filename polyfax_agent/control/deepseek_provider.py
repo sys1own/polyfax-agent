@@ -43,7 +43,8 @@ PLANNER_EFFORTS = ("low", "high", "max")
 PULSE_SECONDS = 10.0
 UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more concise."
 TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply again with one complete JSON "
-                  "object and be compact: keep text short and case inputs small, and give only the distinct cases "
+                  "object and be compact: keep every unit and requirement, keep text short and case inputs small, "
+                  "and give only the distinct cases "
                   "required, never a series that only steps one number.")
 # Every request is streamed, so the idle limit is between chunks, not for the whole reply. DeepSeek's keep-alive
 # comments reset it while a request is queued, hence the separate limit on one whole attempt.

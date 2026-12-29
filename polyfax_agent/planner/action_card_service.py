@@ -128,6 +128,17 @@ def _output_fields(types: Any, signature: Any) -> frozenset[str]:
     return frozenset(record) if isinstance(record, dict) else frozenset()
 
 
+def _spelled_types(types: Any) -> Any:
+    """A list field written as JSON ["string"] is the schema's "[string]"."""
+    def spelled(value: Any) -> Any:
+        return f"[{spelled(value[0])}]" if isinstance(value, list) and len(value) == 1 else value
+
+    if not isinstance(types, dict):
+        return types
+    return {name: {f: spelled(v) for f, v in fields.items()} if isinstance(fields, dict) else fields
+            for name, fields in types.items()}
+
+
 def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> BuildSpec:
     """Normalise a planner reply into the closed design schema. Unknown keys are dropped, types enforced."""
     def pick(item: Any, keys: tuple[str, ...]) -> dict[str, Any]:
@@ -168,7 +179,7 @@ def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> B
     try:
         return BuildSpec(
             title=str(reply.get("title") or request_title)[:120], mode=mode, summary=str(reply.get("summary", "")),
-            types=reply.get("types") or {}, units=tuple(units), wire_contracts=tuple(wires),
+            types=_spelled_types(reply.get("types") or {}), units=tuple(units), wire_contracts=tuple(wires),
             constraints=tuple(constraints),
             dependencies=tuple(pick(d, ("clause_id", "ecosystem", "package", "constraint", "source"))
                                for d in reply.get("dependencies") or []),
