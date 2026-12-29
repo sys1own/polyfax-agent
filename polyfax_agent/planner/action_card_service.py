@@ -24,6 +24,7 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import CardError, PreflightError, ProviderError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
+from polyfax_agent.toolchain.discovery import REQUIRED, inventory
 from polyfax_agent.verify_core import predicates
 
 MAX_DRAFT_ROUNDS = 3
@@ -123,6 +124,16 @@ def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0) -> 
                           "kind": raw["kind"], "input_jcs": canonical_jcs(raw["input"]),
                           "expect_jcs": canonical_jcs(raw["expect"]), "authority": "SPEC_DERIVED_PRE_IMPL"})
     return cases
+
+
+def host_languages() -> str:
+    """What this host can build and run, so the planner does not draft a design that stops at Cycle-0."""
+    blocked = inventory()["unavailable_languages"]
+    lines = ["available: " + ", ".join(sorted(set(REQUIRED) - set(blocked)))]
+    lines += [f"unavailable: {language} ({reason})" for language, reason in sorted(blocked.items())]
+    if blocked:
+        lines.append("Use an unavailable language only if the request explicitly names it.")
+    return "\n".join(lines)
 
 
 def assumptions_digest(design: BuildSpec) -> str:
@@ -234,7 +245,8 @@ class PlannerService:
         for _ in range(MAX_DRAFT_ROUNDS):
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
-                    "BUILD MODE": mode, "REQUEST": request, "WORKSPACE": workspace, REFERENCES: reference,
+                    "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
+                    "WORKSPACE": workspace, REFERENCES: reference,
                     "PREVIOUS DRAFT": self._contract_json(design) if design else "",
                     "PROBLEMS TO FIX": contract_notes})
                 try:

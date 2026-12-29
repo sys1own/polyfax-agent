@@ -18,7 +18,7 @@ from polyfax_agent.emitters.model import MAX_SAFE, Workspace, drop_nulls, violat
 from polyfax_agent.sandbox import z3_worker
 from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
 from polyfax_agent.schemas.design import BuildSpec
-from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.verify_core import predicates, schema_prover
 
@@ -160,6 +160,34 @@ def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> N
             outcome.fail(3, "CONFLICTING_DEPENDENCY_VERSIONS", str(exc))
 
 
+def _distinct_cases(name: str, found: list[dict[str, Any]],
+                    outcome: AuditOutcome) -> tuple[list[dict[str, Any]], list[str]]:
+    """A unit is a pure function, so one input has one answer. Returns (distinct cases, notes on exact repeats).
+
+    Two answers for one input can never both pass, so they block. An exact repeat proves nothing new and is left
+    out of the counts."""
+    seen: dict[str, tuple[str, str, str]] = {}
+    distinct: list[dict[str, Any]] = []
+    repeats: list[str] = []
+    for case in found:
+        try:
+            given, answer = canonical_jcs(drop_nulls(case["input"])), canonical_jcs(drop_nulls(case["expect"]))
+        except IntegrityError as exc:
+            outcome.fail(4, "VACUOUS_ORACLE", f"{name}/{case['case_id']}: not canonical JSON: {exc}")
+            continue
+        first = seen.get(given)
+        if first is None:
+            seen[given] = (case["case_id"], case["kind"], answer)
+            distinct.append(case)
+        elif first[1:] != (case["kind"], answer):
+            outcome.fail(4, "CONFLICTING_ORACLE_CASE",
+                         f"{name}: cases {first[0]} and {case['case_id']} give the input {given[:160]} different "
+                         f"answers ({first[1]} {first[2][:120]} against {case['kind']} {answer[:120]})")
+        else:
+            repeats.append(f"{case['case_id']} repeats {first[0]}")
+    return distinct, repeats
+
+
 def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
     by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
     try:
@@ -185,8 +213,9 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
             if "output" not in text:
                 outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postcondition ignores output: {text}")
         found = by_unit[name]
-        ok = [c for c in found if c["kind"] == "ok"]
-        nok = [c for c in found if c["kind"] == "nok"]
+        distinct, repeats = _distinct_cases(name, found, outcome)
+        ok = [c for c in distinct if c["kind"] == "ok"]
+        nok = [c for c in distinct if c["kind"] == "nok"]
         for case in found:
             label = f"{name}/{case['case_id']}"
             problems = violations(case["input"], workspace.schema(unit.in_type))
@@ -212,13 +241,17 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
         if unit.lane != "LLM_BLU_NARROW":
             continue
         if len(ok) < 2 or len(nok) < 2:
+            if repeats:
+                outcome.fail(4, "DUPLICATE_ORACLE_CASE",
+                             f"{name}: repeated cases are not counted: {', '.join(repeats[:4])}")
             code = "NO_REJECTION_SCENARIO" if len(nok) < 2 else "VACUOUS_ORACLE"
-            outcome.fail(4, code, f"{name}: needs at least 2 ok and 2 nok cases, has {len(ok)} and {len(nok)}")
+            outcome.fail(4, code, f"{name}: needs at least 2 distinct ok and 2 distinct nok cases, "
+                                  f"has {len(ok)} and {len(nok)}")
             continue
-        answers = {canonical_jcs(c["expect"]) for c in found}
+        answers = {canonical_jcs(c["expect"]) for c in distinct}
         if len(answers) < 2:
             outcome.fail(4, "STUB_PASSES_ORACLE", f"{name}: a constant stub would pass every case")
-        samples = [c for c in found if "ok" in c["expect"]]
+        samples = [c for c in distinct if "ok" in c["expect"]]
         if spec.postconditions and samples and all(
                 all(predicates.evaluate(p, c["input"], m) for p in spec.postconditions)
                 for c in samples for m in _output_mutants(c["expect"]["ok"])):

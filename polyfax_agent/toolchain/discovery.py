@@ -6,11 +6,12 @@ import importlib.util
 import os
 import shutil
 import subprocess
+import tempfile
 from functools import cache
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.sandbox.runner import detect_backend, detect_rustup_home
+from polyfax_agent.sandbox.runner import build_scrubbed_env, detect_backend, detect_rustup_home
 from polyfax_agent.schemas.errors import ToolchainFault
 from polyfax_agent.storage.sealing import Tag, seal_jcs
 
@@ -29,6 +30,11 @@ REQUIRED = {
     "rust": ("cargo", "rustc"), "python": ("python3",), "typescript": ("node",), "javascript": ("node",),
     "cpp20": ("g++",), "go": ("go",),
 }
+# Minimum versions that a binary on PATH does not prove by itself.
+REQUIREMENT_NOTES = {"typescript": "Node >= 22.6 (--experimental-strip-types)"}
+TYPE_STRIPPING_PROBE = ("--experimental-strip-types", "-e", "const x: number = 1;")
+TYPE_STRIPPING_HINT = "Node >= 22.6 required for --experimental-strip-types"
+PROBE_TIMEOUT_SECONDS = 5
 
 
 def upstream_binary(name: str) -> str | None:
@@ -49,6 +55,29 @@ def _version(path: str, name: str) -> str:
     return text[0][:120] if text else "unknown"
 
 
+def _strips_types(node: str) -> bool:
+    """Run one typed statement the way generated TypeScript is run: type stripping, scrubbed environment."""
+    with tempfile.TemporaryDirectory(prefix="polyfax_probe_") as home:
+        try:
+            done = subprocess.run([node, *TYPE_STRIPPING_PROBE], cwd=home, env=build_scrubbed_env(Path(home)),
+                                  capture_output=True, timeout=PROBE_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return done.returncode == 0
+
+
+def language_blocker(language: str) -> tuple[str, str] | None:
+    """(binary, reason) when this host cannot build and run a language, else None."""
+    for binary in REQUIRED[language]:
+        if not shutil.which(binary):
+            return binary, f"{language} requires {binary}"
+    if language == "typescript":
+        node = shutil.which("node")
+        if not _strips_types(node):
+            return "node", f"typescript is unavailable: {TYPE_STRIPPING_HINT} (found {_version(node, 'node')})"
+    return None
+
+
 @cache
 def _discover() -> dict[str, Any]:
     tools = {name: _version(path, name) for name in BINARIES if (path := shutil.which(name))}
@@ -58,9 +87,11 @@ def _discover() -> dict[str, Any]:
             tools[name] = _version(path, name)
     modules = [m for m in PY_MODULES if importlib.util.find_spec(m) is not None]
     backend, network = detect_backend()
+    blocked = {language: found[1] for language in sorted(REQUIRED) if (found := language_blocker(language))}
     return {
         "schema_version": "polyfax.toolchain.v1",
         "tools": tools,
+        "unavailable_languages": blocked,
         "python_modules": modules,
         "sandbox_backend": backend,
         "network_isolation": network,
@@ -76,8 +107,8 @@ def inventory() -> dict[str, Any]:
 
 
 def require_languages(languages: tuple[str, ...]) -> None:
-    """Cycle-0 preflight: every tool a target language needs must exist (exit 7 otherwise)."""
+    """Cycle-0 preflight: every tool a target language needs must exist and work (exit 7 otherwise)."""
     for language in languages:
-        for binary in REQUIRED[language]:
-            if not shutil.which(binary):
-                raise ToolchainFault(f"{language} requires {binary}", "MISSING_BINARY", (binary,))
+        found = language_blocker(language)
+        if found:
+            raise ToolchainFault(found[1], "MISSING_BINARY", (found[0],))

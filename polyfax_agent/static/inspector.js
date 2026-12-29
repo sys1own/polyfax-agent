@@ -314,6 +314,10 @@
     const caps = state.ctx.capabilities();
     if (!caps) return;
     const chain = caps.toolchain;
+    host.append(table(["Language", "Status", "Needs"], Object.entries(caps.languages).map(([name, info]) => [
+      name,
+      el("span", `badge ${info.available ? "ok" : "bad"}`, info.available ? "available" : "unavailable"),
+      info.reason || info.requirement || info.requires.join(", ")])));
     host.append(table(["Tool", "Version"], Object.entries(chain.tools).map(([name, version]) => [name, el("span", "mono", version)])));
     host.append(el("p", "muted", `Python modules: ${chain.python_modules.join(", ")}. Sandbox ${chain.sandbox_backend}, network ${chain.network_isolation}. Kani ${chain.kani_available ? "available" : "not available"}. Inventory digest ${F.digest(chain.digest_0x18)}.`));
     host.append(el("p", "mono muted", `FROZEN_CORE.lock 0x19 ${caps.frozen_core_root_0x19}`));

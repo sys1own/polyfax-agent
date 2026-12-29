@@ -10,6 +10,7 @@ write no case that depends on it.
 == CAPABILITIES ==
 Languages: rust, python, typescript, javascript, cpp20, go. Greenfield builds may mix them; a unit may call a
 listed callee in another language (JSON over a generated bridge). Brownfield patches: rust and python only.
+Pick languages from the HOST LANGUAGES "available" list; use another only when the request names it.
 No network access, no third-party packages except what a repository already vendors.
 Deterministic emitters (no model writes the body), set "emitter_kind" and "emitter_spec":
   NUMERICAL_MATH_KERNEL: {"numeric":"int"|"float","outputs":{field: expr}} where expr is {"var":f},
@@ -71,8 +72,10 @@ requirement to make the specification satisfiable.
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
-Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Inputs match the input type
+Give every unit at least 3 "ok" and 3 "nok" cases (nok: an error or a refusal). Fewer than 2 distinct "ok" or 2
+distinct "nok" cases is refused. Inputs match the input type
 and satisfy the preconditions. Include each limit exactly, one below and one above, and empty collections.
+Every case of a unit has a different input. A unit is a pure function, so one input has exactly one answer.
 Compute every expected output carefully from the spec, step by step, before writing it: a wrong case rejects
 correct code.
 

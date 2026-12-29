@@ -59,7 +59,7 @@ Each unit is produced by the cheapest reliable route:
 
 ### Oracles the code cannot grade for itself
 
-- **Locked cases.** In a new build, every model-written unit needs at least two accepting and two rejecting cases, fixed before code is written. Cases you supply are marked as yours.
+- **Locked cases.** In a new build, every model-written unit needs at least two accepting and two rejecting cases, fixed before code is written. Cases you supply are marked as yours. A unit is a pure function, so two cases that give one input different answers block the audit, and a repeated case is not counted twice.
 - **Hidden checks.** Cases passed with `--hidden-cases` stay on the host and are never placed in a prompt.
 - **Mutation audit.** Small faults are planted in each body; the locked cases must catch them. The score is the share of viable mutants caught by the contract, not by a crash. The threshold is 0.75, or 0.85 for security boundaries.
 - **Host fuzzer.** Seeded random inputs are checked against the types and postconditions.
@@ -140,6 +140,8 @@ Install the toolchains for the languages you build:
 | TypeScript, JavaScript | `node` 22.6 or newer (`tsc` is used to type-check TypeScript when present) |
 | C++20 | `g++` |
 | Go | `go` |
+
+Because a `node` on `PATH` does not show that it can run TypeScript, Polyfax runs one typed statement through `node --experimental-strip-types`. If that fails, `polyfax capabilities` and the workspace list TypeScript as unavailable, the planner is told so, and a TypeScript build stops at cycle 0 with exit 7.
 
 ### Model access
 

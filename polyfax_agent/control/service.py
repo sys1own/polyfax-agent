@@ -26,7 +26,7 @@ from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.storage.state_db import StateDB
-from polyfax_agent.toolchain.discovery import REQUIRED, inventory
+from polyfax_agent.toolchain.discovery import REQUIRED, REQUIREMENT_NOTES, inventory
 from polyfax_agent.verify_core import frozen
 
 
@@ -127,9 +127,16 @@ def replay(run_dir: Path) -> dict[str, Any]:
 
 def capabilities() -> dict[str, Any]:
     found = inventory()
+    blocked = found["unavailable_languages"]
+    languages = {}
+    for name in sorted(BACKENDS):
+        languages[name] = {"available": name not in blocked, "requires": list(REQUIRED[name])}
+        if name in REQUIREMENT_NOTES:
+            languages[name]["requirement"] = REQUIREMENT_NOTES[name]
+        if name in blocked:
+            languages[name]["reason"] = blocked[name]
     return {
-        "languages": {name: {"available": all(shutil.which(b) for b in REQUIRED[name]),
-                             "requires": list(REQUIRED[name])} for name in sorted(BACKENDS)},
+        "languages": languages,
         "brownfield_languages": ["python", "rust"],
         "deterministic_emitters": list(logic.IMPLEMENTED),
         "toolchain": found,
