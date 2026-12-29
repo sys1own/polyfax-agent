@@ -23,6 +23,7 @@ from polyfax_agent.control.deepseek_provider import Provider, Transport, estimat
 from polyfax_agent.governance.budget import PLANNER_DAILY_USD, BudgetGovernor, Pricing
 from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import PlannerService, assumption_ids
+from polyfax_agent.planner.context_vault import ContextVault
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
@@ -100,6 +101,9 @@ class PlanService:
 
     # ---- workspace context ------------------------------------------------------------------------------
 
+    def vault(self, project_id: str) -> ContextVault:
+        return ContextVault(self.store.project(project_id).home)
+
     def _upload_dir(self, project_id: str) -> Path:
         return self.store.project(project_id).home / "planner_store" / "uploads"
 
@@ -149,7 +153,8 @@ class PlanService:
                      for p in paths]
         meta = self.store.meta(project_id)
         return {"files": items, "tokens_used": used, "token_budget": workspace_context.POOL_TOKENS,
-                "repo": meta.get("repo"), "repo_report": meta.get("repo_report")}
+                "repo": meta.get("repo"), "repo_report": meta.get("repo_report"),
+                "vault": self.vault(project_id).summary()}
 
     def attach_repo(self, project_id: str, path: str) -> dict[str, Any]:
         """Scan a local repository for a brownfield patch: topology and the cone a request would touch."""
@@ -190,6 +195,7 @@ class PlanService:
             waves.append(wave)
             placed.update(wave)
         return {"card": card.model_dump(mode="json"), "design": design.model_dump(mode="json"),
+                "planner_context": self.planner(project_id).reference_report(card.plan_session_id),
                 "shape": {"mode": design.mode, "languages": sorted({u.language for u in units}), "waves": waves,
                           "emitted": [u.name for u in units if u.emitter_kind],
                           "model_compiled": [u.name for u in units if not u.emitter_kind]}}
@@ -232,19 +238,21 @@ class PlanService:
                 previous = planner.card(session_id)
                 refine = previous.card_state not in ("LOCKED_DISPATCHED", "INFEASIBLE") \
                     and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct
+            reference, used = self.vault(project_id).references()
             self._say(project_id, "user", session_id or "", {
                 "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
-                "direct": direct})
+                "vault": used["vault_repos"], "direct": direct})
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
                 "text": "Planner request received; Flash is drafting the contract. Nothing is being built."})
             try:
                 if refine:
-                    card = planner.clarify(session_id, message)
+                    card = planner.clarify(session_id, message, reference=reference, reference_report=used)
                 else:
                     repo = meta.get("repo")
                     card = planner.draft(
                         message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_FLASH_PLANNER",
-                        files=self._uploads(project_id), repo=Path(repo) if repo else None)
+                        files=self._uploads(project_id), repo=Path(repo) if repo else None,
+                        reference=reference, reference_report=used)
             except Exception as exc:
                 self.broker.publish(project_id, session_id or "plan", "plan_failed",
                                     {"text": f"Planning stopped: {exc}"[:600]})

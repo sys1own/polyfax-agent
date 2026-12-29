@@ -24,6 +24,8 @@ from polyfax_agent.verify_core import leak_scanner
 
 POOL_TOKENS = 6800
 INPUT_CAP_TOKENS = 12000
+# Vaulted repository maps are reference material with a pool of their own, on top of the input cap above.
+VAULT_POOL_TOKENS = 24_000
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_REPO_FILES = 400
 _SPEC_CAP, _CODE_CAP = 2400, 1400
@@ -224,3 +226,31 @@ def pack(artifacts: list[Artifact], budget: int = POOL_TOKENS) -> tuple[str, dic
     text = "".join(f"### {item.name} ({selected[item.name]})\n{dict(item.choices)[selected[item.name]]}\n"
                    for item in artifacts if item.name in selected)
     return text, selected
+
+
+def pack_references(maps: list[tuple[str, str]], budget: int = VAULT_POOL_TOKENS) -> str:
+    """Share one token pool between repository maps.
+
+    Short maps are kept whole and leave their spare room to the longer ones; a longer map is cut at a line
+    boundary from the end, where the bundler puts its least important modules. Deterministic for a given input.
+    """
+    if not maps:
+        return ""
+    headers = [f"### repository map: {name}\n" for name, _ in maps]
+    remaining, share = budget - sum(estimate_tokens(h) + 2 for h in headers), {}
+    by_size = sorted(range(len(maps)), key=lambda i: (estimate_tokens(maps[i][1]), maps[i][0]))
+    for position, index in enumerate(by_size):
+        share[index] = min(estimate_tokens(maps[index][1]), remaining // (len(maps) - position))
+        remaining -= share[index]
+    blocks = []
+    for index, (_, text) in enumerate(maps):
+        if estimate_tokens(text) > share[index]:
+            kept, size = [], 0
+            for line in text.splitlines(keepends=True):
+                size += len(line.encode())
+                if size > int(share[index] * 3.5) - 80:
+                    break
+                kept.append(line)
+            text = "".join(kept) + "[map cut here to fit the planner's reference pool]\n"
+        blocks.append(headers[index] + text.strip())
+    return "\n\n".join(blocks)

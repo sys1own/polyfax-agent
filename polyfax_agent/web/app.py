@@ -29,6 +29,7 @@ from polyfax_agent.schemas.errors import (
     ProviderError,
     SecurityError,
     ToolchainFault,
+    VaultError,
 )
 from polyfax_agent.service import sse_v2
 from polyfax_agent.service.errors import ServiceError
@@ -101,6 +102,19 @@ class RunBody(_Body):
     resume_run_id: str | None = None
 
 
+class VaultBundleBody(_Body):
+    repo_url: str
+    branch: str | None = None
+    preset: str = "auto"
+    project_id: str | None = None
+    session_id: str | None = None
+
+
+class VaultToggleBody(_Body):
+    project_id: str
+    active_in_planner: bool
+
+
 class HaltBody(_Body):
     action: str
 
@@ -110,7 +124,7 @@ class ExportBody(_Body):
 
 
 def _status(exc: PolyfaxError) -> int:
-    if isinstance(exc, (CardError, ServiceError)):
+    if isinstance(exc, (CardError, ServiceError, VaultError)):
         return exc.http_status
     if isinstance(exc, (IntegrityError, SecurityError)):
         return 422
@@ -173,7 +187,7 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.exception_handler(PolyfaxError)
     async def refused(_: Request, exc: PolyfaxError):
-        return _problem(_status(exc), type(exc).__name__, str(exc)[:1200])
+        return _problem(_status(exc), getattr(exc, "code", type(exc).__name__), str(exc)[:1200])
 
     @app.exception_handler(RequestValidationError)
     async def malformed(_: Request, exc: RequestValidationError):
@@ -242,6 +256,29 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     @app.post("/api/v1/projects/{project_id}/repo")
     def attach_repo(project_id: str, body: RepoBody):
         return studio.plans.attach_repo(project_id, body.path.strip())
+
+    # ---- context vault (declared before the plan-session routes, which would otherwise claim "vault") ----
+
+    @app.get("/api/v1/plan/vault")
+    def vault_list(project_id: str):
+        return studio.vault.listing(project_id)
+
+    @app.post("/api/v1/plan/vault/bundle-github")
+    def vault_bundle(body: VaultBundleBody):
+        return studio.vault.bundle(body.repo_url, branch=body.branch, preset=body.preset,
+                                   project_id=body.project_id, session_id=body.session_id)
+
+    @app.get("/api/v1/plan/vault/{vault_id}")
+    def vault_read(vault_id: str, project_id: str):
+        return studio.vault.read(project_id, vault_id)
+
+    @app.patch("/api/v1/plan/vault/{vault_id}")
+    def vault_toggle(vault_id: str, body: VaultToggleBody):
+        return studio.vault.set_active(body.project_id, vault_id, body.active_in_planner)
+
+    @app.delete("/api/v1/plan/vault/{vault_id}")
+    def vault_remove(vault_id: str, project_id: str):
+        return studio.vault.remove(project_id, vault_id)
 
     # ---- planning (never builds) ------------------------------------------------------------------------
 

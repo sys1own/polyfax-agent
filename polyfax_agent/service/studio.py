@@ -14,6 +14,7 @@ from polyfax_agent.service.project_service import GATES, ProjectStore
 from polyfax_agent.service.run_manager import RunManager
 from polyfax_agent.service.sse_v2 import EventBroker
 from polyfax_agent.service.terminal_service import TerminalManager
+from polyfax_agent.service.vault_service import VaultService
 
 DEFAULT_RUN_USD = 0.50
 MAX_RUN_USD = 2.00
@@ -33,6 +34,7 @@ class Studio:
         self.plans = PlanService(self.store, self.broker, pricing=self.pricing, transport=transport)
         self.runs = RunManager(self.store, self.broker, self.plans, pricing=self.pricing, transport=transport,
                                max_run_usd=self.max_run_usd)
+        self.vault = VaultService(self.store, self.broker, self.plans)
         self.terminals = TerminalManager(self.store.root)
 
     def capabilities(self) -> dict[str, Any]:
@@ -43,6 +45,7 @@ class Studio:
             "python": found["languages"]["python"]["available"],
             "z3": "z3" in toolchain["python_modules"],
             "context_builder": "context-builder" in toolchain["tools"],
+            "context_bundler": "context-bundler" in toolchain["tools"],
         }
         has_key = bool(os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("DEEPSEEK_API"))
         return {**found, "ready": ready, "provider": {

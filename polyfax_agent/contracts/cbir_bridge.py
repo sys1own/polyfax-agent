@@ -113,6 +113,22 @@ class CbirBridge:
             raise PreflightError(f"context-bundler bundle failed: {done.result.stderr[-400:]}")
         return json.loads(done.result.stdout)
 
+    def inspect(self, repo: Path, cache: Path) -> dict[str, Any]:
+        """Topology counts for a repository; an empty dict when the bundler cannot report them."""
+        done = self._run("bundler", ["inspect", str(repo), "--json", "--cache-dir", str(cache)], repo, 120.0)
+        try:
+            return json.loads(done.result.stdout) if done.ok else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def bundle_markdown(self, repo: Path, budget: int, out: Path, cache: Path) -> str:
+        """Write the deterministic context map to `out`. Returns the bundler's one-line report."""
+        done = self._run("bundler", ["bundle", str(repo), "--no-llm", "--budget", str(budget), "--format", "md",
+                                     "--out", str(out), "--cache-dir", str(cache), "--no-incremental"], repo, 120.0)
+        if not done.ok or not out.is_file():
+            raise PreflightError(f"context-bundler bundle failed: {done.result.stderr[-400:]}")
+        return done.result.stderr
+
     def heal(self, ir: Path) -> UpstreamResult:
         return self._run("builder", ["heal", "--json", str(ir)], ir.parent)
 

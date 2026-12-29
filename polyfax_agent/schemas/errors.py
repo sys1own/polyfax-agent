@@ -44,3 +44,12 @@ class BudgetExhausted(PolyfaxError):
 
 class ProviderError(PolyfaxError):
     exit_code = PolyfaxExitCode.PREFLIGHT_OR_INTERNAL_ERROR
+
+
+class VaultError(PreflightError):
+    """A Context Vault refusal: a stable code and the HTTP status a web layer must answer with."""
+
+    def __init__(self, http_status: int, code: str, message: str):
+        super().__init__(message)
+        self.http_status = http_status
+        self.code = code
