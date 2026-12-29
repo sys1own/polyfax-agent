@@ -418,7 +418,7 @@ def bridge_module(ws: Workspace, commands: dict[str, list[str]]) -> str:
             "    child.stdin.take().expect(\"stdin\").write_all(line.as_bytes()).expect(\"bridge write\");",
             "    let done = child.wait_with_output().expect(\"bridge wait\");",
             "    if done.status.code() == Some(254) { std::process::exit(254); }",
-            "    let text = String::from_utf8_lossy(&done.stdout);",
+            "    let text = String::from_utf8(done.stdout).expect(\"bridge reply is not UTF-8\");",
             "    let Ok(Value::Obj(reply)) = parse(text.lines().last().unwrap_or(\"\")) else { panic!(\"bridge reply\") };",
             "    if let Some(v) = reply.get(\"ok\") { return Ok(v.clone()); }",
             "    if let Some(Value::Str(code)) = reply.get(\"err\") {",

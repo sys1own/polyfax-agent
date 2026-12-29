@@ -206,6 +206,18 @@ class MutationReport:
 
 
 OUTCOMES = ("contract_kill", "crash_kill", "survived", "unviable", "equivalent")
+# Appended to a mutant in `survivors` that a case noticed only because the program died: no contract caught it.
+CRASH_ONLY = " (crash-only, not counted)"
+
+
+def survivor_report(survivors: tuple[str, ...], limit: int = 8) -> str:
+    """Mutants no case noticed, and mutants noticed only by a crash, named apart."""
+    shown = survivors[:limit]
+    alive = [s for s in shown if not s.endswith(CRASH_ONLY)]
+    crashed = [s.removesuffix(CRASH_ONLY) for s in shown if s.endswith(CRASH_ONLY)]
+    parts = [f"survivors: {'; '.join(alive)}"] if alive else []
+    parts += [f"crash-only, not counted: {'; '.join(crashed)}"] if crashed else []
+    return "; ".join(parts)
 
 
 def audit(language: str, body: str, errors: tuple[str, ...], spr: float,
@@ -224,7 +236,7 @@ def audit(language: str, body: str, errors: tuple[str, ...], spr: float,
     return MutationReport(
         BACKEND, len(mutants), kills, outcomes.count("crash_kill"), unviable, spr, ms,
         None if ms is None else round(ms * spr, 6), required,
-        tuple(f"{m.mutant_id} {m.operator_class} {m.description}" for m, o in zip(mutants, outcomes, strict=True)
-              if o in ("survived", "crash_kill")),
+        tuple(f"{m.mutant_id} {m.operator_class} {m.description}{CRASH_ONLY if o == 'crash_kill' else ''}"
+              for m, o in zip(mutants, outcomes, strict=True) if o in ("survived", "crash_kill")),
         equivalent,
     )

@@ -82,6 +82,7 @@ from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain import discovery
 from polyfax_agent.toolchain.discovery import REQUIRED
 from polyfax_agent.verify_core import predicates
+from polyfax_agent.verify_core.mutation_audit import CRASH_ONLY
 
 MAX_DRAFT_ROUNDS = 3
 MAX_SHAPE_REPAIRS = 2  # a design the audit cannot read goes back this often without using up a drafting round
@@ -410,7 +411,7 @@ def survivor_summary(survivors: tuple[str, ...] | list[str]) -> str:
     never sees."""
     swaps: dict[str, dict[str, int]] = {}
     for survivor in survivors:
-        found = re.match(r"\s*\S+\s+([A-Z_]+)(?:\s+line\s+\d+)?\s*:?\s*(.*)", survivor)
+        found = re.match(r"\s*\S+\s+([A-Z_]+)(?:\s+line\s+\d+)?\s*:?\s*(.*)", survivor.removesuffix(CRASH_ONLY))
         kind, swap = (found.group(1), found.group(2)) if found else ("OTHER", "")
         counts = swaps.setdefault(kind, {})
         swap = swap if re.fullmatch(f"{_TOKEN} -> {_TOKEN}", swap) else ""

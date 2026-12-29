@@ -225,18 +225,3 @@ def drop_nulls(value: Any) -> Any:
     if isinstance(value, list):
         return [drop_nulls(v) for v in value]
     return value
-
-
-def values_equal(a: Any, b: Any, tolerance: float = 1e-11) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return type(a) is type(b) and a == b
-    if isinstance(a, float) or isinstance(b, float):
-        return isinstance(a, (int, float)) and isinstance(b, (int, float)) and \
-            math.isfinite(a) and math.isfinite(b) and \
-            abs(a - b) <= tolerance * max(1.0, abs(a), abs(b))
-    if isinstance(a, dict):
-        return isinstance(b, dict) and a.keys() == b.keys() and all(values_equal(a[k], b[k], tolerance) for k in a)
-    if isinstance(a, list):
-        return isinstance(b, list) and len(a) == len(b) and \
-            all(values_equal(x, y, tolerance) for x, y in zip(a, b, strict=True))
-    return type(a) is type(b) and a == b

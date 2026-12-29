@@ -3,15 +3,16 @@
   "files": {
     "verify_core/__init__.py": "6b28a43efdefce293e0112b9e2d07280394f91e199b0739d5ccafece596d3a70",
     "verify_core/ast_guard.py": "bb69bd6b3afc5ff9cb3c09beeb9e93fdcfc87df7039837a9fcd94785734e63ac",
+    "verify_core/compare.py": "c99f7c2aa135f7f9334a51bf45011236bcde5a2b1c8e8017ff6e150892208a4f",
     "verify_core/dq_router.py": "081e262947d1163df1bce2ff762976f23391fd6f9d6f8a43c2598aa9aa3052a7",
-    "verify_core/dual_falsifier.py": "53308047406efe0847b362f2a62fd4470f17a69d86eb0297cb57e1f03bb4cea5",
+    "verify_core/dual_falsifier.py": "af9841a6a32a743e1c8f76e9b4ae81afab30272a6330a29aa5aa89b4ff85b492",
     "verify_core/formal.py": "61db676a00c0678e1ec9903f94964e3c9f3259d653a9923c8bb1106bdec3409b",
     "verify_core/frozen.py": "5024c346485cdc5c27459a632aac159f64f13d1d2c94e2c5406bd63d33a41bde",
     "verify_core/gates.py": "4838408c809ce59b126570ec71e1f0d3a765c08ba216a3533839821ac82e5785",
     "verify_core/leak_scanner.py": "e1176545d955df87df9641bbcfe4a56e7e282b27c024272dde42ee3af7a030b2",
-    "verify_core/mutation_audit.py": "514a97dba69d24a57875d24a221ad891f1f49a2cc0bf5a51fda22ad9273f2a03",
+    "verify_core/mutation_audit.py": "27f44b3b3c86a926c018807a302fe0800730c6892bd153d8b6c49c4e7b81dd0e",
     "verify_core/predicates.py": "11cf58d95ef84cc51eee6538e182b9b7ea10bf3ddb19037345fe6c1fc65adccf",
     "verify_core/schema_prover.py": "93da48d18c079cf81ed0eb7997d0320a69bb450020951f1de6613dc48a22e2ac"
   },
-  "root_blake3": "3e19e0c2b1737d9648fa230e8bf5ce4118ed14b2fb06d51447e763f7d95feec8"
+  "root_blake3": "bdb08936f67358d978ff5696a992507781f5c8d42906988f4cb93fe74530cb99"
 }

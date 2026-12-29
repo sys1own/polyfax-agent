@@ -7,23 +7,30 @@ import shutil
 import subprocess
 
 import pytest
+from support import ScriptedTransport, body, case, run_build
 
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
+from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
 from polyfax_agent.emitters.router import BACKENDS, render_unit
 from polyfax_agent.export.packager import _added_lines
-from polyfax_agent.overlay.workspace import Runner, UnitCode, materialize
+from polyfax_agent.overlay.workspace import Runner, UnitCode, materialize, wire_reply
+from polyfax_agent.planner.action_card_service import survivor_summary
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec, OracleCase, UnitDesign
+from polyfax_agent.schemas.errors import PolyfaxExitCode
+from polyfax_agent.verify_core import dual_falsifier, mutation_audit
+from polyfax_agent.verify_core.compare import values_equal
 
 LANGUAGES = ("python", "rust", "cpp20", "go", "typescript", "javascript")
 NEEDS_ALL = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "python3", "g++", "go", "node")),
                                reason="needs cargo, python3, g++, go and node")
 
 
-def materialized(design: BuildSpec, root, bodies: dict[str, str] | None = None):
+def materialized(design: BuildSpec, root, bodies: dict[str, str | UnitCode] | None = None):
     """A built workspace: deterministic units are emitted, the others take the given body or else the sentinel."""
     workspace = workspace_from_design(design)
-    materialize(workspace, root / "tree", {name: UnitCode(body) for name, body in (bodies or {}).items()})
+    code = {name: b if isinstance(b, UnitCode) else UnitCode(b) for name, b in (bodies or {}).items()}
+    materialize(workspace, root / "tree", code)
     runner = Runner(Sandbox(root / "sandbox"))
     outcome = runner.build(workspace, root / "tree")
     assert outcome.ok, outcome
@@ -87,8 +94,8 @@ def test_line_separators_round_trip_in_every_language_and_through_the_python_bri
     workspace, runner, tree = separators
     units = [f"echo_{lang}" for lang in LANGUAGES] + [f"relay_{lang}" for lang in RELAYED]
     cases = [{"unit": unit, "input": {"text": text}} for unit in units for text in SEPARATORS]
-    for case, reply in zip(cases, runner.run_cases(workspace, tree, cases), strict=True):
-        assert reply == {"ok": case["input"]}, (case, reply)
+    for item, reply in zip(cases, runner.run_cases(workspace, tree, cases), strict=True):
+        assert reply == {"ok": item["input"]}, (item, reply)
 
 
 @NEEDS_ALL
@@ -106,3 +113,185 @@ def test_every_dispatcher_reads_raw_line_separators_as_data(separators):
 def test_the_patch_leak_scan_reads_past_a_line_separator():
     added = _added_lines("+++ b/x\n+safe\u2028hidden_after_separator\n-gone\n".encode())
     assert added == "safe\u2028hidden_after_separator"
+
+
+# -- DBX3-02: floats compare by relative error only --------------------------------------------------------------
+
+def test_tiny_floats_are_not_all_equal():
+    assert not values_equal(1e-20, 0.0)
+    assert not values_equal(-3e-12, 4e-12)
+    assert not values_equal(5e-13 * 2, 9e-300)
+    assert not values_equal({"y": [1e-20]}, {"y": [0.0]})
+    assert values_equal(1.0, 1.0 + 1e-13)
+    assert values_equal(1e-20, 1e-20 * (1 + 1e-13))
+    assert values_equal(1e-20, 0.0, abs_tol=1e-12)  # only when a caller asks for it
+
+
+def tiny_design(expected: list[tuple[float, float, float]]) -> BuildSpec:
+    spec = json.dumps({"numeric": "float", "outputs": {"y": {"op": "mul", "args": [{"var": "a"}, {"var": "b"}]}}})
+    unit = UnitDesign(name="tiny_mul", language="python", signature="tiny_mul(In) -> Out",
+                      emitter_kind="NUMERICAL_MATH_KERNEL", emitter_spec_jcs=spec)
+    cases = tuple(case("tiny_mul", i, "ok", {"a": a, "b": b}, {"ok": {"y": y}})
+                  for i, (a, b, y) in enumerate(expected))
+    return BuildSpec(title="tiny", types={"In": {"a": "float", "b": "float"}, "Out": {"y": "float"}},
+                     units=(unit,), cases=cases)
+
+
+@pytest.mark.parametrize("wrong", [(1e-20, 1.0, 0.0), (-3e-12, 1.0, 4e-12), (5e-13, 2.0, 9e-300)])
+def test_a_wrong_tiny_float_is_never_certified(tmp_path, wrong):
+    result = run_build(tmp_path, tiny_design([(2.0, 3.0, 6.0), wrong]))
+    assert result.exit_code != PolyfaxExitCode.BUILD_CERTIFIED and result.verdict != "BUILD_CERTIFIED"
+
+
+def test_a_right_tiny_float_is_certified(tmp_path):
+    result = run_build(tmp_path, tiny_design([(2.0, 3.0, 6.0), (1e-20, 1.0, 1e-20), (-3e-12, 1.0, -3e-12)]))
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result
+
+
+# -- DBX3-04: output that is not valid Unicode fails closed ------------------------------------------------------
+
+HEAD_CUTS = {  # the first byte or UTF-16 unit of a string: half a character for anything outside ASCII or the BMP
+    "cpp20": ('if (input.text.empty() || input.text[0] == \'!\') throw PolyError("E_EMPTY");\n'
+              "Msg out; out.text = input.text.substr(0, 1);\n"
+              "return out;"),
+    "go": 'if input.Text == "" || input.Text[0] == \'!\' {\n\tvar out Msg\n\treturn out, PolyError("E_EMPTY")\n}\n'
+          "return Msg{Text: input.Text[:1]}, nil",
+    "javascript": 'if (!input.text) throw new PolyError("E_EMPTY");\nreturn { text: input.text.slice(0, 1) };',
+    "typescript": 'if (!input.text) throw new PolyError("E_EMPTY");\nreturn { text: input.text.slice(0, 1) };',
+    "python": 'if not input.text:\n    raise PolyError("E_EMPTY")\nreturn Msg(text=chr(0xD800))',
+}
+
+
+def head_unit(language: str) -> UnitDesign:
+    return UnitDesign(name=f"head_{language}", language=language, signature=f"head_{language}(Msg) -> Msg ! E_EMPTY")
+
+
+@NEEDS_ALL
+def test_broken_text_is_a_schema_violation_not_a_different_answer(tmp_path):
+    design = BuildSpec(title="cuts", types={"Msg": {"text": "string"}},
+                       units=tuple(head_unit(name) for name in HEAD_CUTS), cases=(placeholder_case("head_go"),))
+    workspace, runner, tree = materialized(design, tmp_path, {f"head_{n}": b for n, b in HEAD_CUTS.items()})
+    cases = [{"unit": f"head_{n}", "input": {"text": "\U0001f680x"}} for n in HEAD_CUTS]
+    for item, reply in zip(cases, runner.run_cases(workspace, tree, cases), strict=True):
+        assert set(reply) == {"schema_violation"}, (item["unit"], reply)
+
+
+@pytest.mark.parametrize("language", ["cpp20", "go"])
+def test_a_unit_that_cuts_characters_apart_never_certifies(tmp_path, language):
+    if not shutil.which("g++" if language == "cpp20" else "go"):
+        pytest.skip("toolchain missing")
+    name = f"head_{language}"
+    cases = tuple(case(name, i, "ok" if "ok" in expect else "nok", {"text": text}, expect) for i, (text, expect) in
+                  enumerate([("", {"err": "E_EMPTY"}), ("!a", {"err": "E_EMPTY"}), ("abc", {"ok": {"text": "a"}}),
+                   ("xy", {"ok": {"text": "x"}})]))
+    design = BuildSpec(title="cut", types={"Msg": {"text": "string"}}, units=(head_unit(language),), cases=cases)
+    script = ScriptedTransport(compile={name: body(HEAD_CUTS[language])})
+    result = run_build(tmp_path, design, script)
+    assert result.exit_code != PolyfaxExitCode.BUILD_CERTIFIED, result
+    assert "not valid UTF-8" in result.message or "SCHEMA_VIOLATION" in result.message.upper(), result.message
+
+
+def test_the_harness_decodes_wire_replies_strictly():
+    assert wire_reply(b'{"id":1,"ok":{"t":"\xc3\xa9"}}') == (1, {"ok": {"t": "\u00e9"}})
+    assert set(wire_reply(b'{"id":1,"ok":{"t":"\xc8"}}')[1]) == {"schema_violation"}
+    assert set(wire_reply(b'{"id":1,"ok":{"t":"\\ud800"}}')[1]) == {"schema_violation"}
+    assert wire_reply(b'{"id":1,"ok":{"t":"\\ud83d\\ude80"}}') == (1, {"ok": {"t": "\U0001f680"}})
+    assert wire_reply(b"not json") is None and wire_reply(b"[1]") is None
+
+
+# -- DBX3-04: units that share one contract are compared ---------------------------------------------------------
+
+ABS_SPEC = "If n is 0 or 13 fail with E_ZERO. Otherwise v is the absolute value of n."
+ABS_RIGHT = {"rust": 'if input.n == 0 || input.n == 13 { return Err("E_ZERO"); }\nOk(Out { v: input.n.abs() })',
+             "python": 'if input.n in (0, 13):\n    raise PolyError("E_ZERO")\nreturn Out(v=abs(input.n))'}
+ABS_WRONG_PY = 'if input.n in (0, 13):\n    raise PolyError("E_ZERO")\nreturn Out(v=input.n)'  # wrong below zero only
+
+
+def abs_design(spec_b: str = ABS_SPEC) -> BuildSpec:
+    units, cases = [], []
+    for name, language, spec in (("a_abs", "rust", ABS_SPEC), ("b_abs", "python", spec_b)):
+        units.append(UnitDesign(name=name, language=language, signature=f"{name}(In) -> Out ! E_ZERO", spec=spec))
+        cases += [case(name, i, kind, {"n": n}, expect) for i, (kind, n, expect) in enumerate(
+            [("nok", 0, {"err": "E_ZERO"}), ("nok", 13, {"err": "E_ZERO"}), ("ok", 5, {"ok": {"v": 5}}),
+             ("ok", 7, {"ok": {"v": 7}}), ("ok", 12, {"ok": {"v": 12}}), ("ok", 14, {"ok": {"v": 14}})])]
+    return BuildSpec(title="siblings", types={"In": {"n": "int"}, "Out": {"v": "int"}}, units=tuple(units),
+                     cases=tuple(cases))
+
+
+def test_siblings_that_disagree_refuse_the_build(tmp_path):
+    script = ScriptedTransport(compile={"a_abs": body(ABS_RIGHT["rust"]), "b_abs": body(ABS_WRONG_PY)})
+    result = run_build(tmp_path, abs_design(), script)
+    assert result.exit_code == PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, result
+    assert "SIBLING_DIVERGENCE" in result.message, result.message
+
+
+def test_a_sibling_disagreement_is_repaired_whichever_side_is_wrong(tmp_path):
+    # The unit asked first is the correct one, so it answers with the same body; the other side is asked next.
+    script = ScriptedTransport(compile={"a_abs": body(ABS_RIGHT["rust"]),
+                                        "b_abs": [body(ABS_WRONG_PY), body(ABS_RIGHT["python"])]})
+    result = run_build(tmp_path, abs_design(), script)
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result
+    asked = [key for mode, key in script.seen if mode == "COMPILE"]
+    assert asked.count("a_abs") == 2 and asked.count("b_abs") == 2, asked
+
+
+def test_units_with_different_contracts_are_not_compared(tmp_path):
+    script = ScriptedTransport(compile={"a_abs": body(ABS_RIGHT["rust"]), "b_abs": body(ABS_WRONG_PY)})
+    result = run_build(tmp_path, abs_design("If n is 0 or 13 fail with E_ZERO. Otherwise v is n itself."), script)
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result
+
+
+# -- DBX3-07: a string's length counts code points ---------------------------------------------------------------
+
+LIMITS = {
+    "python": 'if len(input.text) > 200:\n    raise PolyError("E_LONG")\nreturn input',
+    "rust": 'if input.text.chars().count() > 200 { return Err("E_LONG"); }\nOk(input)',
+    "cpp20": "std::size_t n = 0;\nfor (unsigned char b : input.text) n += (b & 0xC0) != 0x80;\n"
+             'if (n > 200) throw PolyError("E_LONG");\nreturn input;',
+    "go": UnitCode('if utf8.RuneCountInString(input.Text) > 200 {\n\tvar out Msg\n\treturn out, PolyError("E_LONG")\n}'
+                   "\nreturn input, nil", ("unicode/utf8",)),
+    "typescript": 'if ([...input.text].length > 200) throw new PolyError("E_LONG");\nreturn input;',
+    "javascript": 'if ([...input.text].length > 200) throw new PolyError("E_LONG");\nreturn input;',
+}
+
+
+@NEEDS_ALL
+def test_the_stated_length_idioms_count_an_emoji_once_in_every_language(tmp_path):
+    units = tuple(UnitDesign(name=f"limit_{n}", language=n, signature=f"limit_{n}(Msg) -> Msg ! E_LONG")
+                  for n in LIMITS)
+    design = BuildSpec(title="limits", types={"Msg": {"text": "string"}}, units=units,
+                       cases=(placeholder_case("limit_go"),))
+    workspace, runner, tree = materialized(design, tmp_path, {f"limit_{n}": b for n, b in LIMITS.items()})
+    cases = [{"unit": f"limit_{n}", "input": {"text": "\U0001f680" * size}} for n in LIMITS for size in (101, 200, 201)]
+    for item, reply in zip(cases, runner.run_cases(workspace, tree, cases), strict=True):
+        long = len(item["input"]["text"]) > 200
+        assert reply == ({"err": "E_LONG"} if long else {"ok": item["input"]}), (item["unit"], reply.keys())
+    for idiom in ("len(s)", "s.chars().count()", "[...s].length", "utf8.RuneCountInString(s)", "(b & 0xC0) != 0x80"):
+        assert idiom in POLYFAX_IMMUTABLE_COMPILER_PROTOCOL, idiom
+
+
+def test_the_fuzzer_pool_holds_astral_and_line_separator_strings():
+    for wanted in ("\U0001f680", "\U0001f680" * 4, "a\u2028b", "a\u2029b", "a\u0085b"):
+        assert wanted in dual_falsifier._STRINGS, wanted
+
+
+# -- DBX3-15: a mutant that only crashed is named apart from one no case noticed ---------------------------------
+
+def test_crash_only_mutants_are_told_apart_and_scored_as_before():
+    source = ('if input.n < 0:\n    raise PolyError("E_NEG")\nif input.n > 10:\n    return Out(v=10)\n'
+              "return Out(v=input.n + 1)")
+    outcomes: list[str] = []
+
+    def evaluate(mutants):
+        outcomes.extend(["crash_kill", "survived"] + ["contract_kill"] * (len(mutants) - 2))
+        return outcomes
+
+    report = mutation_audit.audit("python", source, ("E_NEG",), 1.0, evaluate)
+    assert report.total > 2 and report.crash_only_kills == 1
+    assert report.eff_ms == round((report.total - 2) / report.total, 6)
+    assert [s.endswith(mutation_audit.CRASH_ONLY) for s in report.survivors] == [True, False]
+    text = mutation_audit.survivor_report(report.survivors)
+    assert text.startswith("survivors: ") and "; crash-only, not counted: " in text
+    assert report.survivors[0].split()[0] in text.split("crash-only, not counted: ")[1]
+    plain = survivor_summary([s.removesuffix(mutation_audit.CRASH_ONLY) for s in report.survivors])
+    assert survivor_summary(report.survivors) == plain

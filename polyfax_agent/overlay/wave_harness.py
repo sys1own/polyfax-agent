@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, values_equal
+from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.workspace import (
     Runner,
@@ -29,8 +29,9 @@ from polyfax_agent.overlay.workspace import (
 from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
 from polyfax_agent.schemas.control_contracts import DualFalsifierWitness
 from polyfax_agent.schemas.design import BuildSpec
-from polyfax_agent.storage.sealing import Tag, seal_bytes, seal_jcs
+from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_bytes, seal_jcs
 from polyfax_agent.verify_core import ast_guard, dq_router, dual_falsifier, leak_scanner, mutation_audit, predicates
+from polyfax_agent.verify_core.compare import values_equal
 from polyfax_agent.verify_core.gates import UnitEvidence
 
 _DEAD = ("crash", "sentinel", "timeout")
@@ -292,7 +293,8 @@ class Harness:
             name, report = weak[0]
             return self._fail(
                 outcome, "STAGE_4", (name,),
-                f"{name}: EffMS {report.eff_ms} < {report.required}; survivors: " + "; ".join(report.survivors[:8]),
+                f"{name}: EffMS {report.eff_ms} < {report.required}; "
+                + mutation_audit.survivor_report(report.survivors),
                 oracle_inadequate="LOW_EFF_MUTATION_SCORE")
         outcome.stages_passed = 4
 
@@ -347,6 +349,41 @@ class Harness:
                 # The adversarial critic runs after all waves; the builder records its survival then.
                 dual_survived=unit.lane != "LLM_BLU_NARROW", pbt_passed=name in fuzzed)
         return outcome
+
+    # ---- sibling parity --------------------------------------------------------------------------------
+
+    def _contract(self, name: str) -> str | None:
+        """What a unit promises, without its name or language. None when no specification states the behaviour."""
+        unit, spec = self.ws.units[name], self.specs[name]
+        text = " ".join(spec.spec.split())
+        callees = [self._contract(callee) for callee in unit.callees]
+        if not text or None in callees:
+            return None
+        return canonical_jcs([text, self.ws.schema(unit.in_type), self.ws.schema(unit.out_type), sorted(unit.errors),
+                              sorted(spec.preconditions), sorted(spec.postconditions), sorted(spec.invariants),
+                              spec.emitter_kind, spec.emitter_spec_jcs, sorted(callees)])
+
+    def sibling_groups(self) -> list[list[str]]:
+        """Committed units that share one contract, where at least one body was written by a model."""
+        groups: dict[str, list[str]] = {}
+        for name in sorted(self.committed):
+            contract = self._contract(name)
+            if contract is not None:
+                groups.setdefault(contract, []).append(name)
+        return [names for names in groups.values()
+                if len(names) > 1 and any(self.ws.units[n].lane == "LLM_BLU_NARROW" for n in names)]
+
+    def sibling_split(self, names: list[str], fuzz_seeds: tuple[int, ...], extra: list[Any]
+                      ) -> tuple[Any, list[tuple[list[str], dict[str, Any]]]] | None:
+        """Run the same inputs through every sibling; see `dual_falsifier.split_answers`."""
+        unit, spec = self.ws.units[names[0]], self.specs[names[0]]
+        seeds = [case["input"] for case in self.cases_for(tuple(names))]
+        inputs = [*seeds, *extra, *dual_falsifier.fuzz_inputs(self.ws, unit, fuzz_seeds, 30),
+                  *dual_falsifier.boundary_probes(self.ws.schema(unit.in_type), seeds, [])]
+        usable = dual_falsifier.admitted(self.ws, unit, inputs, spec.preconditions)
+        distinct = list({json.dumps(value): value for value in usable}.values())  # one run per spelling
+        return dual_falsifier.split_answers(
+            names, distinct, lambda cases: self.runner.run_cases(self.ws, self.current, cases))
 
     def commit(self, outcome: WaveOutcome, codes: dict[str, UnitCode]) -> str:
         """Atomically promote the verified staging tree."""

@@ -26,6 +26,7 @@ export function check(value__T_ANY__, schema__T_ANY__, path__T_STR__ = "$")__T_V
     if (typeof value !== "number" || !Number.isFinite(value)) throw new SchemaViolation(path + ": non-finite float: " + String(value));
   } else if (kind === "string") {
     if (typeof value !== "string" || (schema.enum && !schema.enum.includes(value))) bad();
+    if (/[\\uD800-\\uDFFF]/u.test(value)) bad();  // with the u flag this finds only a lone surrogate
   } else if (kind === "boolean") {
     if (typeof value !== "boolean") bad();
   } else if (kind === "array") {
@@ -100,6 +101,7 @@ process.stdin.on("end", () => serve(pending));
 
 AMBIENT = '''// Generated ambient declarations so `tsc --noEmit` needs no @types/node.
 declare const process: any;
+declare const TextDecoder: any;
 declare module "node:child_process";
 '''
 
@@ -173,9 +175,10 @@ class NodeBackend:
             out += [f"function call(argv{': string[]' if t else ''}, unit{': string' if t else ''}, "
                     f"value{': any' if t else ''}){': any' if t else ''} {{",
                     '  const line = JSON.stringify({ id: 0, unit, input: toWire(value) }) + "\\n";',
-                    '  const done = cp.spawnSync(argv[0], argv.slice(1), { input: line, encoding: "utf8" });',
+                    '  const done = cp.spawnSync(argv[0], argv.slice(1), { input: line });',
                     "  if (done.status === 254) process.exit(254);",
-                    '  const reply = JSON.parse(done.stdout.trim().split("\\n").pop());',
+                    '  const text = new TextDecoder("utf-8", { fatal: true }).decode(done.stdout);  // a bad byte is an error',
+                    '  const reply = JSON.parse(text.trim().split("\\n").pop());',
                     "  if (reply.ok !== undefined) return reply.ok;",
                     "  if (reply.err !== undefined) throw new PolyError(reply.err);",
                     '  throw new Error("bridge failure");', "}", ""]

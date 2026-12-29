@@ -147,6 +147,27 @@ def diagnostic_span(output: str, limit: int) -> str:
     return output[found.start():][:limit] if found else output[-limit:]
 
 
+def wire_reply(line: bytes) -> tuple[int, dict] | None:
+    """One NDJSON reply as (id, reply), or None for a line that is not one. Text that is not valid Unicode is a
+    schema violation: a lenient decoder would turn a body's broken bytes into a different, plausible answer."""
+    bad = ""
+    try:
+        text = line.decode("utf-8")
+    except UnicodeDecodeError:
+        text, bad = line.decode("utf-8", "replace"), "the reply is not valid UTF-8"
+    try:
+        reply = json.loads(text)
+        number = int(reply.pop("id"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if not bad:
+        try:
+            json.dumps(reply, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            bad = "the reply holds a lone surrogate, which is not valid Unicode"
+    return number, {"schema_violation": bad} if bad else reply
+
+
 class Runner:
     """Builds and runs a workspace inside the sandbox with a shared incremental cargo target."""
 
@@ -205,12 +226,10 @@ class Runner:
         stdin = "".join(json.dumps({"id": i, "unit": c["unit"], "input": c["input"]}) + "\n" for i, c in items)
         result = self.launch(BACKENDS[language].run_argv(), root, stdin=stdin, timeout=timeout)
         replies: dict[int, dict] = {}
-        for line in result.stdout.split("\n"):  # NDJSON: a JSON string may hold U+2028 or U+0085 raw
-            try:
-                reply = json.loads(line)
-                replies[int(reply.pop("id"))] = reply
-            except (ValueError, KeyError, TypeError):
-                continue
+        for line in result.raw_stdout.split(b"\n"):  # NDJSON: a JSON string may hold U+2028 or U+0085 raw
+            parsed = wire_reply(line)
+            if parsed:
+                replies[parsed[0]] = parsed[1]
         if len(items) == 1 and items[0][0] not in replies:
             if result.returncode == SENTINEL_EXIT:
                 replies[items[0][0]] = {"sentinel": True}

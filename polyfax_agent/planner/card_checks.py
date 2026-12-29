@@ -19,12 +19,13 @@ import re
 from typing import Any
 
 from polyfax_agent.consistency.satisfiability import no_output_inputs
-from polyfax_agent.emitters.model import drop_nulls, parse_signature, values_equal
+from polyfax_agent.emitters.model import drop_nulls, parse_signature
 from polyfax_agent.planner.request_parts import missing_parts
 from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
+from polyfax_agent.verify_core.compare import values_equal
 
 DISPUTED = "DISPUTED_CASE"
 MISSING = "REQUESTED_PART_MISSING"

@@ -40,6 +40,7 @@ class SandboxResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    raw_stdout: bytes = b""  # undecoded: a wire reply is decoded strictly, a build log is not
 
     @property
     def ok(self) -> bool:
@@ -181,17 +182,22 @@ class Sandbox:
         command = self._wrap([program, *argv[1:]], cwd, writable)
         process = subprocess.Popen(
             command, cwd=cwd, env=build_scrubbed_env(self.scratch, env), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-            start_new_session=True, preexec_fn=limits,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, preexec_fn=limits,
         )
         try:
-            out, err = process.communicate(stdin or "", timeout=limit)
+            out, err = process.communicate((stdin or "").encode("utf-8", "replace"), timeout=limit)
             timed_out = False
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             out, err = process.communicate()
             timed_out = True
-        return SandboxResult(tuple(argv), process.returncode, out[-400_000:], err[-100_000:], timed_out)
+        return SandboxResult(tuple(argv), process.returncode, _log_text(out)[-400_000:], _log_text(err)[-100_000:],
+                             timed_out, out[-400_000:])
+
+
+def _log_text(data: bytes) -> str:
+    """Program output as text for logs: bad bytes are replaced and line ends are "\n"."""
+    return data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 TOOLCHAIN_PATTERNS = (

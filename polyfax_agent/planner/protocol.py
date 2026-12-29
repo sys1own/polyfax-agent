@@ -112,6 +112,12 @@ WIRE INVARIANTS AND REJECTION RULES (REQUIRED FOR EVERY GREENFIELD UNIT):
   trailing newline (\n or \r\n at EOF, ignored by standard line splitting), empty lines, and header rows are
   handled. When the user asks for payload or buffer length bounds without naming a specific number, choose a
   compact testable bound (such as <= 64 bytes/chars, never 1024 or 4096) and record it in "assumptions".
+BYTES AND TEXT. A list of integers that stands for bytes states each element's domain in "preconditions":
+0 <= b <= 255, or 0 <= b <= 127 when the bytes are read as ASCII text. Say in "spec" what a unit does with bytes
+that are not valid text. A limit on the length of a string counts Unicode code points, not bytes.
+SIBLING UNITS. Units that implement one behaviour in several languages carry the same "spec" text word for word
+(name no language in it), structurally identical input and output types, and identical errors, preconditions and
+postconditions. The builder compares their answers on the same inputs only then.
 SUMS AND LISTS. A unit that adds, multiplies or subtracts integers, or totals a list, takes one of two forms:
 (a) declare an overflow error such as E_OVERFLOW and state in "spec" that any intermediate or final integer outside
 [-9007199254740991, 9007199254740991] returns it; or (b) bound BOTH the size of each element and the length of the

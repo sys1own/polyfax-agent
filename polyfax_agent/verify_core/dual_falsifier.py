@@ -8,20 +8,24 @@ opinion about the expected value is never evidence.
 
 from __future__ import annotations
 
+import json
 import random
 from collections.abc import Callable
 from typing import Any
 
-from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, values_equal, violations
+from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, violations
 from polyfax_agent.schemas.control_contracts import DualFalsifierWitness
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
+from polyfax_agent.verify_core.compare import values_equal
 
 Execute = Callable[[list[dict[str, Any]]], list[dict[str, Any]]]
 
 _INTS = (0, 1, -1, 2, 3, 7, 10, 100, 101, 1000, -1000, 2**31 - 1, -(2**31), 2**31)
 _FLOATS = (0.0, 1.0, -1.0, 0.5, 2.5, 1e-9, 1e9, 3.141592653589793)
-_STRINGS = ("", "a", "b", "ab", "A", " ", "0", "-1", "éü", "x" * 64, "a,b", "\"q\"", "idle", "k1", "k2")
+_STRINGS = ("", "a", "b", "ab", "A", " ", "0", "-1", "éü", "x" * 64, "a,b", "\"q\"", "idle", "k1", "k2",
+            # Outside the BMP (two UTF-16 units each) and the separators some line splitters break on.
+            "\U0001f680", "\U0001f680" * 4, "a\u2028b", "a\u2029b", "a\u0085b")
 
 
 def generate(schema: dict[str, Any], rng: random.Random, depth: int = 0) -> Any:
@@ -127,6 +131,30 @@ def same_reply(a: dict[str, Any], b: dict[str, Any]) -> bool:
     if "ok" in a and "ok" in b:
         return values_equal(a["ok"], b["ok"])
     return a.get("err") == b.get("err") and a.keys() == b.keys()
+
+
+def split_answers(names: list[str], inputs: list[Any], execute: Execute
+                  ) -> tuple[Any, list[tuple[list[str], dict[str, Any]]]] | None:
+    """For units that share one contract: the shortest input they answer differently, with the units grouped by
+    answer, largest group first. None when they agree on every input."""
+    if len(names) < 2 or not inputs:
+        return None
+    answers = execute([{"unit": name, "input": value} for name in names for value in inputs])
+    for index in sorted(range(len(inputs)), key=lambda i: len(json.dumps(inputs[i]))):
+        groups: list[tuple[list[str], dict[str, Any]]] = []
+        for number, name in enumerate(names):
+            reply = answers[number * len(inputs) + index]
+            if "ok" in reply:
+                reply = {"ok": drop_nulls(reply["ok"])}
+            for members, answer in groups:
+                if same_reply(answer, reply):
+                    members.append(name)
+                    break
+            else:
+                groups.append(([name], reply))
+        if len(groups) > 1:
+            return inputs[index], sorted(groups, key=lambda group: -len(group[0]))
+    return None
 
 
 def fuzz_inputs(ws: Workspace, unit: Unit, seeds: tuple[int, ...], count: int = 40) -> list[Any]:

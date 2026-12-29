@@ -21,7 +21,9 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
+	"unicode/utf8"
 )
 
 const WIRE_INT_MIN int64 = -9007199254740991
@@ -125,6 +127,41 @@ func check(value any, schema map[string]any, path string) error {
 	return nil
 }
 
+// encoding/json replaces invalid UTF-8 with U+FFFD without saying so, so strings are checked before it sees them.
+type textError string
+
+func (e textError) Error() string { return string(e) }
+
+const notUTF8 = textError("string is not valid UTF-8")
+
+func validText(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return v.IsNil() || validText(v.Elem())
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			if !validText(v.Field(i)) {
+				return false
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if !validText(v.Index(i)) {
+				return false
+			}
+		}
+	case reflect.Map:
+		for entry := v.MapRange(); entry.Next(); {
+			if !validText(entry.Key()) || !validText(entry.Value()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func decodeGeneric(data []byte) (any, error) {
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.UseNumber()
@@ -152,7 +189,13 @@ func run[I any, O any](raw json.RawMessage, in, out string, fn func(I) (O, error
 		if code, ok := err.(polyError); ok {
 			return map[string]any{"err": string(code)}
 		}
+		if bad, ok := err.(textError); ok {
+			return map[string]any{"schema_violation": string(bad)}
+		}
 		return map[string]any{"crash": err.Error()}
+	}
+	if !validText(reflect.ValueOf(result)) {
+		return map[string]any{"schema_violation": string(notUTF8)}
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
@@ -167,12 +210,18 @@ func run[I any, O any](raw json.RawMessage, in, out string, fn func(I) (O, error
 
 func bridgeCall[O any](argv []string, unit string, input any) (O, error) {
 	var out O
+	if !validText(reflect.ValueOf(input)) {
+		return out, notUTF8
+	}
 	line, _ := json.Marshal(map[string]any{"id": 0, "unit": unit, "input": input})
 	command := exec.Command(argv[0], argv[1:]...)
 	command.Stdin = strings.NewReader(string(line) + "\\n")
 	stdout, err := command.Output()
 	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 254 {
 		os.Exit(254)
+	}
+	if !utf8.Valid(stdout) {
+		return out, notUTF8
 	}
 	lines := strings.Split(strings.TrimSpace(string(stdout)), "\\n")
 	var reply struct {

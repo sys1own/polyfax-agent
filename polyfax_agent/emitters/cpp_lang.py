@@ -158,7 +158,36 @@ inline Value parse(const std::string& text) {
     return v;
 }
 
+// The wire is UTF-8. A body that cut a character apart must not send the pieces on.
+struct Utf8Error : std::runtime_error {
+    Utf8Error() : std::runtime_error("string is not valid UTF-8") {}
+};
+
+inline bool utf8_valid(const std::string& s) {
+    const std::size_t n = s.size();
+    for (std::size_t i = 0; i < n;) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) { ++i; continue; }
+        std::size_t len = 0;
+        unsigned cp = 0, low = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; low = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; low = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; low = 0x10000; }
+        else return false;
+        if (i + len > n) return false;
+        for (std::size_t k = 1; k < len; ++k) {
+            const unsigned char next = static_cast<unsigned char>(s[i + k]);
+            if ((next & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (next & 0x3F);
+        }
+        if (cp < low || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        i += len;
+    }
+    return true;
+}
+
 inline void escape(const std::string& s, std::string& out) {
+    if (!utf8_valid(s)) throw Utf8Error();
     out += '"';
     for (unsigned char c : s) {
         if (c == '"') out += "\\\"";
@@ -424,9 +453,15 @@ def support_files(ws: Workspace, commands: dict[str, list[str]]) -> dict[str, st
             "        if (line.empty()) continue;\n        pfj::Value reply, id;\n        try {\n"
             "            pfj::Value req = pfj::parse(line);\n            id = req.o[\"id\"];\n"
             '            reply = handle(req.o["unit"].s, req.o["input"]);\n'
+            "        } catch (const pfj::Utf8Error& e) {\n"
+            '            reply = one("schema_violation", pfj::Value::text(e.what()));\n'
             "        } catch (const std::exception& e) {\n"
             '            reply = one("crash", pfj::Value::text(e.what()));\n        }\n'
-            '        reply.o["id"] = id;\n        std::string out;\n        pfj::dump(reply, out);\n'
+            '        reply.o["id"] = id;\n        std::string out;\n        try {\n'
+            "            pfj::dump(reply, out);\n        } catch (const pfj::Utf8Error& e) {\n"
+            '            reply = one("schema_violation", pfj::Value::text(e.what()));\n'
+            '            reply.o["id"] = id;\n            out.clear();\n            pfj::dump(reply, out);\n'
+            "        }\n"
             '        std::cout << out << "\\n" << std::flush;\n    }\n}\n')
     return {
         f"{ROOT}/pfjson.hpp": PFJSON,

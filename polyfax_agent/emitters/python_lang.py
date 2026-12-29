@@ -42,6 +42,8 @@ def check(value, schema, path="$"):
     elif kind == "string":
         if not isinstance(value, str) or ("enum" in schema and value not in schema["enum"]):
             raise SchemaViolation(path + ": bad string")
+        if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+            raise SchemaViolation(path + ": lone surrogate, not valid Unicode")
     elif kind == "boolean":
         if type(value) is not bool:
             raise SchemaViolation(path + ": bad boolean")
@@ -214,7 +216,7 @@ def bridge_module(ws: Workspace, commands: dict[str, list[str]]) -> str:
            "", "import pftypes", "from pfruntime import PolyError, to_wire", "", "",
            "def _call(argv, unit, value):",
            '    line = json.dumps({"id": 0, "unit": unit, "input": to_wire(value)}) + "\\n"',
-           "    done = subprocess.run(argv, input=line, capture_output=True, text=True)",
+           '    done = subprocess.run(argv, input=line, capture_output=True, encoding="utf-8")  # strict decoding',
            "    if done.returncode == 254:", "        sys.exit(254)",
            '    lines = done.stdout.rstrip("\\r\\n").split("\\n")  # NDJSON: U+2028 and U+0085 are data',
            '    reply = json.loads(lines[-1]) if done.stdout.strip() else {"crash": done.stderr[-200:]}',

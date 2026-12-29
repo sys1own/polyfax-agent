@@ -67,6 +67,11 @@ for. A branch the contract does not require cannot be checked, and is a defect.
 == TYPE MAPPING ==
 int, float, string, bool, enum:a|b (a string restricted to those values), TypeName (struct), [T] (list),
 map<T> (string-keyed map), trailing ? (optional, absent when unset).
+STRING LENGTH is the number of Unicode code points, never bytes or UTF-16 units: a character outside the Basic
+Multilingual Plane counts once. Use len(s) in Python, s.chars().count() in Rust, [...s].length in TypeScript and
+JavaScript, utf8.RuneCountInString(s) in Go (import "unicode/utf8"), and in C++20 the number of bytes b with
+(b & 0xC0) != 0x80. Positions and slices count the same way; never cut a string between the bytes or UTF-16 units
+of one character.
 
 == RUST ==
 Signature (provided): pub fn name(input: In) -> Result<Out, &'static str>

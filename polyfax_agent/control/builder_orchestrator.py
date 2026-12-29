@@ -385,6 +385,7 @@ class BuilderOrchestrator:
         harness.committed = []
         self.evidence: dict[str, Any] = {}
         self.dual_checked: set[str] = set()
+        self.critic_inputs: list[Any] = []
         compiler = SoftwareEpochContextCompiler(self.design, self.uids, approved_resolutions=self.approved_resolutions)
         synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
         self.emit("plan", waves=[list(w) for w in waves],
@@ -417,6 +418,7 @@ class BuilderOrchestrator:
             self._progress("WAVE_COMMITTED", outcome, len(waves))
             self.emit("wave_commit", wave=wave_id, units=list(names), wave_root=outcome.wave_root)
         self._dual_audit(harness, synthesizer, compiler, len(waves))
+        self._sibling_audit(harness, synthesizer, compiler)
         self._certify(harness, ws, cases)
 
     def _bodies_to_recheck(self, names: tuple[str, ...] | list[str], kept: dict[str, UnitCode],
@@ -747,6 +749,7 @@ class BuilderOrchestrator:
             if inputs is None or not dual_falsifier.admitted(ws, unit, inputs, spec.preconditions):
                 self.emit("dual_skipped", unit=name, reason="no usable critic inputs")
                 continue
+            self.critic_inputs += inputs
             execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
             found = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
                                           spec.postconditions)
@@ -755,6 +758,49 @@ class BuilderOrchestrator:
             if found:
                 self._pool(tuple(found[:4]))
                 self._repair_after_dual(harness, synthesizer, compiler, name, total_waves)
+
+    def _sibling_audit(self, harness: Harness, synthesizer: Synthesizer | None,
+                       compiler: SoftwareEpochContextCompiler) -> None:
+        """Units that share one contract must answer alike. Which of two is wrong is unknown, so the units outside
+        the majority, or else each side in turn, are written again; a disagreement that stays refuses the build."""
+        ws = harness.ws
+        for names in harness.sibling_groups():
+            blamed = dict.fromkeys(names, 0)
+            for attempt in range(self.config.max_unit_repairs + 1):
+                self._check_halt()
+                extra = [*self.critic_inputs, *(json.loads(w.input_jcs) for w in self._witness_pool())]
+                split = harness.sibling_split(names, self.config.fuzz_seeds, extra)
+                self.emit("sibling_parity", units=names, ok=split is None)
+                if split is None:
+                    break
+                value, groups = split
+                answers = "; ".join(f"{', '.join(f'{n} ({ws.units[n].language})' for n in members)} answered "
+                                    f"{compact(reply, 200)}" for members, reply in groups)
+                text = (f"SIBLING_DIVERGENCE: these units share one contract and disagree on input "
+                        f"{compact(value, 400)}. {answers}.")
+                agreed = groups[0][0] if len(groups[0][0]) > len(groups[1][0]) else []
+                suspects = [n for n in names if n not in agreed and ws.units[n].lane == "LLM_BLU_NARROW"]
+                if synthesizer is None or not suspects or attempt == self.config.max_unit_repairs:
+                    self._mismatch(names[0], text)
+                name = min(suspects, key=lambda n: blamed[n])
+                blamed[name] += 1
+                self._record_prefix(compiler)
+                self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt + 1)
+                code, _ = synthesizer.compile(
+                    ws.units[name], previous=harness.code[name].body,
+                    failure=f"{text} You are writing {name}. Return the body the contract requires.")
+                if code is None:
+                    continue
+                outcome = harness.verify_wave([name], {name: code}, self._witness_pool(),
+                                              fuzz_seeds=self.config.fuzz_seeds)
+                self.emit("gates", phase="sibling_parity", unit=name, stages_passed=outcome.stages_passed,
+                          ok=outcome.ok, detail=failure_line(outcome))
+                if outcome.ok:
+                    harness.commit(outcome, {name: code})
+                    self.evidence.update(outcome.evidence)
+                    rows = self.db.query("SELECT wave_id FROM wave_states WHERE run_id=? AND uid=?",
+                                         (self.run_id, ws.units[name].uid))
+                    self._save_unit(rows[0]["wave_id"] if rows else 0, name, code)
 
     @staticmethod
     def _classify_repair_failure(failure: Failure, *, has_declared_errors: bool) -> str:

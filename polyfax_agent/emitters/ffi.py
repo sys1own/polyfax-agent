@@ -22,10 +22,10 @@ use std::os::raw::c_char;
 /// `request` must be a valid NUL-terminated string. The reply must be released with `pfx_free`.
 #[no_mangle]
 pub unsafe extern "C" fn pfx_call(request: *const c_char) -> *mut c_char {
-    let text = if request.is_null() { String::new() } else {
-        CStr::from_ptr(request).to_string_lossy().into_owned()
-    };
-    CString::new(serve(&text)).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+    let text = if request.is_null() { Ok("") } else { CStr::from_ptr(request).to_str() };
+    // A request that is not UTF-8 is refused, never patched up.
+    let reply = match text { Ok(text) => serve(text), Err(_) => r#"{"err":"E_SCHEMA","id":0}"#.to_string() };
+    CString::new(reply).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
 }
 
 /// # Safety
