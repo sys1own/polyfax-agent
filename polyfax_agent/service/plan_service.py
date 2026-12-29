@@ -67,6 +67,8 @@ class PlanService:
             text = f"Planner model call started ({record.get('label', '')})" if phase == "start" else (
                 f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
                 f"cached, {record['completion_tokens']} completion tokens, {record['usd']:.6f} USD")
+            if record.get("diagnostic"):
+                text += f". {record['diagnostic']}: cut off at the {record['max_tokens']} token output ceiling"
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})
 
         provider.observer = observe
@@ -393,7 +395,7 @@ class PlanService:
         user = (f"DESIGN\n{json.dumps({k: design[k] for k in ('title', 'summary', 'units', 'types')})[:9000]}\n"
                 f"CODE\n{code[:12000]}")
         provider = self.provider(project_id, record["session_id"])
-        reply = provider.call("planner", SPEC_PROTOCOL, user, label="plan:spec")
+        reply = provider.call_json("planner", SPEC_PROTOCOL, user, label="plan:spec")
         if not reply or not str(reply.get("markdown", "")).strip():
             raise PreflightError("the model returned no note; the file was left unchanged")
         banner = "> Unsealed and exploratory. Written by a model after the build; it certifies nothing.\n\n"

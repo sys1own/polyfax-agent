@@ -6,6 +6,7 @@ Approval binds to exact digests. Any edit or chat turn voids them until the five
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ from polyfax_agent.governance.budget import PLANNER_DAILY_USD, Pricing
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
-from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.design import BuildSpec, WireContract
 from polyfax_agent.schemas.errors import CardError, PreflightError, ProviderError
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
@@ -136,6 +137,85 @@ def host_languages() -> str:
     return "\n".join(lines)
 
 
+_WIRE_BACKEND = "JSON_SCHEMA_REFUTATIONAL_NORM"
+_STATED_FLAG = "wire_schemas_stated_by_request"
+
+
+def _wire_conflicts(design: BuildSpec, outcome: AuditOutcome) -> list[WireContract]:
+    """The contracts behind a contradiction, only when wire schemas are all that contradicts."""
+    if not outcome.contradictions or any(c.backend != _WIRE_BACKEND for c in outcome.contradictions):
+        return []
+    named = {i for c in outcome.contradictions for i in c.clause_ids}
+    return [w for w in design.wire_contracts if w.contract_id in named]
+
+
+def schema_diff(producer: Any, consumer: Any, path: str = "$") -> list[str]:
+    """Where two JSON Schemas differ, field by field, as text the planner can act on."""
+    if producer == consumer:
+        return []
+    if isinstance(producer, dict) and isinstance(consumer, dict) and "properties" in producer \
+            and "properties" in consumer:
+        mine, theirs = producer["properties"], consumer["properties"]
+        found = []
+        for name in sorted(set(mine) | set(theirs)):
+            if name not in theirs:
+                found.append(f"{path}.{name}: only the producer has it")
+            elif name not in mine:
+                found.append(f"{path}.{name}: only the consumer has it")
+            else:
+                found += schema_diff(mine[name], theirs[name], f"{path}.{name}")
+        rest = [{k: v for k, v in s.items() if k != "properties"} for s in (producer, consumer)]
+        if rest[0] != rest[1]:
+            found.append(f"{path}: producer {canonical_jcs(rest[0])} against consumer {canonical_jcs(rest[1])}")
+        return found
+    return [f"{path}: producer {canonical_jcs(producer)} against consumer {canonical_jcs(consumer)}"]
+
+
+def wire_conflict_note(wires: list[WireContract]) -> str:
+    lines = []
+    for wire in wires:
+        producer, consumer = json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs)
+        lines.append(f"WIRE CONTRACT CONFLICT {wire.contract_id} ({wire.producer_lang} -> {wire.consumer_lang}): no "
+                     f"value satisfies both schemas. {'; '.join(schema_diff(producer, consumer))[:900]}")
+    lines.append(
+        f'Decide from the request alone. If the request itself states these two schemas, keep them exactly and reply '
+        f'with "{_STATED_FLAG}": true; reporting a real contradiction is correct. If they are your own drafting, '
+        f'reply with "{_STATED_FLAG}": false, define one entry in "types" for the data that crosses, have both units '
+        'use it, and give producer_schema and consumer_schema that same shape.')
+    return "\n".join(lines)
+
+
+def _schema_terms(value: Any) -> set[str]:
+    """Field names and literal values a schema commits to."""
+    terms: set[str] = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "properties" and isinstance(item, dict):
+                terms |= set(item)
+            if key in ("enum", "required") and isinstance(item, list):
+                terms |= {str(v) for v in item}
+            elif key in ("const", "minimum", "maximum", "minLength", "maxLength", "pattern"):
+                terms.add(str(item))
+            terms |= _schema_terms(item)
+    elif isinstance(value, list):
+        for item in value:
+            terms |= _schema_terms(item)
+    return terms
+
+
+def keeps_stated_terms(wires: list[WireContract], design: BuildSpec, request: str) -> bool:
+    """A redraft may not lose a name or value from the disputed schemas that the request itself spells out."""
+    def spelled(term: str, text: str) -> bool:
+        return re.search(rf"(?<![\w]){re.escape(term)}(?![\w])", text) is not None
+
+    terms: set[str] = set()
+    for wire in wires:
+        for text in (wire.producer_schema_jcs, wire.consumer_schema_jcs):
+            terms |= _schema_terms(json.loads(text))
+    body = canonical_jcs(design.model_dump(mode="json"))
+    return all(spelled(term, body) for term in terms if term and spelled(term, request))
+
+
 def assumptions_digest(design: BuildSpec) -> str:
     return seal_jcs(Tag.POLYFAX_ASSUMPTION_LEDGER, [a.model_dump(mode="json") for a in design.assumptions])
 
@@ -208,12 +288,10 @@ class PlannerService:
         allowed = context.INPUT_CAP_TOKENS + estimate_tokens(sections.get(REFERENCES, ""))
         if estimate_tokens(PLANNER_PROTOCOL + user) > allowed:
             raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
-        for attempt in (1, 2):
-            reply = provider.call("planner", PLANNER_PROTOCOL, user, label=f"plan:{mode.lower()}")
-            if reply is not None:
-                return reply
-            user += "\nThe previous reply was not one complete JSON object. Be more concise." if attempt == 1 else ""
-        raise ProviderError("the planner did not return JSON")
+        reply = provider.call_json("planner", PLANNER_PROTOCOL, user, label=f"plan:{mode.lower()}")
+        if reply is None:
+            raise ProviderError("the planner did not return JSON")
+        return reply
 
     @staticmethod
     def _contract_json(design: BuildSpec) -> str:
@@ -242,7 +320,8 @@ class PlannerService:
         contract_notes = case_notes = ""
         cases: list[dict] = []
         tests = list(supplied_tests)
-        for _ in range(MAX_DRAFT_ROUNDS):
+        disputed: tuple[BuildSpec, AuditOutcome] | None = None  # a wire contradiction sent back for checking
+        for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
             if design is None or contract_notes:
                 reply = self._call(payload, "CONTRACT", {
                     "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
@@ -250,10 +329,19 @@ class PlannerService:
                     "PREVIOUS DRAFT": self._contract_json(design) if design else "",
                     "PROBLEMS TO FIX": contract_notes})
                 try:
-                    design = design_from_reply(reply, mode, request[:80])
+                    redrawn = design_from_reply(reply, mode, request[:80])
                 except PreflightError as exc:
                     contract_notes = str(exc)
+                    if disputed:
+                        contract_notes += "\n" + wire_conflict_note(_wire_conflicts(*disputed))
                     continue
+                if disputed:
+                    # The solver's verdict stands unless the planner says the schemas were its own drafting.
+                    if reply.get(_STATED_FLAG) is not False or \
+                            not keeps_stated_terms(_wire_conflicts(*disputed), redrawn, request):
+                        return disputed
+                    disputed = None
+                design = redrawn
                 payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
                 cases = []
             contract_notes = ""
@@ -263,7 +351,11 @@ class PlannerService:
                 if confirmed is not design:
                     design, early, cases = confirmed, audit(confirmed, request), []
             if early.infeasible:
-                return design, early
+                wires = _wire_conflicts(design, early)
+                if not wires or round_number == MAX_DRAFT_ROUNDS:
+                    return design, early
+                disputed, contract_notes, cases = (design, early), wire_conflict_note(wires), []
+                continue
             llm_units = [u.name for u in design.units if not u.emitter_kind]
             if mode == "GREENFIELD":
                 have = {c["unit"] for c in supplied_cases}
@@ -291,6 +383,12 @@ class PlannerService:
                         and "postcondition" not in f.message]
             contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f not in in_cases)[:1500]
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f.stage == 4)[:1500]
+            for wire in design.wire_contracts:  # say exactly where two sides of a boundary disagree
+                if any(wire.contract_id in f.message for f in outcome.findings if f.stage in (2, 3)):
+                    differs = schema_diff(json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs))
+                    contract_notes += f"\n{wire.contract_id} differs at: {'; '.join(differs)[:600]}"
+        if disputed:
+            return disputed
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
         return design, outcome or audit(design, request)

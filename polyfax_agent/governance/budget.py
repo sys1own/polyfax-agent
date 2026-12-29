@@ -108,6 +108,12 @@ class BudgetGovernor:
             return min(PLANNER_DAILY_USD, self.cap_usd) if self.cap_usd else PLANNER_DAILY_USD
         return self.cap_usd if role in CLOSING_ROLES else self.cap_usd - closing_reserve(self.cap_usd)
 
+    def affordable_output(self, role: str, model: str, prompt_tokens: int, wanted: int) -> int:
+        """The largest output ceiling up to `wanted` whose worst case still fits what is left for `role`."""
+        room = self.available(role) - self.pricing.cost(model, prompt_tokens, 0, 0)
+        per_token = self.pricing.cost(model, 0, 0, 1_000_000) / 1_000_000
+        return max(0, min(wanted, int(room / per_token))) if per_token > 0 else wanted
+
     # ---- writing ---------------------------------------------------------------------------------------
 
     def _append(self, db, **entry: Any) -> None:

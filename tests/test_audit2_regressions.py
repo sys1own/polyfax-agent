@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
+import httpx
 import pytest
 from support import QUOTA_PYTHON, ScriptedTransport, case, quota_cases, quota_design
 from test_dossier_cli_export import cli
@@ -12,8 +14,12 @@ from test_planner_airgap import CORE, planner_replies, raw_cases, service
 
 from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.control import service as control_service
+from polyfax_agent.control.deepseek_provider import Completion, DeepSeekTransport, Provider
+from polyfax_agent.governance.budget import BudgetGovernor
 from polyfax_agent.planner.action_card_service import assumption_ids
-from polyfax_agent.schemas.errors import ToolchainFault
+from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import ProviderError, ToolchainFault
+from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.toolchain import discovery
 
 # ---- PFX2-01: TypeScript is available only where node can strip types ----------------------------------------
@@ -174,3 +180,168 @@ def test_a_supplied_design_with_conflicting_cases_is_refused(tmp_path):
     # The card cannot be approved, so nothing is built and no model is called.
     assert cli(tmp_path, transport, "run", "--design", str(path), "--budget", "1") == 1
     assert not transport.seen and not (tmp_path / ".polyfax" / "runs").exists()
+
+
+# ---- PFX2-03: a reply cut off at the token ceiling ------------------------------------------------------------
+
+CUT = '{"cases": [{"unit": "check_quota", "kind": "ok", "inp'
+
+
+class Truncating(ScriptedTransport):
+    """Cuts off the first `times` replies of one mode, as the API does at max_tokens."""
+
+    def __init__(self, mode, times=1, **kwargs):
+        super().__init__(**kwargs)
+        self.mode, self.times = mode, times
+
+    def complete(self, payload):
+        if self.times and payload["messages"][1]["content"].startswith(f"MODE: {self.mode}"):
+            self.times -= 1
+            self.payloads.append(payload)
+            self.seen.append((self.mode, "cut"))
+            return Completion(CUT, 500, 0, payload["max_tokens"], "length")
+        return super().complete(payload)
+
+
+def _asked(tmp_path, transport, cap=0.5):
+    db = StateDB(tmp_path / "ledger.sqlite")
+    return db, Provider(BudgetGovernor(db, "plan_x", "planner", cap), transport)
+
+
+def _dangling(db):
+    rows = db.query("SELECT hold_id, kind FROM billing_hash_chain")
+    held = {r["hold_id"] for r in rows if r["kind"] == "HOLD"}
+    return held - {r["hold_id"] for r in rows if r["kind"] != "HOLD"}
+
+
+def test_a_cut_off_reply_is_asked_for_again_with_more_room(tmp_path):
+    transport = Truncating("CASES", planner={"CASES": {"cases": raw_cases()}})
+    db, provider = _asked(tmp_path, transport)
+    assert provider.call_json("planner", "system", "MODE: CASES", label="plan:cases")["cases"]
+    assert [p["max_tokens"] for p in transport.payloads] == [4096, 8192]
+    assert "compact" in transport.payloads[1]["messages"][1]["content"]
+    assert [c.diagnostic for c in provider.calls] == ["TRUNCATED_JSON", ""]
+    assert not _dangling(db)
+
+
+def test_a_reply_cut_off_twice_is_named_and_not_repeated(tmp_path):
+    transport = Truncating("CASES", times=9)
+    db, provider = _asked(tmp_path, transport)
+    with pytest.raises(ProviderError, match="TRUNCATED_JSON.*8192"):
+        provider.call_json("planner", "system", "MODE: CASES", label="plan:cases")
+    assert len(transport.payloads) == 2 and not _dangling(db)
+
+
+def test_the_larger_ceiling_stays_within_the_budget(tmp_path):
+    transport = Truncating("CASES", planner={"CASES": {"cases": raw_cases()}})
+    db, provider = _asked(tmp_path, transport, cap=0.012)
+    assert provider.call_json("planner", "system", "MODE: CASES")
+    assert 4096 < transport.payloads[1]["max_tokens"] < 8192
+    assert provider.governor.available("planner") >= 0 and not _dangling(db)
+
+
+def test_no_retry_when_the_budget_cannot_cover_a_longer_reply(tmp_path):
+    transport = Truncating("CASES", times=9)
+    db, provider = _asked(tmp_path, transport, cap=0.009)
+    with pytest.raises(ProviderError, match="TRUNCATED_JSON.*budget"):
+        provider.call_json("planner", "system", "MODE: CASES")
+    assert len(transport.payloads) == 1 and not _dangling(db)
+
+
+def test_a_planner_card_survives_one_cut_off_reply(tmp_path):
+    transport = Truncating("CASES", planner=planner_replies())
+    card = service(tmp_path, transport).draft("Check a quota.")
+    assert card.card_state == "READY_FOR_APPROVAL"
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES"]
+
+
+def test_a_streamed_reply_keeps_its_finish_reason():
+    chunks = [{"choices": [{"delta": {"content": "{"}, "finish_reason": None}]},
+              {"choices": [{"delta": {}, "finish_reason": "length"}]},
+              {"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4}}]
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+    transport = DeepSeekTransport("http://model.invalid", api_key="unused")
+    transport._client = httpx.Client(base_url="http://model.invalid",
+                                     transport=httpx.MockTransport(lambda request: httpx.Response(200, text=body)))
+    done = transport.complete({"model": "deepseek-flash"}, threading.Event())
+    assert (done.finish_reason, done.completion_tokens) == ("length", 4)
+
+
+# ---- PFX2-04: two sides of a boundary that the planner drafted apart ------------------------------------------
+
+def _record(kind, **extra):
+    return {"type": "object", "properties": {"verdict": {"type": kind, **extra}}, "required": ["verdict"]}
+
+
+def _contract(producer, consumer, **more):
+    base = planner_replies()["CONTRACT"]
+    wire = {"contract_id": "verdict_wire", "producer_lang": "rust", "consumer_lang": "python",
+            "producer_schema": producer, "consumer_schema": consumer}
+    return {**base, "wire_contracts": [wire], **more}
+
+
+SPLIT = _contract(_record("string"), _record("integer"))
+ALIGNED = _contract(_record("string"), _record("string"), wire_schemas_stated_by_request=False)
+
+
+def _drafted(tmp_path, contracts, request="Check a quota and report the verdict.", **replies):
+    transport = ScriptedTransport(planner={**planner_replies(), "CONTRACT": contracts, **replies})
+    planner = service(tmp_path, transport)
+    return planner, planner.draft(request), transport
+
+
+def test_the_planners_own_mismatch_is_repaired_on_a_shared_type(tmp_path):
+    _, card, transport = _drafted(tmp_path, [SPLIT, ALIGNED])
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CONTRACT", "CASES"]
+    asked = transport.payloads[1]["messages"][1]["content"]
+    assert "WIRE CONTRACT CONFLICT verdict_wire" in asked and "$.verdict" in asked
+
+
+@pytest.mark.parametrize("second", [
+    {**SPLIT, "wire_schemas_stated_by_request": True},
+    {**ALIGNED, "wire_schemas_stated_by_request": True},
+    {k: v for k, v in ALIGNED.items() if k != "wire_schemas_stated_by_request"},  # unclear: fail closed
+])
+def test_a_stated_or_unclear_wire_contradiction_stays_certified(tmp_path, second):
+    _, card, transport = _drafted(tmp_path, [SPLIT, second])
+    assert card.card_state == "INFEASIBLE"
+    assert card.autospec_audit["contradictions"][0]["backend"] == "JSON_SCHEMA_REFUTATIONAL_NORM"
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CONTRACT"]
+
+
+def test_a_redraft_that_loses_a_stated_value_is_not_accepted(tmp_path):
+    stated = _contract(_record("string", enum=["ok", "warn"]), _record("string", enum=["pass", "fail"]))
+    dropped = _contract(_record("string", enum=["ok", "warn"]), _record("string", enum=["ok", "warn"]),
+                        wire_schemas_stated_by_request=False)
+    _, card, _ = _drafted(tmp_path, [stated, dropped],
+                          "The Rust side sends a verdict of ok or warn; Python accepts only pass or fail.")
+    assert card.card_state == "INFEASIBLE"
+
+
+def test_a_mismatch_the_planner_never_fixes_ends_infeasible_after_the_bounded_rounds(tmp_path):
+    stubborn = {**SPLIT, "wire_schemas_stated_by_request": False}
+    _, card, transport = _drafted(tmp_path, [SPLIT, stubborn])
+    assert card.card_state == "INFEASIBLE"
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT"] * 3
+
+
+def test_a_numeric_contradiction_is_not_sent_for_wire_repair(tmp_path):
+    bounds = [{"id": "low", "lhs": [{"var": "used"}], "op": ">=", "rhs": "80", "source": "USER_EXPLICIT"},
+              {"id": "high", "lhs": [{"var": "used"}], "op": "<=", "rhs": "64", "source": "USER_EXPLICIT"}]
+    _, card, transport = _drafted(tmp_path, [{**SPLIT, "constraints": bounds}], "used >= 80 and used <= 64 at once",
+                                  VERIFY_CONTRADICTION={"disjoint_clause_ids": []})
+    assert card.card_state == "INFEASIBLE"
+    assert [mode for mode, _ in transport.seen] == ["CONTRACT", "VERIFY_CONTRADICTION"]
+
+
+def test_a_supplied_contradictory_design_is_certified_without_a_model(tmp_path):
+    wire = {"contract_id": "verdict_wire", "producer_lang": "rust", "consumer_lang": "python",
+            "producer_schema_jcs": json.dumps(_record("string")),
+            "consumer_schema_jcs": json.dumps(_record("integer"))}
+    design = quota_design("python").model_dump(mode="json")
+    path = tmp_path / "design.json"
+    path.write_text(BuildSpec.model_validate({**design, "wire_contracts": [wire]}).model_dump_json())
+    transport = ScriptedTransport()
+    assert cli(tmp_path, transport, "run", "--design", str(path), "--budget", "1") == 2
+    assert not transport.seen

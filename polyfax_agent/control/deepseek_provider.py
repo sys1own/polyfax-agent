@@ -23,6 +23,12 @@ ROLE_MODEL = {
     "planner": FLASH, "role1_architect": PRO, "role2_translator": FLASH, "role3_compiler": FLASH,
     "role4_dual_critic": FLASH,
 }
+# A reply cut off at its output ceiling is asked for once more, with this much room if the budget covers it.
+TRUNCATION_RETRY_TOKENS = 8192
+UNPARSED_NOTE = "\nThe previous reply was not one complete JSON object. Be more concise."
+TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply again with one complete JSON "
+                  "object and be compact: keep text short and case inputs small, and give only the distinct cases "
+                  "required.")
 
 
 def estimate_tokens(text: str) -> int:
@@ -144,6 +150,9 @@ class CallRecord:
     parsed: bool
     label: str
     prefix_digest: str = ""
+    finish_reason: str = "stop"
+    max_tokens: int = 0
+    diagnostic: str = ""  # TRUNCATED_JSON: cut off at max_tokens, so it did not decode
 
 
 class Provider:
@@ -213,10 +222,39 @@ class Provider:
             value = decode_json_4tier(done.text)[0]
         except JsonRecoveryError:
             value = None
+        cut_off = value is None and done.finish_reason == "length"
         self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
-                                     usd, value is not None, label, prefix_digest))
+                                     usd, value is not None, label, prefix_digest, done.finish_reason, max_tokens,
+                                     "TRUNCATED_JSON" if cut_off else ""))
         self._observe("done", **asdict(self.calls[-1]))
         return value
+
+    def call_json(self, role: str, system: str, user: str, *, label: str = "",
+                  max_tokens: int = 4096) -> dict[str, Any] | None:
+        """A reply that decodes, within at most one plain retry and at most one retry at a larger ceiling.
+
+        None when the reply still does not decode. A reply that stays cut off, or a budget that cannot cover a
+        larger one, raises TRUNCATED_JSON instead of repeating a call that must fail the same way."""
+        prompt, ceiling, reworded, raised = user, max_tokens, False, False
+        while True:
+            value = self.call(role, system, prompt, label=label, max_tokens=ceiling)
+            if value is not None:
+                return value
+            if self.calls[-1].diagnostic == "TRUNCATED_JSON":
+                cut = f"TRUNCATED_JSON: the {label or role} reply was cut off at {ceiling} output tokens"
+                if raised:
+                    raise ProviderError(f"{cut}, even when asked to be compact; ask for fewer or smaller units")
+                prompt = user + TRUNCATED_NOTE
+                ceiling = self.governor.affordable_output(
+                    role, ROLE_MODEL[role], estimate_tokens(system + prompt) + 64, TRUNCATION_RETRY_TOKENS)
+                if ceiling <= max_tokens:
+                    raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
+                                        "reply; ask for fewer or smaller units")
+                raised = True
+            elif reworded or raised:
+                return None
+            else:
+                prompt, reworded = user + UNPARSED_NOTE, True
 
     def _observe(self, phase: str, **record: Any) -> None:
         if self.observer:

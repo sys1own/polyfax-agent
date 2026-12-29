@@ -22,6 +22,9 @@ Deterministic emitters (no model writes the body), set "emitter_kind" and "emitt
   FFI_PYO3_CBINDGEN_GLUE: {} ; a python unit with one rust callee of identical input and output types.
 
 == MODE: CONTRACT ==
+Data that crosses from one language to another (a unit and a callee in a different language) MUST be one entry in
+"types" that both units use: the same flat field names, types and enum values on the producing and the consuming
+side. Never invent a second, different record for the other side.
 Reply:
 {"title": str, "summary": str, "types": {TypeName: {field: type}},
  "units": [{"name": snake_case, "language": str, "signature": "name(InType) -> OutType ! E_A|E_B",
@@ -33,6 +36,7 @@ Reply:
  "dependencies": [{"clause_id": str, "ecosystem": "cargo|pypi|npm|go|cmake_vcpkg|system_abi",
                    "package": str, "constraint": ">=1.2,<2", "source": "USER_EXPLICIT"}],
  "wire_contracts": [{"contract_id": str, "producer_lang": str, "consumer_lang": str,
+                     "source": "USER_EXPLICIT only when the request states the schemas, else PLANNER_INFERRED_APPROVED",
                      "producer_schema": JSON Schema, "consumer_schema": JSON Schema}],
  "assumptions": [{"category": "ERROR_SEMANTICS|CONCURRENCY|SCHEMA_VERSION|PERFORMANCE_BOUND|TOOLCHAIN_PIN|ENV_CONTRACT|SECURITY_POSTURE",
                   "statement": str}],
