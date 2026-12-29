@@ -82,7 +82,10 @@ requirements that look contradictory exactly as given: a solver decides, not you
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
 min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
-A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). In a
+A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every
+postcondition must hold, all of them together, for every input the preconditions allow and the unit accepts, not
+only the usual ones: before writing "after >= before" beside "after <= limit", ask what happens when "before" already
+exceeds "limit". Either the spec refuses that input, a precondition excludes it, or the predicate allows for it. In a
 postcondition `output` is the successful result itself (output.total, never output.ok.total), and it is only
 judged when the unit succeeds: never write output.err; errors belong in "spec" and are tested by cases. When there
 is nothing to add, leave the list empty. "a == x if c else y" means "(a == x) if c else y"; to compare with a
