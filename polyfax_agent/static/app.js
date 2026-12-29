@@ -75,6 +75,13 @@
     renderProjects();
   }
 
+  // The rail's tag: the first six characters of the id, more only where two projects would share them.
+  function shortTag(id) {
+    let end = 8;
+    while (end < id.length && state.projects.some((p) => p.project_id !== id && p.project_id.startsWith(id.slice(0, end)))) end += 1;
+    return id.slice(2, end);
+  }
+
   function renderProjects() {
     const query = $("project-search").value.trim().toLowerCase();
     const verdict = $("verdict-filter").value;
@@ -84,7 +91,7 @@
     if (!shown.length) list.append(el("li", "empty", state.projects.length ? "Nothing matches." : "No projects yet. Type below to start one."));
     for (const p of shown) {
       const open = button("project-open", null, () => pickProject(p.project_id).catch(report));
-      open.append(el("span", "project-name", p.name), el("span", "project-meta", badge(p.group, GROUP_BADGE[p.group]), el("span", "mono", `@project:${p.project_id.slice(2, 8)}`)));
+      open.append(el("span", "project-name", p.name), el("span", "project-meta", badge(p.group, GROUP_BADGE[p.group]), el("span", "mono", `@project:${shortTag(p.project_id)}`)));
       open.title = `@project:${p.project_id}`;
       const trash = button("project-trash", "\u00D7", () => trashProject(p.project_id).catch(report));
       trash.title = "Move to trash";
@@ -134,6 +141,18 @@
   // A leading project tag is looked up on disk first. Text after it reaches the planner only in Iterate mode,
   // as the request of a new project linked to the tagged one; it is never sent with the tag itself.
   async function openTagged(id, rest, text) {
+    // A short tag, as the rail shows it, stands for the one project whose id starts with it.
+    const short = /^(?:p_)?([0-9a-f]{6,10})$/.exec(id);
+    if (short) {
+      await loadProjects();
+      const matches = state.projects.filter((p) => p.project_id.startsWith(`p_${short[1]}`));
+      if (matches.length > 1) {
+        fillComposer(text);
+        note(`@project:${id} matches ${matches.length} projects: ${matches.map((p) => `@project:${p.project_id} (${p.name})`).join(", ")}. Write more of the id. Nothing was sent to the planner.`);
+        return;
+      }
+      if (matches.length) id = matches[0].project_id;
+    }
     let view;
     try {
       view = await api(projectUrl("", id)); // an unknown id stops here, before anything on screen changes
