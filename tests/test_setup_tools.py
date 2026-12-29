@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from polyfax_agent import cli
 from polyfax_agent.sandbox.runner import build_scrubbed_env
 from polyfax_agent.service.studio import Studio
-from polyfax_agent.storage import toolpaths
+from polyfax_agent.storage import sealing, toolpaths
 from polyfax_agent.toolchain import discovery, setup
 from polyfax_agent.web.app import create_app
 
@@ -32,7 +32,11 @@ def program(directory: Path, name: str, script: str = "") -> Path:
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    """A machine with an empty PATH directory and an empty home: each test adds what it has."""
+    """A machine with an empty PATH directory and an empty home: each test adds what it has.
+
+    The sealing engine is the one thing carried over, by its explicit override: it may have been built into an
+    external CARGO_TARGET_DIR, which this machine does not have."""
+    engine = sealing.ir_binary()
     home, path = tmp_path / "home", tmp_path / "path"
     home.mkdir()
     path.mkdir()
@@ -40,6 +44,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(path))
     for name in ("CARGO_HOME", "CARGO_TARGET_DIR", *discovery.UPSTREAM_ENV.values()):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(sealing.IR_BIN_ENV, engine)
     monkeypatch.setattr(toolpaths, "GO_DIR", str(tmp_path / "no-go"))
     return home, path
 

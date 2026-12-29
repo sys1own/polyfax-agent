@@ -743,6 +743,10 @@ class BuilderOrchestrator:
             raise PreflightError("a brownfield build needs the repository path")
         harness = BrownfieldHarness(self.repo, self.design, runner, scratch / "brownfield")
         harness.prepare()
+        if not harness.legacy.ok:
+            failing = ", ".join(sorted(harness.legacy.failed)[:5]) or "the test run did not complete"
+            raise PreflightError("BASELINE_TESTS_FAILING: the repository's own tests fail before any change, so "
+                                 f"nothing was sent to a model. Failing: {failing}\n{harness.legacy.log[-900:]}")
         base_snapshot = seal_jcs(Tag.POLYFAX_WAVE_SNAPSHOT_ROOT, harness.baseline_digests)
         upstream = "unavailable"
         if CbirBridge.available():

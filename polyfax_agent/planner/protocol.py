@@ -18,7 +18,7 @@ everything a unit needs from one must be written out in that unit's "spec".
 == CAPABILITIES ==
 Languages: rust, python, typescript, javascript, cpp20, go. Greenfield builds may mix them; a unit may call a
 listed callee in another language (JSON over a generated bridge). Brownfield patches: rust and python only.
-Pick languages from the HOST LANGUAGES "available" list; use another only when the request names it.
+Pick languages from the HOST LANGUAGES "available" list; never use one listed as unavailable.
 No network access, no third-party packages except what a repository already vendors.
 Deterministic emitters (no model writes the body), set "emitter_kind" and "emitter_spec":
   NUMERICAL_MATH_KERNEL: {"numeric":"int"|"float","outputs":{field: expr}} where expr is {"var":f},

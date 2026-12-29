@@ -52,6 +52,7 @@ from polyfax_agent.planner.card_checks import (
     without_rejection,
     witnesses,
 )
+from polyfax_agent.planner.language_preflight import require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
 from polyfax_agent.schemas.design import BuildSpec, WireContract
@@ -297,7 +298,7 @@ def host_languages() -> str:
     lines = ["available: " + ", ".join(sorted(set(REQUIRED) - set(blocked)))]
     lines += [f"unavailable: {language} ({reason})" for language, reason in sorted(blocked.items())]
     if blocked:
-        lines.append("Use an unavailable language only if the request explicitly names it.")
+        lines.append("Never draft a unit in an unavailable language: it cannot be built here.")
     return "\n".join(lines)
 
 
@@ -981,6 +982,7 @@ class PlannerService:
               acceptance: list[dict] | None = None, reference: str = "",
               reference_report: dict[str, Any] | None = None) -> ActionCard:
         request = _validate_directive(request)
+        require_buildable(request)
         payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request,
                    "entry_flow": entry_flow, "rounds": 0}
         artifacts = context.ingest(self.project, files or [])
@@ -1020,6 +1022,7 @@ class PlannerService:
         if state == "LOCKED_DISPATCHED":
             raise CardError(409, "this card was already dispatched")
         answer = _validate_directive(answer)
+        require_buildable(answer)
         context._screen("answer", answer)
         if reference is not None:
             payload.update(reference=reference, reference_report=reference_report or {})
@@ -1238,6 +1241,7 @@ class PlannerService:
         elif state not in ("NEEDS_CLARIFICATION", "REFUSED") or not payload.get("dispatched"):
             raise CardError(409, "only a dispatched card can be revised")
         answer = _validate_directive(answer)
+        require_buildable(answer)
         context._screen("answer", answer)
         design = BuildSpec.model_validate(payload["dispatched"])
         parent = witness.get("blueprint_digest_0x07")

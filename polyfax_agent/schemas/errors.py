@@ -38,6 +38,13 @@ class ToolchainFault(PolyfaxError):
         self.argv = argv
 
 
+class LanguageUnavailable(ToolchainFault):
+    """A request for a language this host cannot build, refused before any model call."""
+
+    code = "LANGUAGE_UNAVAILABLE"
+    http_status = 422
+
+
 class CallCancelled(PolyfaxError):
     """The operator stopped the run while a model call was in flight."""
 

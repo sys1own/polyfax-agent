@@ -186,3 +186,18 @@ def test_a_secret_committed_to_a_source_file_halts_before_any_repository_code_ru
     assert int(result.exit_code) == 6 and "SECRET_LEAK" in result.message, result.message
     assert FAKE_KEY not in result.message
     assert ran == [] and transport.seen == []
+
+
+# ---- DBX-05: a repository whose own tests fail is refused before any model call ---------------------------
+
+
+@needs
+def test_failing_baseline_tests_stop_the_run_before_any_spend(tmp_path):
+    broken = {"tests/test_broken.py": "def test_broken():\n    assert 1 == 2\n"}
+    repo = write_tree(tmp_path / "repo", {**LEDGER_10_FILES, **broken})
+    transport = ScriptedTransport(patch=dict(PATCHES))
+    result = run_build(tmp_path, brownfield_design(), transport, repo=repo)
+    assert int(result.exit_code) == 5, result.message
+    assert "BASELINE_TESTS_FAILING" in result.message and "test_broken" in result.message
+    assert transport.seen == [] and result.spent_usd == 0 and result.calls == []
+

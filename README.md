@@ -192,7 +192,7 @@ The tier of a build is the weakest tier among its units.
 
 | Tier | What earns it |
 |---|---|
-| `TIER_1_FORMAL_CHECKED` | Z3 proves the postconditions over linear integer arithmetic, with a satisfiable precondition. Only integer numeric kernels from the deterministic emitter qualify. |
+| `TIER_1_FORMAL_CHECKED` | Z3 proves the postconditions over linear integer arithmetic, with a satisfiable precondition. Only integer numeric kernels from the deterministic emitter qualify; a product of two inputs is outside the fragment and is not proved. |
 | `TIER_2_EMPIRICAL_HARDENED` | The fuzzer probed the unit, the blind critic probed it (model-written units), and its mutation score was measured and met the threshold. This is testing evidence, not proof. |
 | `TIER_3_INTEGRATION_BASIC` | The build and the locked checks passed, and nothing stronger is available. Every repository patch is in this tier. |
 
@@ -489,9 +489,13 @@ polyfax run --session SESSION --approve-blueprint DIGEST --approve-assumptions D
 
 `--examples` and `--hidden-cases` each take a JSON list. An example entry has `unit`, `kind` (`ok` or `nok`), `input` and `expect`; a hidden entry has `unit`, `input` and `expect`, where `expect` is `{"ok": ...}` or `{"err": "CODE"}`.
 
+With `--design`, `--examples` adds cases to a new build and `--acceptance-test` adds test files to a repository patch. A duplicate case id or test path, a destination outside the repository, or a flag the build would not check (`--examples` on a repository patch, `--acceptance-test` on a new build) is refused with exit 5.
+
+A unit whose preconditions no input can satisfy is a contradiction in the specification: it is certified as infeasible (exit 2) before anything is built. A prose request that names a target language this host cannot build is refused before any model call (exit 7, HTTP 422).
+
 ### Repository patches
 
-`--repo DIR` plans a patch to existing Rust or Python code. Existing tests must keep passing, files outside the patch must stay byte-identical, and the result is delivered as `changes.diff` (checked with `git apply --check`) or merged in an all-or-nothing step that refuses if the target changed meanwhile.
+`--repo DIR` plans a patch to existing Rust or Python code. The repository's own tests must pass before anything changes, or the run stops with `BASELINE_TESTS_FAILING` (exit 5) before any model call. Existing tests must keep passing, files outside the patch must stay byte-identical, and the result is delivered as `changes.diff` (checked with `git apply --check`) or merged in an all-or-nothing step that refuses if the target changed meanwhile.
 
 ### Cost control
 
@@ -501,7 +505,7 @@ The build cap is stored with the run and survives resume. A closing reserve (the
 
 ## 9. Sandbox and fallbacks
 
-Build and test commands run with an allowlisted program set, argument vectors with no shell, and resource limits. Secret-named environment variables are dropped, and neither `.git` nor any file named `.env` is copied into the work tree.
+Build and test commands run with an allowlisted program set, argument vectors with no shell, and resource limits. Secret-named environment variables are dropped. Neither `.git`, `.env` nor any `.env.*` file is copied into the work tree; the templates `.env.example`, `.env.sample` and `.env.template` are. A secret found in any copied file halts a repository patch (exit 6) before the repository's code runs.
 
 | Backend | When used | What it isolates |
 |---|---|---|

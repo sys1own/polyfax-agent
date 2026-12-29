@@ -30,6 +30,7 @@ from polyfax_agent.schemas.errors import (
     BudgetExhausted,
     CardError,
     IntegrityError,
+    LanguageUnavailable,
     PolyfaxError,
     PreflightError,
     ProviderError,
@@ -169,7 +170,7 @@ class ApiKeyBody(_Body):
 
 
 def _status(exc: PolyfaxError) -> int:
-    if isinstance(exc, (CardError, ServiceError, VaultError)):
+    if isinstance(exc, (CardError, ServiceError, VaultError, LanguageUnavailable)):
         return exc.http_status
     if isinstance(exc, (IntegrityError, SecurityError)):
         return 422
