@@ -4,6 +4,7 @@
   const F = window.PolyfaxFormat;
   const Inspector = window.PolyfaxInspector;
   const Terminal = window.PolyfaxTerminal;
+  const Vault = window.PolyfaxVault;
   const $ = (id) => document.getElementById(id);
 
   const MODE_NAMES = { SEED_SKELETON: "SEED", KAHN_WAVE_SYNTH: "KAHN SYNTH", LOCAL_REPAIR: "LOCAL REPAIR", PRIMAL_ARCH_PIVOT: "ARCH PIVOT", DUAL_AUDIT_AND_INFEASIBILITY: "DUAL AUDIT", TERMINATE: "TERMINATE" };
@@ -187,6 +188,7 @@
     state.projectId = id;
     state.notes = [];
     state.openFolds = new Set();
+    Vault.clearError();
     resetDeck();
     history.replaceState(null, "", `#${id}`);
     await refresh();
@@ -248,6 +250,8 @@
 
   function logClass(event) {
     const code = event.data.exit_code;
+    if (event.type === "vault_bundled") return "ok";
+    if (event.type === "vault_failed") return "bad";
     if (event.type === "terminate" || event.type === "run_finished") return code === 0 ? "ok" : code === 2 ? "proof" : code === 4 || code === 3 ? "warn" : "bad";
     if (event.type === "wave_commit") return "ok";
     if (["escalation", "halt_requested", "card_stale", "rung0_block"].includes(event.type)) return "warn";
@@ -301,6 +305,8 @@
     // Planning is over: give the card the room. A running build keeps the log open.
     if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
     Inspector.live(event);
+    // A vault change made before a reload, or in another tab, shows up without one.
+    if (["vault_bundled", "vault_removed", "vault_toggled"].includes(event.type) && age < 30) Vault.refresh().catch(report);
     if (["run_finished", "run_failed"].includes(event.type) && age < 60) { refresh().then(loadProjects).catch(report); }
     renderDeck();
     renderSpend();
@@ -402,8 +408,9 @@
     const mine = entry.role === "user";
     const node = el("div", mine ? "msg user" : "msg planner",
       el("span", "micro-label msg-who", mine ? (entry.direct ? "You \u00B7 Direct Builder" : "You") : "Flash Planner"), entry.text);
-    if (mine && ((entry.files && entry.files.length) || entry.repo)) {
-      node.append(el("span", "msg-attach", ...(entry.files || []).map((f) => badge(f, "live")), entry.repo ? badge(`repo ${entry.repo.split("/").pop()}`, "live") : null));
+    if (mine && ((entry.files && entry.files.length) || entry.repo || (entry.vault && entry.vault.length))) {
+      node.append(el("span", "msg-attach", ...(entry.files || []).map((f) => badge(f, "live")), entry.repo ? badge(`repo ${entry.repo.split("/").pop()}`, "live") : null,
+        ...(entry.vault || []).map((name) => badge(`vault ${name}`, "live"))));
     }
     return node;
   }
@@ -770,6 +777,7 @@
 
   function renderContext() {
     const context = (state.view && state.view.context) || { files: [], tokens_used: 0, token_budget: 6800 };
+    Vault.render(context);
     const pills = $("file-pills");
     pills.textContent = "";
     for (const file of context.files) {
@@ -879,7 +887,11 @@
       if (other) other.value = $("budget").value;
       renderSpend();
     });
-    $("add-file").addEventListener("click", () => $("file-input").click());
+    $("add-file").addEventListener("click", () => {
+      shell().classList.remove("rail-collapsed");
+      Vault.reveal("files", "pick-file");
+      $("file-input").click();
+    });
     $("pick-file").addEventListener("click", () => $("file-input").click());
     $("file-input").addEventListener("change", (event) => {
       uploadFiles([...event.target.files]).catch(report).finally(() => { event.target.value = ""; });
@@ -888,7 +900,7 @@
     zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("over"); });
     zone.addEventListener("dragleave", () => zone.classList.remove("over"));
     zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("over"); uploadFiles([...event.dataTransfer.files]).catch(report); });
-    $("add-repo").addEventListener("click", () => { shell().classList.remove("rail-collapsed"); $("context-box").open = true; $("repo-path").focus(); });
+    $("add-repo").addEventListener("click", () => { shell().classList.remove("rail-collapsed"); Vault.reveal("github", "github-url"); });
     $("repo-scan").addEventListener("click", () => scanRepo().catch(report));
     $("run-pause").addEventListener("click", () => halt("pause"));
     $("run-stop").addEventListener("click", () => halt("stop"));
@@ -929,6 +941,14 @@
       capabilities: () => state.capabilities,
       gates: () => (state.capabilities ? state.capabilities.gates : []),
       auditResult: () => updateAuditPill(),
+    });
+    Vault.init({
+      api,
+      report,
+      ensureProject,
+      projectId: () => state.projectId,
+      openLog: () => { $("log-box").open = true; },
+      onVault: (vault) => { if (state.view) { state.view.context = { ...state.view.context, vault }; renderContext(); } },
     });
     bind();
     keepChatPinned();

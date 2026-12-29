@@ -20,6 +20,8 @@ OWN_FILES = [p for p in STATIC.rglob("*") if p.is_file() and VENDOR not in p.par
 BANNED = ("biofax", "metafax", "mathfax", "artifax", "shbt", "ecoli", "sbml", "chassis_profile", "pathway_dossier",
           "synthesis_dossier", "math_dossier", "auto_fill", "auto-fill", "autofill")
 TABS = ("waves", "dossier", "spec", "primal", "audit")
+# Text the user reads or types against, never an address the page loads: the shape of a repository URL.
+ADDRESS_EXAMPLES = {"https://github.com/", "https://github.com/owner/repo"}
 
 
 class Page(HTMLParser):
@@ -77,7 +79,7 @@ def test_every_asset_is_local_and_present(page):
         assert "@import" not in sheet.read_text(encoding="utf-8")
     for path in OWN_FILES:
         urls = re.findall(r"https?://[^\s\"'`)<]+", path.read_text(encoding="utf-8"))
-        assert all(url.startswith("http://www.w3.org/") for url in urls), (path.name, urls)
+        assert all(url.startswith("http://www.w3.org/") or url in ADDRESS_EXAMPLES for url in urls), (path.name, urls)
 
 
 def test_every_referenced_id_exists(page):

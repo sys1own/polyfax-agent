@@ -342,3 +342,16 @@ def test_serve_command_is_wired():
                            capture_output=True, text=True, check=True).stdout
     for option in ("--projects-dir", "--provider", "--pricing", "--host", "--port", "--open"):
         assert option in shown
+
+
+def test_the_vault_routes_are_not_taken_for_a_plan_session(tmp_path):
+    _, client = make(tmp_path, ScriptedTransport())
+    project = new_project(client)
+    listed = client.get("/api/v1/plan/vault", params={"project_id": project})
+    assert listed.status_code == 200, listed.text
+    assert listed.json() == {"items": [], "count": 0, "active_count": 0, "total_tokens": 0, "active_tokens": 0,
+                             "pool_tokens": 24_000}
+    assert client.get(f"/api/v1/projects/{project}").json()["context"]["vault"] == listed.json()
+    assert client.get("/static/vault.js").status_code == 200
+    extra = client.post("/api/v1/plan/vault/bundle-github", json={"repo_url": "x", "shell": "sh"})
+    assert extra.status_code == 400 and extra.json()["error"]["code"] == "MALFORMED_REQUEST"

@@ -64,25 +64,55 @@
         <button type="button" id="undo-trash" class="ghost-btn" hidden>Undo move to trash</button>
       </section>
 
-      <details class="rail-context" id="context-box" open>
-        <summary><span class="micro-label">Plane 1 Workspace Context</span></summary>
-        <div class="context-body">
-          <div class="dropzone" id="dropzone">
-            <span>Drop .md .pdf .json .yaml .csv or code here</span>
-            <button type="button" id="pick-file" class="link-btn">Upload files</button>
+      <section class="rail-context open" id="context-box">
+        <button type="button" class="context-head" id="context-toggle" aria-expanded="true" aria-controls="context-panel" title="Show or hide workspace context and the Context Vault">
+          <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 6l3 3.5L11 6" /></svg>
+          <span class="micro-label">Workspace Context &amp; Vault</span>
+          <span class="context-pill num" id="context-pill">Empty</span>
+        </button>
+        <div class="context-panel" id="context-panel">
+          <div class="segmented tight context-tabs" id="context-tabs" role="tablist" aria-label="Add context">
+            <button type="button" role="tab" data-source="github" aria-controls="ctx-github" aria-selected="true" class="active">GitHub Repo</button>
+            <button type="button" role="tab" data-source="files" aria-controls="ctx-files" aria-selected="false">Upload Files</button>
+            <button type="button" role="tab" data-source="local" aria-controls="ctx-local" aria-selected="false">Local Repo</button>
           </div>
-          <input type="file" id="file-input" multiple hidden>
-          <ul id="file-pills" class="file-pills"></ul>
-          <div class="token-row">
-            <progress id="token-meter" max="6800" value="0" aria-label="Planner context used"></progress>
-            <span class="num" id="token-text">0 / 6,800 tok</span>
+          <div class="ctx-pane" id="ctx-github" role="tabpanel">
+            <form id="github-form" class="github-form" novalidate>
+              <input type="text" inputmode="url" id="github-url" class="well" placeholder="https://github.com/owner/repo" spellcheck="false" autocomplete="off" aria-label="Public GitHub repository address">
+              <div class="github-row">
+                <select id="github-preset" class="well" aria-label="Bundle profile">
+                  <option value="auto">Auto (Scaled)</option>
+                  <option value="compact">Compact</option>
+                  <option value="detailed">Detailed</option>
+                </select>
+                <button type="submit" id="github-bundle" class="primary-btn">Bundle</button>
+              </div>
+            </form>
+            <div class="bundle-progress" id="bundle-progress" role="status" hidden></div>
+            <div class="vault-error" id="vault-error" role="alert" hidden></div>
           </div>
-          <label class="micro-label" for="repo-path">Attach local repo (brownfield)</label>
-          <input type="text" id="repo-path" class="well" placeholder="/path/to/repository" spellcheck="false">
-          <button type="button" id="repo-scan" class="ghost-btn">Scan with context-bundler</button>
-          <div id="repo-report" class="repo-report"></div>
+          <div class="ctx-pane" id="ctx-files" role="tabpanel" hidden>
+            <div class="dropzone" id="dropzone">
+              <span>Drop .md .pdf .json .yaml .csv or code here</span>
+              <button type="button" id="pick-file" class="link-btn">Upload files</button>
+            </div>
+            <input type="file" id="file-input" multiple hidden>
+            <ul id="file-pills" class="file-pills"></ul>
+            <div class="token-row">
+              <progress id="token-meter" max="6800" value="0" aria-label="Planner context used"></progress>
+              <span class="num" id="token-text">0 / 6,800 tok</span>
+            </div>
+          </div>
+          <div class="ctx-pane" id="ctx-local" role="tabpanel" hidden>
+            <label class="micro-label" for="repo-path">Attach local repo (brownfield)</label>
+            <input type="text" id="repo-path" class="well" placeholder="/path/to/repository" spellcheck="false">
+            <button type="button" id="repo-scan" class="ghost-btn">Scan with context-bundler</button>
+            <div id="repo-report" class="repo-report"></div>
+          </div>
+          <div class="vault-head"><span class="micro-label">Context Vault</span><span class="num muted" id="vault-tokens"></span></div>
+          <ul id="vault-list" class="vault-list" aria-label="Bundled repositories"></ul>
         </div>
-      </details>
+      </section>
     </aside>
 
     <main class="studio" id="studio">
@@ -223,11 +253,23 @@
     </div>
   </section>
 
+  <dialog id="vault-modal" class="vault-modal" aria-labelledby="vault-modal-title">
+    <div class="modal-body">
+      <header class="modal-head">
+        <div><span class="micro-label">Compacted repository map &#183; Plane 1 only</span><h2 id="vault-modal-title">Repository</h2></div>
+        <button type="button" id="vault-modal-close" class="ghost-btn">Close</button>
+      </header>
+      <dl id="vault-modal-facts" class="modal-facts"></dl>
+      <pre class="code modal-spec" id="vault-modal-spec" tabindex="0"></pre>
+    </div>
+  </dialog>
+
   <script src="/static/formatters.js"></script>
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/katex/katex.min.js"></script>
   <script src="/static/terminal.js"></script>
   <script src="/static/inspector.js"></script>
+  <script src="/static/vault.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
