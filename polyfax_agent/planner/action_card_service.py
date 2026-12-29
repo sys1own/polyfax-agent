@@ -1702,7 +1702,7 @@ class PlannerService:
                 "REQUEST": payload["request"], "DESIGN": canonical_jcs(design.model_dump(mode="json")),
                 "BUILDER QUESTION": json.dumps(question), "USER ANSWER": answer,
                 "PREVIOUS REVISION": previous, "PROBLEMS TO FIX": notes})
-            previous = json.dumps(reply, sort_keys=True)[:6000]
+            previous = json.dumps(reply, ensure_ascii=False)[:6000]
             try:
                 revised = self._revised(design, reply)
             except PreflightError as exc:
