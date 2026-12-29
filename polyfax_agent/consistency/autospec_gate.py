@@ -369,7 +369,7 @@ def _output_mutants(output: Any) -> list[Any]:
     return mutants
 
 
-def _handles_wire_overflow(unit: Unit, spec: UnitDesign) -> bool:
+def handles_wire_overflow(unit: Unit, spec: UnitDesign) -> bool:
     """True when the unit declares an error code and explicitly specifies an overflow/wire-range rejection path."""
     if not unit.errors:
         return False
@@ -408,7 +408,7 @@ def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOut
         if unit.lane != "LLM_BLU_NARROW":
             continue
         spec = designs[name]
-        if not spec.postconditions or _handles_wire_overflow(unit, spec):
+        if not spec.postconditions or handles_wire_overflow(unit, spec):
             continue
         if not _has_int_output(workspace, unit.out_type) or not _has_int_arithmetic(spec.postconditions):
             continue

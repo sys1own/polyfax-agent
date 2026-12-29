@@ -7,15 +7,18 @@ import shutil
 import subprocess
 
 import pytest
-from support import QUOTA_PYTHON, ScriptedTransport, body, case, run_build
+from support import QUOTA_PYTHON, ScriptedTransport, body, case, quota_design, run_build
 from test_builder_pivot import CLAIM, OTHER_SIDE, contradictory
 
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
+from polyfax_agent.control.inner_wave_loop import salvage_inputs
 from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
 from polyfax_agent.emitters.router import BACKENDS, render_unit
 from polyfax_agent.export.packager import _added_lines
 from polyfax_agent.overlay.workspace import Runner, UnitCode, materialize, wire_reply
 from polyfax_agent.planner.action_card_service import survivor_summary
+from polyfax_agent.planner.card_checks import input_counts, review_questions, review_results
+from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.design import BuildSpec, OracleCase, UnitDesign
 from polyfax_agent.schemas.errors import PolyfaxExitCode
@@ -352,3 +355,96 @@ def test_a_clause_on_one_refuted_body_is_still_refused(tmp_path):
     script = ScriptedTransport(compile={"check_quota": body(QUOTA_PYTHON)}, analyse={"check_quota": claim})
     result = run_build(tmp_path, contradictory(), script)
     assert result.certificate_tag != 0x27 and result.exit_code == 1, result.message
+
+
+# -- DBX3-08: a large intermediate is not an error, and probes reach the top of the safe range -------------------
+
+MAX = 9007199254740991
+CLAMP_RIGHT = ('if input.a < 0 || input.b < 0 || input.cap < 0 { return Err("E_NEG"); }\n'
+               "let sum = input.a as i128 + input.b as i128;\n"
+               "Ok(Out { total: sum.min(input.cap as i128) as i64, clamped: sum > input.cap as i128 })")
+CLAMP_PANICS = CLAMP_RIGHT.replace("let sum =", "let _scale = input.a.checked_mul(input.b).unwrap();\nlet sum =")
+
+
+def clamp_design() -> BuildSpec:
+    values = [(1, 2, 10, 3, False), (5, 5, 10, 10, False), (9, 9, 10, 10, True), (0, 0, 0, 0, False),
+              (3, 0, 100, 3, False)]
+    cases = [case("clamp", i, "ok", {"a": a, "b": b, "cap": cap}, {"ok": {"total": t, "clamped": c}})
+             for i, (a, b, cap, t, c) in enumerate(values)]
+    cases += [case("clamp", 10 + i, "nok", {"a": a, "b": b, "cap": cap}, {"err": "E_NEG"})
+              for i, (a, b, cap) in enumerate([(-1, 2, 3), (1, -2, 3), (1, 2, -1)])]
+    unit = UnitDesign(name="clamp", language="rust", signature="clamp(In) -> Out ! E_NEG",
+                      spec="If a, b or cap is negative fail with E_NEG. total = min(a + b, cap); "
+                           "clamped = (a + b > cap).")
+    return BuildSpec(title="clamp", types={"In": {"a": "int", "b": "int", "cap": "int"},
+                                           "Out": {"total": "int", "clamped": "bool"}},
+                     units=(unit,), cases=tuple(cases))
+
+
+def test_the_builder_protocol_asks_for_wide_intermediates_and_honest_error_codes():
+    for wanted in ("i128", "__int128", "BigInt", "math/big", "never return a code whose stated meaning does not apply"):
+        assert wanted in POLYFAX_IMMUTABLE_COMPILER_PROTOCOL, wanted
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="cargo missing")
+def test_a_near_maximum_clamp_is_certified_and_answers_the_cap(tmp_path):
+    result = run_build(tmp_path, clamp_design(), ScriptedTransport(compile={"clamp": body(CLAMP_RIGHT)}))
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result.message
+    workspace, runner, tree = materialized(clamp_design(), tmp_path / "again", {"clamp": CLAMP_RIGHT})
+    reply = runner.run_cases(workspace, tree, [{"unit": "clamp", "input": {"a": MAX, "b": 1, "cap": 5}}])[0]
+    assert reply == {"ok": {"total": 5, "clamped": True}}
+
+
+@pytest.mark.skipif(not shutil.which("cargo"), reason="cargo missing")
+def test_an_overflow_that_shows_only_near_the_maximum_is_not_certified(tmp_path):
+    result = run_build(tmp_path, clamp_design(), ScriptedTransport(compile={"clamp": body(CLAMP_PANICS)}))
+    assert result.exit_code != PolyfaxExitCode.BUILD_CERTIFIED, result.message
+    assert any(e["type"] == "near_max_probe" for e in result.events)
+
+
+# -- DBX3-09: the second reader is given counts the host computed ------------------------------------------------
+
+def test_a_miscounted_csv_case_is_put_beside_its_real_field_count():
+    unit = UnitDesign(name="parse", language="python", signature="parse(In) -> Out ! E_LIMIT",
+                      spec="Fail with E_LIMIT when the row has more than 100 comma-separated fields. n is the count.")
+    row = ",".join(["1"] * 99)
+    locked = {"case_id": "parse-1", "unit": "parse", "input_jcs": json.dumps({"row": row}),
+              "expect_jcs": '{"err":"E_LIMIT"}'}
+    design = BuildSpec(title="csv", types={"In": {"row": "string"}, "Out": {"n": "int"}}, units=(unit,),
+                       cases=(placeholder_case("parse"),))
+    question = review_questions(design, ["parse"], [locked], {})[0]
+    assert question["counts"] == {"row": {"chars": 197, "comma_fields": 99}} and "expect" not in question
+    assert "never count by eye" in PLANNER_PROTOCOL
+    review = review_results(design, [locked], {}, [{"answers": [
+        {"id": "parse-1", "kind": "ok", "expect": {"ok": {"n": 99}}}]}], "count the fields")
+    assert [d["expect_jcs"] for d in review["disputes"]] == ['{"err":"E_LIMIT"}']
+
+
+def test_input_counts_cover_lists_lines_and_code_points():
+    counts = input_counts({"items": ["\U0001f680\U0001f680", "a;b"], "text": "a,b\nc\n", "n": 3})
+    assert counts["items"] == {"len": 2} and counts["items[0]"] == {"chars": 2}
+    assert counts["items[1]"] == {"chars": 3, "semicolon_fields": 2}
+    assert counts["text"] == {"chars": 6, "lines": 2, "comma_fields": [2, 1]} and "n" not in counts
+
+
+# -- DBX3-10: a cut-off critic reply is salvaged, or asked for once more -----------------------------------------
+
+CUT_WHOLE = '{"inputs": [{"used": 1, "amount": 2, "limit": 10}, {"used": 2, "amo'
+CUT_EMPTY = '{"inputs": [{"used": 111111111111111111111'
+GOOD = {"inputs": [{"used": 1, "amount": 2, "limit": 10}, {"used": 9, "amount": 9, "limit": 10}]}
+
+
+def test_only_complete_objects_are_salvaged():
+    assert salvage_inputs(CUT_WHOLE) == [{"used": 1, "amount": 2, "limit": 10}]
+    assert salvage_inputs(CUT_EMPTY) == [] and salvage_inputs("no json") == []
+    assert salvage_inputs('{"inputs": [12, "x", {"a": 1}, {"a": ') == [{"a": 1}]
+
+
+@pytest.mark.parametrize("replies, asked, proposed", [([CUT_WHOLE], 1, 1), ([CUT_EMPTY, GOOD], 2, 2)])
+def test_a_cut_off_critic_reply_still_runs_the_critic(tmp_path, replies, asked, proposed):
+    script = ScriptedTransport(compile={"check_quota": body(QUOTA_PYTHON)}, falsify={"check_quota": list(replies)})
+    result = run_build(tmp_path, quota_design("python"), script)
+    assert result.exit_code == PolyfaxExitCode.BUILD_CERTIFIED, result.message
+    assert [e["proposed"] for e in result.events if e["type"] == "dual"] == [proposed]
+    assert not [e for e in result.events if e["type"] == "dual_skipped"]
+    assert [mode for mode, _ in script.seen].count("FALSIFY") == asked

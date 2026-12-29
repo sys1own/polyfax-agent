@@ -389,6 +389,11 @@ class Provider:
         self._observe("done", **asdict(self.calls[-1]))
         return value
 
+    @property
+    def unparsed_reply(self) -> str:
+        """The text of the last reply that did not decode, or ""."""
+        return self._unparsed
+
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
                   max_tokens: int = 4096) -> dict[str, Any] | None:
         """A reply that decodes, within at most one plain retry and at most one retry at a larger ceiling.

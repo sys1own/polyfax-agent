@@ -767,20 +767,24 @@ class BuilderOrchestrator:
             self._check_halt()
             self._record_prefix(compiler)
             spec = harness.specs[name]
+            inputs, skipped = None, "no usable critic inputs"
             try:
                 inputs = synthesizer.falsify(unit)
             except BudgetExhausted:
-                self.emit("dual_skipped", unit=name, reason="budget")
-                continue
+                skipped = "budget"
+            found = list(harness.near_max_violations(name))
+            if found:
+                self.emit("near_max_probe", unit=name, confirmed=len(found))
             if inputs is None or not dual_falsifier.admitted(ws, unit, inputs, spec.preconditions):
-                self.emit("dual_skipped", unit=name, reason="no usable critic inputs")
-                continue
-            self.critic_inputs += inputs
-            execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
-            found = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
-                                          spec.postconditions)
-            self.dual_checked.add(name)
-            self.emit("dual", unit=name, proposed=len(inputs), confirmed=len(found))
+                self.emit("dual_skipped", unit=name, reason=skipped)
+            else:
+                self.critic_inputs += inputs
+                execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
+                confirmed = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
+                                                  spec.postconditions)
+                self.dual_checked.add(name)
+                self.emit("dual", unit=name, proposed=len(inputs), confirmed=len(confirmed))
+                found = [*confirmed, *found]
             if found:
                 self._pool(tuple(found[:4]))
                 self._repair_after_dual(harness, synthesizer, compiler, name, total_waves)

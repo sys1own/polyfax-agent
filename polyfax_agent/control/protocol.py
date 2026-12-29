@@ -53,10 +53,15 @@ provided in scope as WIRE_INT_MIN and WIRE_INT_MAX), and every float output MUST
 i64::checked_add, i64::checked_mul, i64::from_str), C++ std::int64_t, Go int64, and Python int all allow values
 outside +/-9007199254740991, and Rust/C++/Python/Go/JS floats can produce NaN or Infinity. Whenever you perform
 arithmetic, summation, or string-to-int parsing (or float division/scaling that may overflow or divide by zero),
-check inputs/intermediates/results against WIRE_INT_MIN..=WIRE_INT_MAX (using wider math such as i128 in Rust,
-__int128/bounds checks in C++, overflow-safe bounds checks in Go, range checks in Python, Number.isSafeInteger in
-TS/JS) and check floats for finiteness; return the contract's declared error code whenever a value would leave
-wire range or become non-finite. Check for invalid input before doing arithmetic.
+do the intermediate steps in a wider, overflow-safe type: i128 in Rust, __int128 in C++20, BigInt in
+TypeScript/JavaScript, math/big or explicit overflow checks (math/bits) in Go, and Python's unbounded int. Then
+check each value you return against WIRE_INT_MIN..=WIRE_INT_MAX (Number.isSafeInteger in TS/JS) and check floats
+for finiteness. A large intermediate is not itself an error: min(a + b, cap) with a near the maximum returns cap.
+Refuse an intermediate only where the contract says intermediates must be in range. When a returned value would
+leave wire range or become non-finite, return the error code the contract declares for that. An error code means
+only what the contract says it means: never return a code whose stated meaning does not apply to the input (a
+"negative input" code for a large positive sum is wrong), even when no other code fits.
+Check for invalid input before doing arithmetic.
 When the obligations give an order for error checks, follow it; otherwise check errors in the order the
 specification lists them, before computing a result.
 Except for enforcing the wire invariants above when the contract declares an error for invalid or out-of-range

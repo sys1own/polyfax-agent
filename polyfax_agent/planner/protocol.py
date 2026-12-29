@@ -225,6 +225,8 @@ alone, step by step, what the unit returns for that input: the order of checks, 
 equality, and the type each piece of text is parsed into (a float flag accepts "4.5", an integer flag does not).
 Do not assume an input is meant to be accepted or refused. Reply:
 {"answers": [{"id": the entry's id, "kind": "ok"|"nok", "expect": {"ok": {..}} or {"err": "E_CODE"}}], "parts": []}
+"counts", when an entry has it, gives the exact length of each list and string in that input, its lines and its
+delimited fields per line, computed by the host: use those numbers and never count by eye.
 "kind" is "nok" for an error or a refusal carried in a status or flag field. Where the spec does not settle the
 result, write "expect": null instead of choosing one. Answer every entry.
 When "READ AGAIN" is given, those inputs have changed since "INPUTS": answer only its entries, each worked out

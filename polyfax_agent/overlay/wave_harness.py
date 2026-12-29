@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls
+from polyfax_agent.consistency.autospec_gate import handles_wire_overflow
+from polyfax_agent.emitters.model import WIRE_INT_MAX, Unit, Workspace, drop_nulls
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.workspace import (
     Runner,
@@ -384,6 +385,32 @@ class Harness:
         distinct = list({json.dumps(value): value for value in usable}.values())  # one run per spelling
         return dual_falsifier.split_answers(
             names, distinct, lambda cases: self.runner.run_cases(self.ws, self.current, cases))
+
+    def near_max_violations(self, name: str) -> list[DualFalsifierWitness]:
+        """Host probes at the top of the safe integer range: a crash, a timeout, a false postcondition or an
+        undeclared error there is a defect. A declared code used for the wrong reason cannot be seen from outside."""
+        unit, spec = self.ws.units[name], self.specs[name]
+        found = dual_falsifier.replay(
+            self.ws, unit, self._near_max_inputs(name),
+            lambda cases: self.runner.run_cases(self.ws, self.current, cases), "HOST_FUZZER", spec.preconditions,
+            spec.postconditions)
+        # A result beyond the wire range is the contract's fault unless it declares a code for that.
+        return [w for w in found if handles_wire_overflow(unit, spec)
+                or w.violated_id not in ("SCHEMA_VIOLATION", "OUTPUT_SCHEMA")]
+
+    def _near_max_inputs(self, name: str) -> list[Any]:
+        """Each pair of integer fields at the top of the safe range, the rest as in a locked case: an intermediate
+        that overflows, or a clamp applied too late, only shows there."""
+        fields = [f for f, ref in self.ws.fields(self.ws.units[name].in_type) if ref.kind == "int"]
+        cases = self.cases_for((name,))
+        if not fields or not cases:
+            return []
+        base = next((c["input"] for c in cases if "ok" in c["expect"]), cases[0]["input"])
+        probes = []
+        for first in fields:
+            for second in [f for f in fields if f != first] or [first]:
+                probes += [{**base, first: WIRE_INT_MAX, second: other} for other in (1, WIRE_INT_MAX)]
+        return probes[:40]
 
     def commit(self, outcome: WaveOutcome, codes: dict[str, UnitCode]) -> str:
         """Atomically promote the verified staging tree."""

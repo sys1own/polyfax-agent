@@ -275,14 +275,52 @@ def with_constants_stated(design: BuildSpec, redrawn: BuildSpec, gaps: set[tuple
 
 # ---- the independent second reading ---------------------------------------------------------------------------
 
+_DELIMITERS = ((",", "comma"), ("\t", "tab"), (";", "semicolon"))
+_MAX_COUNTED = 40
+
+
+def input_counts(value: Any) -> dict[str, dict[str, Any]]:
+    """Exact sizes of every list and string in one input, keyed by path. A reader that counts 99 fields by eye
+    reads 101; the host does not."""
+    counts: dict[str, dict[str, Any]] = {}
+
+    def walk(item: Any, path: str) -> None:
+        if len(counts) >= _MAX_COUNTED:
+            return
+        if isinstance(item, str):
+            lines = (item[:-1] if item.endswith("\n") else item).split("\n")
+            found: dict[str, Any] = {"chars": len(item)}
+            if len(lines) > 1:
+                found["lines"] = len(lines)
+            for mark, word in _DELIMITERS:
+                if mark in item:
+                    fields = [line.count(mark) + 1 for line in lines]
+                    found[f"{word}_fields"] = fields[0] if len(fields) == 1 else fields[:32]
+            counts[path or "input"] = found
+        elif isinstance(item, list):
+            counts[path or "input"] = {"len": len(item)}
+            for index, entry in enumerate(item):
+                walk(entry, f"{path}[{index}]")
+        elif isinstance(item, dict):
+            for key, entry in item.items():
+                walk(entry, f"{path}.{key}" if path else str(key))
+
+    walk(value, "")
+    return counts
+
+
+def _question(identifier: str, unit: str, value: Any) -> dict[str, Any]:
+    counts = input_counts(value)
+    return {"id": identifier, "unit": unit, "input": value, **({"counts": counts} if counts else {})}
+
+
 def review_questions(design: BuildSpec, names: list[str], cases: list[dict[str, Any]],
                      impossible: dict[str, Any]) -> list[dict[str, Any]]:
     """The inputs a second reader is asked about: never the expected values, never the kind."""
-    asked = [{"id": c["case_id"], "unit": c["unit"], "input": json.loads(c["input_jcs"])}
-             for c in cases if c["unit"] in names]
+    asked = [_question(c["case_id"], c["unit"], json.loads(c["input_jcs"])) for c in cases if c["unit"] in names]
     for unit in design.units:
         if unit.name in names:
-            asked += [{"id": f"{contract_key(unit, design.types)}-{n}", "unit": unit.name, "input": json.loads(value)}
+            asked += [_question(f"{contract_key(unit, design.types)}-{n}", unit.name, json.loads(value))
                       for n, value in enumerate(_inputs(impossible, contract_key(unit, design.types)))]
     return asked
 

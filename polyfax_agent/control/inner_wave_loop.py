@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -47,6 +48,26 @@ def parse_escalation(reply: dict[str, Any], unit_name: str, uid: str, spec_text:
     return Escalation(
         unit_name, uid, kind if kind in WITNESS_KINDS else WITNESS_KINDS[0], str(body.get("ambiguous", ""))[:300],
         tuple(str(b)[:200] for b in behaviors[:4]), str(body.get("minimal_repro_trace", ""))[:600])
+
+
+COMPACT_CRITIC = ("Your last reply was cut off or was not one JSON object with inputs. Reply with at most 6 inputs, "
+                  "each under 200 characters, with no long or repeated filler.")
+
+
+def salvage_inputs(text: str) -> list[Any]:
+    """The complete objects at the start of a broken reply's "inputs" array."""
+    found = re.search(r'"inputs"\s*:\s*\[', text)
+    if not found:
+        return []
+    decoder, position, inputs = json.JSONDecoder(), found.end(), []
+    while True:
+        position = re.compile(r"[\s,]*").match(text, position).end()
+        try:
+            value, position = decoder.raw_decode(text, position)
+        except (ValueError, RecursionError):
+            return inputs
+        if isinstance(value, dict):
+            inputs.append(value)
 
 
 class Synthesizer:
@@ -105,8 +126,14 @@ class Synthesizer:
                         str(reply.get("contract_clause") or "")[:300], str(reply.get("why") or "")[:300], True)
 
     def falsify(self, unit: Unit) -> list[Any] | None:
-        """Role 4: blind to every implementation, its inputs are judged only by the host."""
-        reply = self._call("role4_dual_critic", f"MODE: FALSIFY\nTARGET uid={unit.uid} name={unit.name}", {},
-                           f"falsify:{unit.name}")
-        inputs = reply.get("inputs") if reply else None
-        return inputs[:12] if isinstance(inputs, list) else None
+        """Role 4: blind to every implementation, its inputs are judged only by the host. A reply that is cut off
+        or malformed keeps its complete inputs; with none, it is asked for once more, small."""
+        header = f"MODE: FALSIFY\nTARGET uid={unit.uid} name={unit.name}"
+        for details, penalty in (({}, 0.0), ({"LIMITS": COMPACT_CRITIC}, 0.15)):
+            reply = self.provider.call(
+                "role4_dual_critic", self.compiler.prefix, self.compiler.task(header, details),
+                label=f"falsify:{unit.name}", prefix_digest=self.compiler.prefix_digest, frequency_penalty=penalty)
+            inputs = reply.get("inputs") if reply else salvage_inputs(self.provider.unparsed_reply)
+            if isinstance(inputs, list) and inputs:
+                return inputs[:12]
+        return None
