@@ -235,7 +235,7 @@ If the builder stops on a behaviour the specification does not decide, an **Esca
 
 ### Around the chat
 
-- **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. A message that starts with such a tag is looked up on disk first, and the tag itself is never sent to the planner. Text after it is sent only in Iterate mode, to the child project. Below it, the collapsible Workspace Context and Vault panel, described next.
+- **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. The ID may be shortened to its first six or more characters, as the list shows it; a prefix that two projects share is refused. A message that starts with such a tag is looked up on disk first, and the tag itself is never sent to the planner. Text after it is sent only in Iterate mode, to the child project. Below it, the collapsible Workspace Context and Vault panel, described next.
 - **Telemetry deck.** The controller stage strip, phase and clock, waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows.
 
 ### Workspace context and the Context Vault
