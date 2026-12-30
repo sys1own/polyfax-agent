@@ -1679,6 +1679,13 @@ class PlannerService:
         except (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError) as exc:
             self._say(payload, f"Rehearsal skipped: {exc}")
             return design, outcome
+        # The builder writes from the same contract, so the approver is told where a body written from it went wrong.
+        for unit, identifiers in found.unmet.items():
+            note = (f"A rehearsal wrote {unit} from the contract alone, and it did not give the confirmed answer for "
+                    f"{', '.join(identifiers[:6])} even after being shown the difference. Either that code was wrong "
+                    "or the contract is unclear there; if the contract is unclear, the build stops on these cases.")
+            payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+            self._say(payload, note)
         candidates = [OracleCase(**c) for c in found.cases]
         # A drafted case the first reading left unanswered, and that the body answers differently, is asked about too.
         read = set(review.get("checked", []))

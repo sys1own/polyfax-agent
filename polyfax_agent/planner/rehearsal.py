@@ -55,6 +55,7 @@ class Rehearsal:
     answers: dict[str, str] = field(default_factory=dict)  # case id -> what the first body returns for it
     scores: dict[str, tuple[int, int, int]] = field(default_factory=dict)  # unit -> (faults, unnoticed, told apart)
     skipped: list[str] = field(default_factory=list)
+    unmet: dict[str, list[str]] = field(default_factory=dict)  # unit -> confirmed cases its body still got wrong
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -217,12 +218,15 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
                 answer = _answer(reply, spec, unit, case["input"])
                 if answer is not None:
                     found.answers[case["case_id"]] = answer
-        wrong = [describe(case, reply, unit=unit) for case, reply in zip(cases, replies, strict=True)
+        wrong = [(case, reply) for case, reply in zip(cases, replies, strict=True)
                  if case["case_id"] in confirmed and not case_passes(reply, case["expect"])]
         if not wrong:
             return code
-        if attempt == 0:
-            code = _write(synthesizer, runner, ws, root, name, "\n".join(wrong[:4])[:1500], code.body)
+        if attempt == 1:
+            found.unmet[name] = [case["case_id"] for case, _ in wrong]
+        else:
+            shown = "\n".join(describe(case, reply, unit=unit) for case, reply in wrong[:4])[:1500]
+            code = _write(synthesizer, runner, ws, root, name, shown, code.body)
     write_text(root, *unit_source(ws, unit, None))
     return None
 

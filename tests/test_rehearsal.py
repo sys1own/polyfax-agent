@@ -113,6 +113,7 @@ def test_a_body_that_contradicts_a_confirmed_case_is_mended_once_or_left_out(tmp
     stubborn = ScriptedTransport(compile={"meets": wrong})
     found = rehearse(design, _provider(tmp_path / "again", stubborn), confirmed=confirmed)
     assert found.skipped == ["meets"] and not found.cases and len(stubborn.payloads) == 2
+    assert "meets-0" in found.unmet["meets"]
 
 
 # ---- what the planner does with it ---------------------------------------------------------------------------
@@ -162,6 +163,14 @@ def test_the_body_and_the_reader_correct_a_case_that_reconciliation_left_dispute
     assert identifier not in held[0] and len(held[0]) == len(cases) - 1, "the body is held to the confirmed cases only"
     fixed = next(c for c in planner.design(card.plan_session_id).cases if c.case_id == identifier)
     assert json.loads(fixed.expect_jcs) == {"ok": truth}
+
+
+def test_the_card_says_where_a_body_written_from_the_contract_went_wrong(tmp_path, monkeypatch):
+    monkeypatch.setattr(action_card_service, "rehearse",
+                        lambda design, provider, **how: Rehearsal(unmet={"check_quota": ["check_quota-2"]}))
+    card = _planner(tmp_path, Reviewer(quota_truth, planner=planner_replies())).draft(QUOTA)
+    assert "check_quota-2" in " ".join(card.checks["notes"])
+    assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"], "a warning, not a decision"
 
 
 def test_a_draft_is_rehearsed_from_its_own_contract(tmp_path):
