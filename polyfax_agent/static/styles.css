@@ -300,6 +300,22 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 .notice { font-size: 12px; color: var(--text-dim); margin: 0; }
 .notice.warn { color: var(--warn); }
 
+/* ---------- extension builds ---------- */
+.extension { display: flex; flex-direction: column; gap: 7px; border: 1px solid var(--border-purple); border-radius: 9px; padding: 9px 10px; background: var(--bg-well); }
+.extension p { margin: 0; }
+.ext-base { font-size: 11px; overflow-wrap: anywhere; }
+.ext-group { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ext-items { display: flex; flex-wrap: wrap; gap: 5px; }
+.ext-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%; border: 1px solid var(--border-strong); border-radius: 999px; padding: 1px 10px; font-size: 11.5px; overflow-wrap: anywhere; }
+.ext-chip.pinned { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
+.ext-chip.pinned::before { content: ""; width: 7px; height: 5px; margin-top: 3px; border-radius: 1px; background: currentColor; box-shadow: 0 -4px 0 -2px var(--bg-well), 0 -5px 0 -1px currentColor; }
+.ext-chip.modified { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn); }
+.ext-chip.added { border-color: var(--proof-line); background: var(--proof-bg); color: var(--proof); }
+.ext-chip.removed { border-color: var(--rose-line); background: var(--rose-bg); color: var(--rose); }
+.ext-tag { font-size: 10px; color: var(--text-dim); border-left: 1px solid var(--border-strong); padding-left: 5px; }
+.revisions button.active { border-color: var(--border-turquoise); color: var(--turquoise); }
+.grow-mode button.active { border-color: var(--border-turquoise); }
+
 /* ---------- composer ---------- */
 .composer { position: relative; flex: none; background: var(--bg-chrome); border-top: 1px solid var(--border-subtle); padding: 8px 14px 9px; display: flex; flex-direction: column; gap: 6px; }
 .composer-top { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -421,8 +437,11 @@ th { color: var(--text-muted); font-weight: 600; background: var(--bg-card); }
 @media (max-width: 1320px) {
   .airgap-pill { font-size: 10.5px; padding: 2px 8px; }
   .composer-top { gap: 6px; }
-  .composer-top .segmented button { padding-left: 8px; padding-right: 8px; }
+  .composer-top .segmented button { padding-left: 6px; padding-right: 6px; font-size: 11.5px; }
   .composer-top .link-btn { padding: 2px 1px; }
+  .topbar, .top-left, .top-right { gap: 6px; }
+  .top-right { font-size: 11px; }
+  .top-right .pill, .top-left .pill { padding-left: 7px; padding-right: 7px; }
   .tabs [role="tab"] { padding-left: 3px; padding-right: 3px; font-size: 10.5px; }
   .hex, .amber-dot { margin-right: 3px; }
   .hud { gap: 3px 5px; padding: 0 10px 7px; font-size: 10.5px; }

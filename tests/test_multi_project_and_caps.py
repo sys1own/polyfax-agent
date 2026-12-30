@@ -318,7 +318,11 @@ def test_browser_auto_new_project_active_indicator_and_phase_timer(tmp_path):
         assert page.locator("#hud-clock").get_attribute("data-phase") == "build"
         assert page.locator("#hud-clock").inner_text().startswith("Build ")
 
-        # Prompt 2 sent directly in chat WITHOUT clicking + New -> auto-creates Project 2 with parent = Project 1
+        # A certified project grows in place by default; "New Project" sends Prompt 2 to Project 2, whose parent
+        # is Project 1
+        page.wait_for_selector("#grow-extend.active")
+        assert page.locator("#grow-extend").inner_text() == "Extend Build (v1 \u2192 v2)"
+        page.click("#grow-new")
         page.fill("#prompt", "Check a quota for project two.")
         page.press("#prompt", "Enter")
 

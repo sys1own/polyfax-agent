@@ -33,7 +33,7 @@
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null,
     timer: { phase: "idle", planStart: null, planEnd: null, buildStart: null, buildEnd: null },
-    renaming: false, scrollActive: false,
+    renaming: false, scrollActive: false, grow: "extend", revision: null, revisionView: null,
     telemetry: {}, hud: {}, loading: 0,
     budgetProject: null, cardEditEpoch: 0, acceptedChecks: new Set(),
     plannerBudget: { spent: null, reserved: 0, cap: null },
@@ -112,6 +112,15 @@
   const badge = (text, kind) => el("span", `badge ${kind || ""}`, text);
   const projectUrl = (suffix = "", id = state.projectId) => `/api/v1/projects/${id}${suffix}`;
   const run = () => state.view && state.view.run;
+  // The revision the inspector shows: an earlier one when picked in the switcher, else the latest run.
+  const inspected = () => (state.revision && state.revisionView && state.revisionView.run_id === state.revision ? state.revisionView : run());
+  // The certified build a follow-up grows: the last one of this project that can be extended.
+  // A build that is running, or paused on a question, is answered first: nothing is grown from under it.
+  const extendHead = (view = state.view) => {
+    const r = view && view.run;
+    if (r && (r.active || r.certificate_tag === 0x27)) return null;
+    return [...((view && view.runs) || [])].reverse().find((item) => item.extendable) || null;
+  };
   const card = () => state.view && state.view.card;
   const busy = () => state.planning || Boolean(run() && run().active);
   const committedWaves = (r) => (r.completed_waves || []).length;
@@ -260,6 +269,7 @@
 
   function shouldCreateNewProjectForPrompt(view, mode) {
     if (!state.projectId || !view) return true;
+    if (extendHead(view)) return state.grow === "new"; // a certified project grows in place unless asked not to
     const r = view.run;
     if (r) {
       // Only stay in the project when actively paused on a mid-build EscalationWitness (0x27).
@@ -373,6 +383,8 @@
     closeStream();
     state.projectId = null;
     state.view = null;
+    state.revision = null;
+    state.revisionView = null;
     state.notes = [];
     state.renaming = false;
     history.replaceState(null, "", location.pathname);
@@ -387,6 +399,9 @@
     state.openFolds = new Set();
     state.renaming = false;
     state.scrollActive = true;
+    state.grow = "extend";
+    state.revision = null;
+    state.revisionView = null;
     Vault.clearError();
     resetDeck();
     history.replaceState(null, "", `#${id}`);
@@ -435,7 +450,10 @@
     if (!p) return ["", ""];
     if (state.planning) return ["PLANNING", "live"];
     const r = run();
-    if (r) {
+    const pending = card() && card().card;
+    // A card that would grow the certified build speaks for the project while it waits.
+    const growing = Boolean(pending && pending.extension && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(pending.card_state));
+    if (r && !(growing && !r.active)) {
       if (r.active) return ["BUILDING", "live"];
       return [r.group || p.group || "DRAFT", GROUP_BADGE[r.group || p.group] || ""];
     }
@@ -493,6 +511,67 @@
     renameBtn.hidden = state.renaming;
   }
 
+  // ---- revisions ----------------------------------------------------------------------------------------
+
+  // Every certified revision, and the latest run when it is something else, so it can still be inspected.
+  function shownRevisions() {
+    const runs = (state.view && state.view.runs) || [];
+    return runs.filter((r, index) => r.certified || index === runs.length - 1).filter((r) => r.revision !== null || r.active);
+  }
+
+  function renderRevisions() {
+    const box = $("revisions");
+    const shown = shownRevisions();
+    box.textContent = "";
+    box.hidden = shown.length < 2;
+    if (box.hidden) return;
+    const latest = run() && run().run_id;
+    for (const item of shown) {
+      const chosen = (state.revision || latest) === item.run_id;
+      const label = item.active ? "building" : item.certified ? `v${item.revision}` : `v${item.revision} not certified`;
+      const node = button(chosen ? "active" : "", label, () => showRevision(item.run_id).catch(report));
+      node.setAttribute("role", "radio");
+      node.setAttribute("aria-checked", String(chosen));
+      node.dataset.run = item.run_id;
+      node.title = `${item.run_id}${item.verdict ? ` ${item.verdict}` : ""}${item.parent_run_id ? `, extends ${item.parent_run_id}` : ""}`;
+      box.append(node);
+    }
+  }
+
+  async function showRevision(runId) {
+    const id = state.projectId;
+    if (run() && run().run_id === runId) {
+      state.revision = null;
+      state.revisionView = null;
+    } else {
+      const view = await api(projectUrl(`/runs/${runId}`, id));
+      if (state.projectId !== id) return;
+      state.revision = runId;
+      state.revisionView = view;
+    }
+    openInspector();
+    renderRevisions();
+    Inspector.setRun(inspected() || null);
+  }
+
+  // The composer says where the next request goes once there is a certified build to grow.
+  function renderGrow() {
+    const head = extendHead();
+    const box = $("grow-mode");
+    box.hidden = !head || state.compose === "command";
+    for (const item of box.children) {
+      item.classList.toggle("active", item.dataset.grow === state.grow);
+      item.setAttribute("aria-checked", String(item.dataset.grow === state.grow));
+    }
+    if (head) $("grow-extend").textContent = `Extend Build (v${head.revision} \u2192 v${head.revision + 1})`;
+    if (state.compose !== "command") {
+      $("prompt").placeholder = head && state.grow === "extend"
+        ? `Describe what to add or change. Certified units that the change does not touch are reused from v${head.revision}.`
+        : state.compose === "direct" ? "Direct Builder: one pass, then you approve the inferred assumptions before anything is built."
+          : "Describe the system you want built. The planner drafts a card; nothing is built until you approve it.";
+    }
+  }
+
   function startRename() {
     if (!state.view || !state.view.project) return;
     state.renaming = true;
@@ -519,14 +598,17 @@
   }
 
   function renderAll() {
+    if (state.revision && !shownRevisions().some((r) => r.run_id === state.revision)) state.revision = null;
     renderProjects();
     renderActiveProject();
+    renderRevisions();
+    renderGrow();
     renderContext();
     renderStream();
     renderDeck();
     renderSpend();
     syncBudget();
-    Inspector.setRun(run() || null);
+    Inspector.setRun(inspected() || null);
     Terminal.setWorkspace(state.projectId, state.view ? state.view.workspace_dir : "");
   }
 
@@ -720,7 +802,7 @@
     if (["card_ready", "plan_failed"].includes(event.type)) stopPlanTimer(event.ts);
     // Planning is over: give the card the room. A running build keeps the log open.
     if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
-    Inspector.live(event);
+    if (!state.revision) Inspector.live(event);
     // A vault change made before a reload, or in another tab, shows up without one.
     if (["vault_bundled", "vault_removed", "vault_toggled"].includes(event.type) && age < 30) Vault.refresh().catch(report);
     // The end of the run on screen is acted on however late it arrives, or whatever the browser's clock says.
@@ -966,6 +1048,43 @@
     return row;
   }
 
+  // What an extension reuses, changes, adds and takes away, before anything is approved.
+  function extensionBlock(c) {
+    const x = c.extension;
+    const cost = c.cost_projection;
+    const group = (kind, title, items) => (items.length
+      ? el("div", `ext-group ${kind}`, el("span", "micro-label", title), el("div", "ext-items", ...items)) : null);
+    const pinned = x.pinned.map((name) => {
+      const again = x.rechecked.includes(name);
+      const chip = el("span", "ext-chip pinned", el("span", "mono", name), again ? el("span", "ext-tag", "re-verify") : null);
+      chip.title = again ? "Same code as the certified parent; a callee changed, so it is tested and audited again."
+        : "Same code as the certified parent. No model call.";
+      return chip;
+    });
+    const modified = x.modified.map((change) => el("span", "ext-chip modified", el("span", "mono", `~ ${change.name}`),
+      ...change.change_reasons.map((reason) => el("span", "ext-tag", reason.replace(/_/g, " ").toLowerCase()))));
+    const added = x.added.map((unit) => el("span", "ext-chip added", el("span", "mono", `+ ${unit.name}`),
+      el("span", "ext-tag", unit.language), el("span", "ext-tag", unit.lane),
+      unit.callees.length ? el("span", "ext-tag", `calls ${unit.callees.join(", ")}`) : null));
+    const removed = x.removed.map((name) => el("span", "ext-chip removed", el("span", "mono", `- ${name}`)));
+    const contracts = [
+      x.new_types.length ? `new types ${x.new_types.join(", ")}` : "",
+      x.changed_types.length ? `changed types ${x.changed_types.join(", ")}` : "",
+      ...x.new_contracts,
+    ].filter(Boolean).join(" \u00B7 ");
+    const block = el("section", "extension",
+      el("div", "row", badge(`EXTENSION \u00B7 v${x.revision_number - 1} \u2192 v${x.revision_number}`, "proof"),
+        el("span", "mono muted ext-base", `Base ${x.parent_run_id}`)),
+      group("pinned", "Pinned & reused (0 LLM)", pinned),
+      group("modified", "Modified (~)", modified),
+      group("added", "Added (+)", added),
+      group("removed", "Removed (-)", removed),
+      contracts ? el("p", "sig", contracts) : null,
+      cost.reused_units === undefined ? null : el("p", "notice", `Delta build: ${cost.llm_units} unit(s) to write, reusing ${cost.reused_units} verified unit(s). Building everything again was projected at ${F.usd(cost.full_rebuild_expected_usd)}.`));
+    block.id = "extension-contract";
+    return block;
+  }
+
   function actionCard(view) {
     const c = view.card;
     const shape = view.shape;
@@ -1013,6 +1132,8 @@
       el("span", "", "LLM BLUs ", el("b", "num", String(shape.model_compiled.length))),
       lockDigest ? el("span", "", "INIT_LOCK ", el("b", "mono digest", F.digest(lockDigest))) : el("span", "", "INIT_LOCK ", el("b", "", "void"))));
 
+    if (c.extension) node.append(extensionBlock(c));
+
     const problems = [...(c.autospec_audit.findings || []), ...(c.open_questions || [])];
     if (problems.length && !stale) node.append(el("p", "notice warn", problems.slice(0, 5).join(" \u00B7 ")));
 
@@ -1055,7 +1176,8 @@
     const units = view.design.units.map((u) => {
       const spec = readOnly ? el("p", "", u.spec) : editable(u.spec, `Specification of ${u.name}`, (value) => saveEdits({ units: [{ name: u.name, spec: value }] }), dirty);
       return el("div", "unit",
-        el("div", "row", el("b", "mono", u.name), badge(u.language), u.emitter_kind ? badge(u.emitter_kind, "ok") : badge("LLM BLU", "live")),
+        el("div", "row", el("b", "mono", u.name), badge(u.language), u.emitter_kind ? badge(u.emitter_kind, "ok") : badge("LLM BLU", "live"),
+          c.extension && c.extension.pinned.includes(u.name) ? badge("pinned", "ok") : null),
         el("div", "sig", u.signature), spec,
         u.preconditions.length ? el("p", "sig", `requires ${u.preconditions.join("; ")}`) : null,
         u.postconditions.length ? el("p", "sig", `ensures ${u.postconditions.join("; ")}`) : null,
@@ -1116,7 +1238,7 @@
         row.append(again);
       }
       const label = revision ? "Approve Revision & Resume (0 Re-Buy)" : enrichment ? "Approve & Re-Verify"
-        : direct ? "Approve Assumptions & Run" : "Approve & Launch Builder";
+        : direct ? "Approve Assumptions & Run" : c.extension ? "Approve & Launch Extension Build" : "Approve & Launch Builder";
       const approve = button("primary-btn", label, () => approveCard(approve, c, revision || enrichment));
       approve.id = "approve-run";
       approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
@@ -1136,6 +1258,7 @@
         budget_cap_usd: Number($("budget").value), resume_run_id: resumes && run() ? run().run_id : null,
       };
       $("log-box").open = true;
+      state.revision = null;
       await api("/api/v1/runs", { method: "POST", body });
       startBuildTimer(Date.now() / 1000);
       await refresh();
@@ -1299,7 +1422,7 @@
     const stream = $("stream");
     const box = $("chat");
     const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-    const key = `${state.projectId}:${state.view ? state.view.chat.length : 0}:${state.notes.length}:${card() ? card().card.card_state : ""}:${run() ? run().verdict : ""}`;
+    const key = `${state.projectId}:${state.view ? state.view.chat.length : 0}:${state.notes.length}:${card() ? `${card().card.plan_session_id}:${card().card.card_state}` : ""}:${run() ? run().verdict : ""}`;
     const scroll = box.scrollTop;
     stream.textContent = "";
     const view = state.view;
@@ -1310,8 +1433,12 @@
       if (last && last.chips && last.chips.length && view.card && view.card.card.card_state === "NEEDS_CLARIFICATION") {
         stream.append(el("div", "chips", ...last.chips.slice(0, 3).map((text) => button("chip", text, () => sendMessage(text)))));
       }
+      // A card that would grow the latest build belongs below that build's result.
+      const after = view.card && view.card.card.extension && view.card.card.card_state !== "LOCKED_DISPATCHED";
+      const result = view.run ? runCard(view.run) : null;
+      if (result && after) stream.append(result);
       if (view.card) stream.append(actionCard(view.card));
-      if (view.run) { const result = runCard(view.run); if (result) stream.append(result); }
+      if (result && !after) stream.append(result);
     }
     for (const text of state.notes) stream.append(el("div", text.startsWith("TAMPERED") ? "msg note refusal" : "msg note", text));
     if (state.pending) stream.append(message({ role: "user", text: state.pending, direct: state.compose === "direct" }));
@@ -1374,6 +1501,7 @@
         : "Describe the system you want built. The planner drafts a card; nothing is built until you approve it.";
     if (mode === "command" && !box.value) fillComposer("/");
     else if (mode !== "command" && box.value === "/") fillComposer("");
+    renderGrow();
   }
 
   function openTab(tab) {
@@ -1412,6 +1540,7 @@
     if (text.startsWith("@project:")) return note("Write the project id straight after @project: to look it up.");
     if (text.startsWith("/")) return command(text);
     const direct = state.compose === "direct";
+    const grow = state.grow;
     state.planning = true;
     $("send").disabled = true;
     try {
@@ -1422,6 +1551,7 @@
         await newProject(parentId, { name: provisionalTitleFromPrompt(text), provisionalName: true, keepFocus: true });
       }
       const id = state.projectId;
+      const head = grow === "extend" ? extendHead() : null;
       startPlanTimer(Date.now() / 1000);
       state.pending = text;
       $("log-box").open = true;
@@ -1431,7 +1561,7 @@
       const current = card();
       const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE", "REFUSED"].includes(current.card.card_state);
       renderStream();
-      await planned(`/api/v1/plan/${direct ? "direct" : "chat"}`, { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null });
+      await planned(`/api/v1/plan/${direct ? "direct" : "chat"}`, { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null, extend_run_id: head ? head.run_id : null });
     } catch (error) {
       report(error);
       fillComposer(text);
@@ -1639,6 +1769,7 @@
       });
     }
     for (const item of $("composer-mode").children) item.addEventListener("click", () => setCompose(item.dataset.compose));
+    for (const item of $("grow-mode").children) item.addEventListener("click", () => { state.grow = item.dataset.grow; renderGrow(); $("prompt").focus(); });
     $("composer").addEventListener("submit", (event) => { event.preventDefault(); submit(); });
     $("prompt").addEventListener("input", onInput);
     $("prompt").addEventListener("keydown", (event) => {
@@ -1731,8 +1862,8 @@
       api,
       note,
       openInspector,
-      runUrl: () => projectUrl(`/runs/${run().run_id}`),
-      design: () => (run() && run().design && run().design.units ? run().design : card() ? card().design : null),
+      runUrl: () => projectUrl(`/runs/${inspected().run_id}`),
+      design: () => (inspected() && inspected().design && inspected().design.units ? inspected().design : card() ? card().design : null),
       capabilities: () => state.capabilities,
       gates: () => (state.capabilities ? state.capabilities.gates : []),
       auditResult: () => updateAuditPill(),

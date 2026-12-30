@@ -7,6 +7,7 @@ inside an epoch; C is the one narrow task. Nothing volatile (clock, run id, rand
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from polyfax_agent.control.deepseek_provider import estimate_tokens
@@ -35,8 +36,18 @@ def _maybe_json(text: str) -> Any:
         return text[:240]
 
 
+FROZEN_NOTE = ("A unit marked frozen is implemented and verified already. Call it by its signature; never write it, "
+               "and do not rely on anything about it beyond its signature and summary.")
+
+
+def _summary(spec: str) -> str:
+    """The first sentence of a specification, for a unit that will not be written again."""
+    first = re.split(r"(?<=[.!?])\s", " ".join(spec.split()), maxsplit=1)[0]
+    return first if len(first) <= 160 else first[:156].rsplit(" ", 1)[0] + " ..."
+
+
 def contract_text(design: BuildSpec, uids: dict[str, str],
-                  approved_resolutions: tuple[dict[str, str], ...] = ()) -> str:
+                  approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
     by_unit: dict[str, list[dict[str, Any]]] = {}
     for item in approved_resolutions:
         name = str(item.get("unit", ""))
@@ -48,6 +59,11 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
                  **({"sizes": sizes} if sizes else {})})
     units = []
     for unit in design.units:
+        if unit.name in pinned:  # signature and one line: an extension grows without the contract growing with it
+            units.append({"uid": uids[unit.name], "name": unit.name, "language": unit.language,
+                          "signature": unit.signature, "frozen": True, "summary": _summary(unit.spec),
+                          **({"callees": unit.callees} if unit.callees else {})})
+            continue
         entry: dict[str, Any] = {"uid": uids[unit.name], "name": unit.name, "language": unit.language,
                                  "signature": unit.signature, "spec": unit.spec}
         for key in ("path", "preconditions", "postconditions", "invariants", "callees"):
@@ -62,40 +78,61 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
                    if not a.statement.startswith(("Not machine-checkable", "Errors are checked by the locked cases"))]
     if assumptions:
         payload["approved_assumptions"] = assumptions[:8]
+    if any(unit.name in pinned for unit in design.units):
+        payload["frozen_units"] = FROZEN_NOTE
     return _compact(payload)
 
 
 def block_a_text(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
-                 approved_resolutions: tuple[dict[str, str], ...] = ()) -> str:
-    contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions)
+                 approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
+    contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions, pinned)
     if repo_context:
         contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
     return POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
 
 
 def block_a_token_count(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
-                        approved_resolutions: tuple[dict[str, str], ...] = ()) -> int:
+                        approved_resolutions: tuple[dict[str, str], ...] = (),
+                        pinned: frozenset[str] = frozenset()) -> int:
     """Exact Block A token estimate used both in Stage-1 pre-lock audit and Builder Cycle 0."""
     return estimate_tokens(block_a_text(
-        design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions))
+        design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions, pinned=pinned))
 
 
 class SoftwareEpochContextCompiler:
     def __init__(self, design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
-                 approved_resolutions: tuple[dict[str, str], ...] = ()):
-        self.block_a = block_a_text(design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions)
-        tokens = estimate_tokens(self.block_a)
+                 approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()):
+        self._contract = (design, uids, repo_context, approved_resolutions)
+        self.pinned = frozenset(pinned)  # units shown as signatures only
+        self.block_a = self._block_a()
+        self.epoch = 0
+        self.block_b = ""
+        self.lessons: list[str] = []
+        self.new_epoch([])
+
+    def _block_a(self) -> str:
+        design, uids, repo_context, approved_resolutions = self._contract
+        block = block_a_text(design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions,
+                             pinned=self.pinned)
+        tokens = estimate_tokens(block)
         if tokens > BLOCK_A_MAX:
             raise PreflightError(
                 f"the locked contract needs about {tokens} tokens (limit {BLOCK_A_MAX}); "
                 "split the request into smaller builds")
-        self.epoch = 0
-        self.block_b = ""
-        self.new_epoch([])
+        return block
+
+    def expand(self, names: tuple[str, ...] | list[str]) -> None:
+        """A pinned unit that has to be written again after all needs its whole contract back, in a new epoch."""
+        if not self.pinned & set(names):
+            return
+        self.pinned -= set(names)
+        self.block_a = self._block_a()
+        self.new_epoch(self.lessons)
 
     def new_epoch(self, lessons: list[str]) -> str:
         """Roll the epoch: freeze at most K_MAX negative directives into Block B."""
         self.epoch += 1
+        self.lessons = list(lessons)
         body = "".join(f"\n- {_clip(line, 300)}" for line in lessons[-K_MAX:])
         self.block_b = _clip(f"\n=== EPOCH {self.epoch} CONSTRAINTS ===" + (body or "\n- none"), BLOCK_B_MAX)
         return self.prefix_digest

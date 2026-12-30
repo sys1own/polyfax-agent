@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from polyfax_agent.schemas.blueprint import Frozen, TargetLang, TcbTier
+from polyfax_agent.schemas.blueprint import Extensible, ExtensionLineage, Frozen, TargetLang, TcbTier
 
 
 class ToolchainFaultCertificate(Frozen):
@@ -111,7 +111,21 @@ class MinimalExclusionPredicate(Frozen):
     directive: str
 
 
-class BuildCertificate(Frozen):
+class ReusedUnit(Frozen):
+    name: str
+    source_digest_0x03: str
+    evidence_run_id: str  # the run in which the Dual Critic evidence it carries was produced
+
+
+class ExtensionRecord(Frozen):
+    """What an extension build actually did with its parent."""
+
+    lineage: ExtensionLineage
+    reused_units: tuple[ReusedUnit, ...] = ()
+    rebuilt_pinned_units: tuple[str, ...] = ()  # pinned at planning, then written again to pass
+
+
+class BuildCertificate(Extensible):
     """Tag 0x0C."""
 
     kind: Literal["POLYFAX_BUILD_CERTIFICATE"] = "POLYFAX_BUILD_CERTIFICATE"
@@ -133,6 +147,7 @@ class BuildCertificate(Frozen):
     dual_witness_digests_0x13: tuple[str, ...]
     gate_results_jcs: str
     assumptions_ledger_digest_0x06: str
+    extension: ExtensionRecord | None = None
 
 
 CERT_TAG = {

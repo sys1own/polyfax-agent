@@ -137,6 +137,7 @@ class Studio:
         return {"project": summary, "workspace_dir": str(self.store.path(project_id)),
                 "chat": self.plans.transcript(project_id), "card": card,
                 "run": self.run(project_id, run_id) if run_id else None,
+                "runs": self.store.revisions(project_id),
                 "context": self.plans.context_view(project_id),
                 # Read last: a page that has shown fewer rows than this has missed some.
                 "last_event_id": self.broker.latest(project_id),

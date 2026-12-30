@@ -129,6 +129,7 @@
           <span class="mono muted active-project-id" id="active-project-id" hidden></span>
           <span class="badge" id="active-project-status" hidden></span>
           <button type="button" id="active-project-parent" class="chip parent-chip" hidden></button>
+          <div class="segmented tight revisions" id="revisions" role="radiogroup" aria-label="Build revision shown in the inspector" hidden></div>
         </div>
         <div class="project-bar-actions">
           <button type="button" id="active-project-rename" class="link-btn" hidden>Rename</button>
@@ -184,6 +185,10 @@
             <button type="button" role="radio" aria-checked="true" data-compose="chat" class="active">Planner</button>
             <button type="button" role="radio" aria-checked="false" data-compose="direct">Direct Builder</button>
             <button type="button" role="radio" aria-checked="false" data-compose="command">/Command</button>
+          </div>
+          <div class="segmented grow-mode" id="grow-mode" role="radiogroup" aria-label="Where this request goes" hidden>
+            <button type="button" id="grow-extend" role="radio" aria-checked="true" data-grow="extend" class="active" title="Add to or change the certified build of this project">Extend Build</button>
+            <button type="button" id="grow-new" role="radio" aria-checked="false" data-grow="new" title="Start a separate project">New Project</button>
           </div>
           <button type="button" id="add-file" class="link-btn">+ File</button>
           <button type="button" id="add-repo" class="link-btn">+ Repo</button>

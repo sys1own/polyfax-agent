@@ -93,6 +93,7 @@ class TurnBody(_Body):
     project_id: str
     message: str
     session_id: str | None = None
+    extend_run_id: str | None = None
 
 
 class ImportBody(_Body):
@@ -402,14 +403,14 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.post("/api/v1/plan/chat")
     def chat(body: TurnBody, request: Request):
-        return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
-                                                          session_id=body.session_id),
+        return planned(request, lambda: studio.plans.turn(body.project_id, body.message, session_id=body.session_id,
+                                                          extend_run_id=body.extend_run_id),
                        project_id=body.project_id)
 
     @app.post("/api/v1/plan/direct")
     def direct(body: TurnBody, request: Request):
-        return planned(request, lambda: studio.plans.turn(body.project_id, body.message,
-                                                          session_id=body.session_id, direct=True),
+        return planned(request, lambda: studio.plans.turn(body.project_id, body.message, session_id=body.session_id,
+                                                          direct=True, extend_run_id=body.extend_run_id),
                        project_id=body.project_id)
 
     @app.post("/api/v1/plan/import")

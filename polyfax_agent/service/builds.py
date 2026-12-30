@@ -15,6 +15,7 @@ from polyfax_agent.control.run_model import EventHook, RunConfig, RunResult
 from polyfax_agent.docs_writer.dossier import finalize
 from polyfax_agent.governance.budget import Pricing
 from polyfax_agent.planner.action_card_service import Approval, PlannerService, card_blueprint_digest
+from polyfax_agent.schemas.blueprint import ExtensionLineage
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
 from polyfax_agent.storage.state_db import RUN_FAILED
@@ -34,7 +35,8 @@ def run_approved(project: service.Project, approval: Approval, *, run_id: str, s
         "hidden_cases": hidden, "approved_resolutions": resolutions}), encoding="utf-8")
     locked = approval.locked
     if hidden:
-        locked = lock_design(approval.design, approval.approval_digest, hidden_suite=hidden)
+        locked = lock_design(approval.design, approval.approval_digest, hidden_suite=hidden,
+                             extension=locked.blueprint.extension)
     result = service.execute(project, approval.design, locked, run_id=run_id, budget_usd=budget, pricing=pricing,
                              transport=transport, repo=Path(repo) if repo else None, request=approval.request,
                              config=RunConfig(hidden_cases=tuple(hidden)), on_event=on_event, observer=observer,
@@ -82,7 +84,9 @@ def resume_approval(project: service.Project, planner: PlannerService, run_id: s
     session = record["session_id"]
     design = BuildSpec.model_validate(service.read_json(run_dir / "design.json"))
     payload = project.planner_db().load_session(session)[1]
-    locked = lock_design(design, record["approval_digest"], hidden_suite=record["hidden_cases"])
+    extension = service.read_json(run_dir / "blueprint.json").get("extension")
+    locked = lock_design(design, record["approval_digest"], hidden_suite=record["hidden_cases"],
+                         extension=ExtensionLineage.model_validate(extension) if extension else None)
     if locked.blueprint_digest != state["blueprint_digest"]:
         raise IntegrityError("the stored design or hidden suite no longer matches the locked blueprint")
     if card_blueprint_digest(design) != card_blueprint_digest(planner.dispatched_design(session)):

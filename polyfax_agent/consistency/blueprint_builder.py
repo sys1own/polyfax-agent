@@ -15,6 +15,7 @@ from polyfax_agent.schemas.blueprint import (
     BoundaryContractSpec,
     DependencyConstraintSpec,
     EmitterSlotSpec,
+    ExtensionLineage,
     GlobalInvariantSpec,
     LockedOraclePack,
     MutationAdequacyPolicy,
@@ -90,7 +91,8 @@ def assumption_ledger(design: BuildSpec, uids: tuple[str, ...], approved: bool) 
 
 def lock_design(design: BuildSpec, approval_digest: str, *, mode_tier: str = "TIER_2_EMPIRICAL_HARDENED",
                 base_snapshot: str | None = None, cbir_ir_digest: str | None = None,
-                hidden_suite: list[dict] | None = None, policy: MutationAdequacyPolicy | None = None) -> Locked:
+                hidden_suite: list[dict] | None = None, policy: MutationAdequacyPolicy | None = None,
+                extension: ExtensionLineage | None = None) -> Locked:
     """Build INIT_LOCK (0x07) and the locked oracle pack (0x0B) from an approved design."""
     components: list[SubComponentSpec] = []
     contracts: list[BoundaryContractSpec] = []
@@ -160,6 +162,6 @@ def lock_design(design: BuildSpec, approval_digest: str, *, mode_tier: str = "TI
         dependency_constraints=tuple(
             DependencyConstraintSpec(ecosystem=d.ecosystem, package_name=d.package,
                                      version_constraint=d.constraint) for d in design.dependencies),
-        requested_tcb_tier=mode_tier, human_approval_digest=approval_digest)
+        requested_tcb_tier=mode_tier, human_approval_digest=approval_digest, extension=extension)
     return Locked(blueprint, pack, ledger, seal_jcs(Tag.POLYFAX_INIT_LOCK_BLUEPRINT,
                                                     blueprint.model_dump(mode="json")), oracle_digest)

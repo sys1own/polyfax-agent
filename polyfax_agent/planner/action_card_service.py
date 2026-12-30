@@ -30,6 +30,16 @@ from polyfax_agent.consistency.autospec_gate import (
 from polyfax_agent.consistency.autospec_gate import audit as _raw_audit
 from polyfax_agent.consistency.blueprint_builder import Locked, lock_design, oracle_cases, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_gaps
+from polyfax_agent.consistency.extension_merger import (
+    ExtensionRefused,
+    classify,
+    contract_changed,
+    lineage_for,
+    merge_design,
+    retire_stale_cases,
+    settled_units,
+    summarize,
+)
 from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_token_count
 from polyfax_agent.control.deepseek_provider import (
     PLANNER_PRO_TOKENS,
@@ -44,9 +54,11 @@ from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
+from polyfax_agent.governance.lineage import ParentRun, load_parent
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
     DISPUTED,
+    NO_OUTPUT,
     card_flags,
     case_mark,
     constant_gaps,
@@ -70,7 +82,8 @@ from polyfax_agent.planner.language_preflight import require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.planner.request_parts import required_languages
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
-from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, Provenance, WireContract
+from polyfax_agent.schemas.blueprint import ExtensionLineage
+from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, Provenance, UnitDesign, WireContract
 from polyfax_agent.schemas.errors import (
     BudgetExhausted,
     CardError,
@@ -78,6 +91,7 @@ from polyfax_agent.schemas.errors import (
     PreflightError,
     ProviderError,
 )
+from polyfax_agent.schemas.extension import ExtensionDelta
 from polyfax_agent.schemas.repeats import RepeatError, expand, expand_text, marked_sizes
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.storage.state_db import StateDB
@@ -114,12 +128,14 @@ _PRE_CASE_CONTRACT_CODES = frozenset({
 })
 
 
-def _check_block_a(design: BuildSpec, uids: dict[str, str]) -> tuple[int, int]:
-    return block_a_token_count(design, uids), BLOCK_A_MAX
+def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False,
+          pinned: frozenset[str] = frozenset(), settled: frozenset[str] = frozenset()) -> AuditOutcome:
+    """The five-stage audit, with the contract measured as the builder will send it: `pinned` units of an extension
+    are shown to it by signature only."""
+    def block_a(drawn: BuildSpec, uids: dict[str, str]) -> tuple[int, int]:
+        return block_a_token_count(drawn, uids, pinned=pinned), BLOCK_A_MAX
 
-
-def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False) -> AuditOutcome:
-    return _raw_audit(design, request, coverage=coverage, drafted=drafted, block_a_check=_check_block_a)
+    return _raw_audit(design, request, coverage=coverage, drafted=drafted, block_a_check=block_a, settled=settled)
 
 
 @dataclass(frozen=True)
@@ -356,6 +372,48 @@ def _design_from(reply: dict[str, Any], mode: str, request_title: str) -> BuildS
         raise PreflightError(f"planner reply does not fit the schema at {first['loc']}: {first['msg']}") from exc
 
 
+def _reply_unit(unit: UnitDesign) -> dict[str, Any]:
+    """A unit of a design as a planner reply spells it."""
+    data = unit.model_dump(mode="json")
+    spec_jcs = data.pop("emitter_spec_jcs")
+    data["emitter_spec"] = json.loads(spec_jcs) if spec_jcs else {}
+    return data
+
+
+def delta_from_reply(reply: dict[str, Any], parent: BuildSpec) -> ExtensionDelta:
+    """Normalise an EXTEND_CONTRACT reply into the closed delta schema, with the rules a contract reply gets. A
+    modified unit that names only what changes keeps the rest of what it was."""
+    def listed(key: str) -> list[Any]:
+        value = reply.get(key)
+        return value if isinstance(value, list) else []
+
+    def records(key: str) -> dict[str, Any]:
+        value = reply.get(key)
+        return value if isinstance(value, dict) else {}
+
+    old = {u.name: _reply_unit(u) for u in parent.units}
+    added = [u for u in listed("add_units") if isinstance(u, dict)]
+    changed = [{**old.get(str(u.get("name")), {}), **{k: v for k, v in u.items() if v is not None}}
+               for u in listed("modify_units") if isinstance(u, dict)]
+    types = {**parent.types, **records("modify_types"), **records("add_types")}
+    drawn = design_from_reply({
+        "units": added + changed, "types": types, "wire_contracts": listed("add_wire_contracts"),
+        "constraints": listed("add_constraints"), "assumptions": listed("assumptions"),
+        "open_questions": listed("open_questions"), "summary": reply.get("summary", ""),
+    }, parent.mode, str(reply.get("title") or parent.title))
+    try:
+        return ExtensionDelta(
+            title=drawn.title, summary=drawn.summary,
+            add_types={n: drawn.types[n] for n in records("add_types") if n in drawn.types},
+            modify_types={n: drawn.types[n] for n in records("modify_types") if n in drawn.types},
+            add_units=drawn.units[:len(added)], modify_units=drawn.units[len(added):],
+            remove_units=tuple(str(n) for n in listed("remove_units")),
+            add_wire_contracts=drawn.wire_contracts, add_constraints=drawn.constraints,
+            assumptions=drawn.assumptions, open_questions=drawn.open_questions)
+    except ValidationError as exc:
+        raise PreflightError(f"planner reply does not fit the schema: {exc.errors()[0]['msg']}") from exc
+
+
 def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0,
                      refused: list[str] | None = None) -> list[dict[str, Any]]:
     """The reply's well-formed cases. One whose values cannot be written canonically (an integer past the wire range,
@@ -537,10 +595,10 @@ def assumption_ids(design: BuildSpec) -> list[str]:
             for a in design.assumptions]
 
 
-def card_blueprint_digest(design: BuildSpec) -> str:
+def card_blueprint_digest(design: BuildSpec, extension: ExtensionLineage | None = None) -> str:
     """The INIT_LOCK digest before approval. An unlockable (infeasible or malformed) design hashes its IR."""
     try:
-        return lock_design(design, _UNAPPROVED).blueprint_digest
+        return lock_design(design, _UNAPPROVED, extension=extension).blueprint_digest
     except (PreflightError, ValueError, KeyError, TypeError):
         return seal_jcs(Tag.POLYFAX_SYSTEM_TOPOLOGY_IR, design.model_dump(mode="json"))
 
@@ -755,6 +813,7 @@ class PlannerService:
         self.cases_model = resolve_cases_model(cases_model)
         self.daily_cap_usd = planner_daily_cap(daily_cap_usd)
         self.notify = notify
+        self._parents: dict[str, ParentRun] = {}
         self.review = review if review is not None else os.environ.get(REVIEW_ENV, "").strip().lower() != "off"
 
     # ---- session state ----------------------------------------------------------------------------------
@@ -775,6 +834,166 @@ class PlannerService:
 
     def design(self, session_id: str) -> BuildSpec:
         return BuildSpec.model_validate(self._load(session_id)[1]["design"])
+
+    # ---- extensions -------------------------------------------------------------------------------------
+
+    def _parent(self, payload: dict[str, Any], *, fresh: bool = False) -> ParentRun:
+        """The certified run this session extends, audited before anything of it is read."""
+        relative = payload["extension"]["parent_run_dir"]
+        if fresh or relative not in self._parents:
+            self._parents[relative] = load_parent(self.project / relative)
+        return self._parents[relative]
+
+    def _scope(self, payload: dict[str, Any], design: BuildSpec) -> dict[str, frozenset[str]]:
+        """What the audit of an extension treats differently: nothing for any other session."""
+        if not payload.get("extension"):
+            return {}
+        base = self._parent(payload).build.design
+        cone = classify(base, design)
+        return {"pinned": frozenset(cone.untouched), "settled": settled_units(base, design, cone)}
+
+    def _audit(self, payload: dict[str, Any], design: BuildSpec, request: str | None = None, **how: Any
+               ) -> AuditOutcome:
+        how.setdefault("drafted", payload.get("drafted", False))
+        return audit(design, payload["request"] if request is None else request, **how,
+                     **self._scope(payload, design))
+
+    def _lineage(self, payload: dict[str, Any], design: BuildSpec) -> ExtensionLineage | None:
+        if not payload.get("extension"):
+            return None
+        return lineage_for(self._parent(payload).build, design)
+
+    def draft_extension(self, parent_run_dir: Path, request: str, entry_flow: EntryFlow = "INTERACTIVE_PLANNER", *,
+                        files: list[Path] | None = None, reference: str = "",
+                        reference_report: dict[str, Any] | None = None, workspace_projects: str = "") -> ActionCard:
+        """A card that grows a certified build of this project. The planner writes only the delta; cases are drafted
+        and read a second time only for units whose contract is new or changed."""
+        request = _validate_directive(request)
+        require_buildable(request)
+        parent = load_parent(Path(parent_run_dir))  # tamper or no certificate: refused before anything is spent
+        try:
+            relative = parent.run_dir.relative_to(self.project.resolve()).as_posix()
+        except ValueError as exc:
+            raise PreflightError("only a run of this project can be extended") from exc
+        artifacts = context.ingest(self.project, files or [])
+        workspace, selected = context.pack(artifacts) if artifacts else ("", {})
+        context._screen("request", request)
+        payload = {"session_id": "plan_" + uuid.uuid4().hex[:12], "request": request, "entry_flow": entry_flow,
+                   "rounds": 0, "mode": "GREENFIELD", "drafted": True, "repo": None, "workspace": workspace,
+                   "ingest": {"selected": selected}, "examples": [], "acceptance": [], "reference": reference,
+                   "reference_report": reference_report or {}, "workspace_projects": workspace_projects,
+                   "extension": {"parent_run_id": parent.build.run_id, "parent_run_dir": relative}}
+        self._parents[relative] = parent
+        return self._finish_extension(payload, *self._draft_extension_design(payload))
+
+    def _finish_extension(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome) -> ActionCard:
+        cone = classify(self._parent(payload).build.design, design)
+        planned = _written_by_planner(design, set(contract_changed(cone)))
+        readings = self._second_reading(payload, design, outcome, planned)
+        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
+
+    def _draft_extension_design(self, payload: dict[str, Any]) -> tuple[BuildSpec, AuditOutcome]:
+        base = self._parent(payload).build.design
+        request = payload["request"]
+        merged: BuildSpec | None = None  # the parent with the delta applied, holding the parent's cases
+        design: BuildSpec | None = None
+        outcome: AuditOutcome | None = None
+        contract_notes = case_notes = previous = ""
+        drawn: list[dict] = []  # the cases written for this extension
+        thin: list[str] = []
+        payload["pruned_notes"] = []
+        if payload.get("delta"):
+            previous = canonical_jcs(payload["delta"])
+        for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
+            last = round_number == MAX_DRAFT_ROUNDS
+            if merged is None or contract_notes:
+                reply = self._call(payload, "EXTEND_CONTRACT", {
+                    "HOST LANGUAGES": host_languages(), "REQUEST": request,
+                    "CERTIFIED DESIGN": self._contract_json(base), "PREVIOUS DRAFT": previous,
+                    "PROBLEMS TO FIX": contract_notes})
+                previous = json.dumps(reply, ensure_ascii=False)[:12000]
+                try:
+                    delta = delta_from_reply(reply, base)
+                    proposed = merge_design(base, delta)
+                    proposed, retired = retire_stale_cases(proposed, contract_changed(classify(base, proposed)))
+                except PreflightError as exc:  # ExtensionRefused included: a stage 1 refusal to correct
+                    contract_notes = str(exc)
+                    self._say(payload, f"The proposed change cannot be applied: {contract_notes}")
+                    if last and merged is None:
+                        raise
+                    continue
+                drawn = _still_apply(merged, proposed, drawn)
+                merged = proposed
+                payload["delta"] = delta.model_dump(mode="json")
+                payload["retired_ids"] = list(retired)
+                payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
+                contract_notes = ""
+            cone = classify(base, merged)
+            if not cone.dirty and not cone.removed:
+                contract_notes = ("The reply changes nothing in the certified design. Put what the request asks for "
+                                  "into add_units, modify_units, modify_types or remove_units.")
+                if not last:
+                    continue
+                raise PreflightError("the planner proposed no change to the certified design")
+            scope = self._scope(payload, merged)
+            early = audit(merged, request, coverage=False, drafted=True, **scope)
+            if early.infeasible:
+                return merged, early
+            broken, _ = self._before_cases(merged, request, early, include_parts=False, scope=scope)
+            if broken and not last:
+                contract_notes = broken[:4000]
+                self._say(payload, f"Sending the change back before writing cases. {_findings_line(broken)}")
+                continue
+            changed = contract_changed(cone)
+            targets = [u.name for u in merged.units if not u.emitter_kind and u.name in changed]
+            kept = [c.model_dump(mode="json") for c in merged.cases]
+            have = {c["unit"] for c in drawn}
+            thin = [n for n in thin if n in targets]
+            if thin:  # coverage gaps only add to what is there
+                every = kept + drawn
+                more = self._cases(payload, merged, thin, case_notes, every, delta=True)
+                drawn = add_cases(every, more, payload["retired_ids"])[len(kept):]
+            fresh = [n for n in targets if n not in have or (n in case_notes and n not in thin)]
+            if fresh:
+                got = self._cases(payload, merged, fresh, case_notes)
+                drawn = _not_replaced(drawn, got, fresh) + got
+            # An old case of a changed unit that a new one answers differently is out of date: the new one is read
+            # a second time, so it takes the place.
+            newest = {_case_key(c): c["expect_jcs"] for c in drawn}
+            kept = [c for c in kept if c["unit"] not in changed
+                    or newest.get(_case_key(c), c["expect_jcs"]) == c["expect_jcs"]]
+
+            def assembled(extra: list[dict], contract: BuildSpec = merged, held: list[dict] = kept) -> BuildSpec:
+                cases = add_cases(held, extra, payload["retired_ids"])
+                return BuildSpec.model_validate({**contract.model_dump(mode="json"),
+                                                 "cases": _corrected(payload.get("corrections", []), cases)})
+
+            design = assembled(drawn)
+            outcome = self._audit(payload, design)
+            if not outcome.passed and not outcome.infeasible:
+                pruned, notes = _prune_invalid_extra_cases(design, outcome, kept, drawn)
+                if notes:
+                    drawn = pruned
+                    payload["pruned_notes"] += notes
+                    design = assembled(drawn)
+                    outcome = self._audit(payload, design)
+            if outcome.passed or outcome.infeasible or last:
+                break
+            found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
+            self._say(payload, f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found {len(outcome.findings)} "
+                               f"problem(s); revising. {found}")
+            in_cases = [f for f in outcome.findings if f.stage == 4 and f.code != "UNBOUND_SPEC_PREDICATE"
+                        and (f.code == COVERAGE_GAP or "postcondition" not in f.message)]
+            contract_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if f not in in_cases)[:1500]
+            case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
+                                   if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
+            thin = short_of_cases(design, outcome.findings)
+            for name in without_rejection(design, [(f.code, f.message) for f in outcome.findings]):
+                if name in targets:
+                    contract_notes = f"{contract_notes}\n{rejection_request(name)}".strip()
+        if design is None or outcome is None:
+            raise PreflightError(f"the planner could not produce a usable extension: {contract_notes[:400]}")
+        return design, outcome
 
     # ---- model calls ------------------------------------------------------------------------------------
 
@@ -1179,14 +1398,15 @@ class PlannerService:
         return self._state_constants(payload, mode, design, outcome or audit(design, request, drafted=True), stuck)
 
     @staticmethod
-    def _before_cases(design: BuildSpec, request: str, early: AuditOutcome, *, include_parts: bool
-                      ) -> tuple[str, list[tuple[str, str]]]:
+    def _before_cases(design: BuildSpec, request: str, early: AuditOutcome, *, include_parts: bool,
+                      scope: dict[str, frozenset[str]] | None = None) -> tuple[str, list[tuple[str, str]]]:
         """(what is structurally wrong, one finding a line; the contract problems that can go back with it).
 
         A reserved name stops the audit at the structural stage, so the later stages and the request's parts are
         read from a copy with that name changed, and reported under the drafted one."""
         readable, drafted_as = with_plain_names(design)
-        found = audit(readable, request, coverage=False, drafted=True).findings if drafted_as else early.findings
+        found = audit(readable, request, coverage=False, drafted=True, **(scope or {})).findings \
+            if drafted_as else early.findings
 
         def drafted(text: str) -> str:
             for new, old in drafted_as.items():
@@ -1296,7 +1516,9 @@ class PlannerService:
             return []
         cases = [c.model_dump(mode="json") for c in design.cases if c.case_id in set(planned)]
         impossible = payload["witnesses"]
-        names = [u.name for u in design.units if not u.emitter_kind
+        # A unit an extension takes over unchanged was read when its parent was certified.
+        settled = self._scope(payload, design).get("settled", frozenset())
+        names = [u.name for u in design.units if not u.emitter_kind and u.name not in settled
                  and review_questions(design, [u.name], cases, impossible)]
         if not names:
             return []
@@ -1376,7 +1598,7 @@ class PlannerService:
         if not changes:
             return design, outcome
         trial = _with_cases(design, changes)
-        audited = audit(trial, payload["request"], drafted=payload.get("drafted", False))
+        audited = self._audit(payload, trial)
         if not audited.passed:
             review["disputes"] += [{k: v for k, v in item.items() if k not in ("case_id", "compact_jcs")}
                                    for item in found if item["case_id"] in changes]
@@ -1421,10 +1643,10 @@ class PlannerService:
         self._say(payload, f"Reconciling {len(disputed)} disputed case(s): recomputing their values from the "
                            "contract.")
         repairs = _case_repairs(design, disputed, self._fan_out(payload, jobs, tolerate=True))
-        request, drafted = payload["request"], payload.get("drafted", False)
+        request = payload["request"]
 
         def passes(changes: dict[str, dict[str, str]]) -> bool:
-            return audit(_with_cases(design, changes), request, drafted=drafted).passed
+            return self._audit(payload, _with_cases(design, changes)).passed
 
         if repairs and not passes(repairs):  # keep each repair that the audit accepts beside those before it
             kept: dict[str, dict[str, str]] = {}
@@ -1465,11 +1687,13 @@ class PlannerService:
             *payload.get("repair_notes", []),
             f"Repaired {len(agreed)} case(s) whose values did not follow from the contract, and each agreed on a "
             f"second reading that was not shown its expected value: {', '.join(sorted(agreed))}."]
-        return repaired, audit(repaired, request, drafted=drafted)
+        return repaired, self._audit(payload, repaired)
 
     def _checks(self, payload: dict[str, Any], design: BuildSpec) -> tuple[list[dict[str, Any]], list[str]]:
         flags, notes = card_flags(design, payload["request"], payload.get("review", {}),
                                   payload.get("witnesses", {}), payload.get("planned", []))
+        settled = self._scope(payload, design).get("settled", frozenset())
+        flags = [f for f in flags if not (f["code"] == NO_OUTPUT and f["unit"] in settled)]
         present = {_case_key(c.model_dump(mode="json")) for c in design.cases}
         lost = [c for c in payload.get("corrections", []) if not c.get("drop") and _case_key(c) not in present]
         notes += [f"Your correction for {c['unit']} input {c['input_jcs'][:200]} is not on this card: the redraft "
@@ -1482,13 +1706,11 @@ class PlannerService:
                 flag["drop_would_break_s4"] = bool(flag["drop_gap"])
         return flags, notes
 
-    @staticmethod
-    def _drop_gap(payload: dict[str, Any], design: BuildSpec, case_id: str) -> str:
+    def _drop_gap(self, payload: dict[str, Any], design: BuildSpec, case_id: str) -> str:
         """The coverage finding that removing this case would add, or "". No model is involved."""
-        request, drafted = payload["request"], payload.get("drafted", False)
         without = design.model_copy(update={"cases": tuple(c for c in design.cases if c.case_id != case_id)})
-        before = {(f.code, f.message) for f in audit(design, request, drafted=drafted).findings}
-        return next((f.code for f in audit(without, request, drafted=drafted).findings
+        before = {(f.code, f.message) for f in self._audit(payload, design).findings}
+        return next((f.code for f in self._audit(payload, without).findings
                      if f.stage == 4 and is_case_shortfall(f.code, f.message) and (f.code, f.message) not in before),
                     "")
 
@@ -1509,6 +1731,23 @@ class PlannerService:
                 "worst_case_usd": cost(builder, 8 * llm, TOTAL_MAX, 4096), "planner_model": planner,
                 "planner_call_worst_case_usd": cost(planner, 1, context.INPUT_CAP_TOKENS, ceiling),
                 "planner_daily_allowance_usd": self.daily_cap_usd}
+
+    def _delta_projection(self, design: BuildSpec, lineage: ExtensionLineage, whole: dict[str, Any]
+                          ) -> dict[str, Any]:
+        """The builder's projected cost of the change alone, beside what building everything again would cost."""
+        llm = {u.name for u in design.units if not u.emitter_kind}
+        written = llm & {*lineage.added_units, *(m.name for m in lineage.modified_units)}
+        rechecked = llm & set(lineage.recheck_units)
+        builder = ROLE_MODEL["role3_compiler"]
+
+        def cost(calls: int, prompt: int, output: int) -> float:
+            return round(calls * self.pricing.cost(builder, prompt, 0, output), 5)
+
+        return {**whole, "llm_units": len(written), "reused_units": len(lineage.pinned_unit_uids),
+                "rechecked_llm_units": len(rechecked),
+                "expected_usd": cost(2 * len(written) + len(rechecked), 4000, 500),
+                "worst_case_usd": cost(8 * len(written) + 2 * len(rechecked), TOTAL_MAX, 4096),
+                "full_rebuild_expected_usd": whole["expected_usd"]}
 
     def _card(self, payload: dict[str, Any], state: str) -> ActionCard:
         design = BuildSpec.model_validate(payload["design"])
@@ -1532,9 +1771,20 @@ class PlannerService:
                               for c in shown]}
         for test in design.test_files:
             previews[test.path] = {"authority": test.authority, "content": test.content[:800]}
+        lineage = summary = None
+        projection = self._projection(design)
+        if payload.get("extension"):
+            try:
+                lineage = self._lineage(payload, design)
+                base = self._parent(payload).build.design
+                summary = summarize(base, design, lineage)
+                projection = self._delta_projection(design, lineage, projection)
+            except (IntegrityError, ExtensionRefused, PreflightError) as exc:
+                live = False  # no digest to approve while the parent cannot be vouched for
+                checks = {**checks, "notes": [*checks.get("notes", []), f"The parent build cannot be used: {exc}"]}
         return ActionCard(
             plan_session_id=payload["session_id"], entry_flow=payload["entry_flow"], card_state=state,
-            blueprint_digest=card_blueprint_digest(design) if live else None,
+            blueprint_digest=card_blueprint_digest(design, lineage) if live else None, extension=summary,
             audit_receipt_digest=payload.get("receipt_digest") if live else None,
             assumptions_digest=assumptions_digest(design) if live else None,
             parent_blueprint_digest=payload.get("parent"),
@@ -1547,7 +1797,7 @@ class PlannerService:
             assumptions=tuple({"id": i, **a.model_dump(mode="json")}
                               for i, a in zip(assumption_ids(design), design.assumptions, strict=True)),
             open_questions=design.open_questions, clarification_chips=tuple(payload.get("chips", [])),
-            cost_projection=self._projection(design), autospec_audit=payload.get("audit", {}), checks=checks)
+            cost_projection=projection, autospec_audit=payload.get("audit", {}), checks=checks)
 
     def _settle(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome) -> ActionCard:
         payload["design"] = design.model_dump(mode="json")
@@ -1634,6 +1884,8 @@ class PlannerService:
         payload["rounds"] = payload.get("rounds", 0) + 1
         payload["request"] += f"\nClarification: {answer}"
         self._save("STALE_EDITED", payload)
+        if payload.get("extension"):
+            return self._finish_extension(payload, *self._draft_extension_design(payload))
         design, outcome = self._draft_design(payload, payload["mode"], payload.get("examples", []),
                                              payload.get("acceptance", []))
         readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
@@ -1703,7 +1955,7 @@ class PlannerService:
             taken = not drop and asked.get("other_expect") == fix.get("expect_jcs")
             _decided(payload, asked, "REMOVED" if drop else "SECOND_ANSWER" if taken else "CORRECTED")
         design = BuildSpec.model_validate(data)
-        card = self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
+        card = self._settle(payload, design, self._audit(payload, design))
         if not (drop and replace_if_needed and payload.get("shortfall")):
             return card
         try:
@@ -1722,14 +1974,14 @@ class PlannerService:
         if state != "NEEDS_CLARIFICATION" or not units:
             raise CardError(409, "no unit on this card is only short of cases")
         design = BuildSpec.model_validate(payload["design"])
-        request, drafted = payload["request"], payload.get("drafted", False)
+        request = payload["request"]
         data = design.model_dump(mode="json")
         existing = data["cases"]
 
         def with_new(more: list[dict]) -> BuildSpec:
             return BuildSpec.model_validate({**data, "cases": [*existing, *more]})
 
-        notes = "\n".join(f"{f.code}: {f.message}" for f in audit(design, request, drafted=drafted).findings)
+        notes = "\n".join(f"{f.code}: {f.message}" for f in self._audit(payload, design).findings)
         removed = [f"{c['unit']} {c['input_jcs'][:200]}" for c in payload.get("corrections", [])
                    if c.get("drop") and c["unit"] in units]
         if removed:
@@ -1742,7 +1994,7 @@ class PlannerService:
         for case in fresh:  # one the audit finds fault with is left out
             label = f"{case['unit']}/{case['case_id']}:"
             if not any(f.message.startswith(label)
-                       for f in audit(with_new([*kept, case]), request, drafted=drafted).findings):
+                       for f in self._audit(payload, with_new([*kept, case])).findings):
                 kept.append(case)
         if kept and self.review:
             trial = with_new(kept)
@@ -1763,12 +2015,12 @@ class PlannerService:
         self._say(payload, f"Added replacement case(s) {', '.join(c['case_id'] for c in kept)}, each checked by the "
                            "audit" + (" and a blind reading." if self.review else "."))
         design = with_new(kept)
-        return self._settle(payload, design, audit(design, request, drafted=drafted))
+        return self._settle(payload, design, self._audit(payload, design))
 
     def reaudit(self, session_id: str) -> ActionCard:
         _, payload = self._load(session_id)
         design = BuildSpec.model_validate(payload["design"])
-        return self._settle(payload, design, audit(design, payload["request"], drafted=payload.get("drafted", False)))
+        return self._settle(payload, design, self._audit(payload, design))
 
     def approve(self, session_id: str, blueprint_digest: str | None, assumptions: str | None,
                 approved_assumption_ids: list[str], budget_cap_usd: float,
@@ -1783,12 +2035,16 @@ class PlannerService:
         if state not in ("READY_FOR_APPROVAL", "AWAITING_ASSUMPTIONS_APPROVAL"):
             raise CardError(409, f"card state {state} cannot be approved")
         design = BuildSpec.model_validate(payload["design"])
-        if blueprint_digest != card_blueprint_digest(design) or assumptions != assumptions_digest(design):
+        extension = None
+        if payload.get("extension"):
+            self._parent(payload, fresh=True)  # audited again at the moment of approval, before any spend
+            extension = self._lineage(payload, design)
+        if blueprint_digest != card_blueprint_digest(design, extension) or assumptions != assumptions_digest(design):
             raise CardError(409, "digest mismatch: the card changed since it was shown")
         missing = sorted(set(assumption_ids(design)) - set(approved_assumption_ids))
         if missing:
             raise CardError(409, f"unapproved assumptions: {', '.join(missing)}")
-        outcome = audit(design, payload["request"], drafted=payload.get("drafted", False))
+        outcome = self._audit(payload, design)
         if outcome.infeasible:
             raise CardError(422, "the specification is infeasible")
         if not outcome.passed:
@@ -1811,7 +2067,7 @@ class PlannerService:
             "session": session_id, "blueprint": blueprint_digest, "assumptions": assumptions,
             "approved": sorted(approved_assumption_ids), "budget_cap_usd": str(budget_cap_usd),
             **({"accepted_checks": sorted(f["id"] for f in flags)} if flags else {})})
-        locked = lock_design(design, approval)
+        locked = lock_design(design, approval, extension=extension)
         # Carry user-approved DISPUTED_CASE resolutions (both accepted flags and manual corrections) to Builder.
         by_id = {c.case_id: c for c in design.cases}
         current_cases = {(c.unit, c.input_jcs): c.expect_jcs for c in design.cases}
@@ -1869,15 +2125,15 @@ class PlannerService:
             raise CardError(409, "that run names no unit whose locked cases can be enriched")
         workspace = workspace_from_design(design)
         locked = oracle_cases(design)
-        thin = {n for n in llm if coverage_gaps(
+        settled = self._scope(payload, design).get("settled", frozenset())
+        thin = {n for n in llm if n not in settled and coverage_gaps(
             next(u for u in design.units if u.name == n), design.types, workspace.units[n].in_type,
             workspace.units[n].out_type, workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
         targets = [n for n in llm if n in weak or n in thin]
         existing = [c.model_dump(mode="json") for c in design.cases]
         data = design.model_dump(mode="json")
         cases, notes = list(existing), ""
-        drafted = payload.get("drafted", False)
-        enriched, outcome = design, audit(design, payload["request"], drafted=drafted)
+        enriched, outcome = design, self._audit(payload, design)
         payload.update(entry_flow="ORACLE_ENRICHMENT", parent=blueprint_digest, enriches_run=run_id,
                        added_case_ids=[])
         for _ in range(MAX_DRAFT_ROUNDS):
@@ -1897,7 +2153,7 @@ class PlannerService:
             accepted, rejected = self._sound(data, cases, candidates, payload["request"])
             cases += accepted
             enriched = BuildSpec.model_validate({**data, "cases": cases})
-            outcome = audit(enriched, payload["request"], drafted=drafted)
+            outcome = self._audit(payload, enriched)
             added = {c["unit"] for c in cases[len(existing):]}
             if outcome.passed and set(weak) <= added:
                 break
@@ -1974,7 +2230,7 @@ class PlannerService:
             except PreflightError as exc:
                 notes, revised = str(exc), None
                 continue
-            outcome = audit(revised, "", drafted=True)
+            outcome = self._audit(payload, revised, "", drafted=True)
             if outcome.passed or outcome.infeasible:
                 break
             notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings)[:1500]

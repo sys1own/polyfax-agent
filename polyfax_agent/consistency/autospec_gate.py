@@ -264,7 +264,8 @@ def _distinct_cases(name: str, found: list[dict[str, Any]],
     return distinct, repeats
 
 
-def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome, coverage: bool) -> None:
+def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome, coverage: bool,
+                     settled: frozenset[str] = frozenset()) -> None:
     by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
     try:
         readable = []
@@ -323,7 +324,7 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                                      f"{label}: expected output contradicts postcondition {text!r}")
             else:
                 outcome.fail(4, "VACUOUS_ORACLE", f"{label}: expect must be {{\"ok\":..}} or {{\"err\":..}}")
-        if unit.lane != "LLM_BLU_NARROW":
+        if unit.lane != "LLM_BLU_NARROW" or name in settled:
             continue
         # Too few cases does not hide what the ones there leave untested: both are reported at once, so a drafter
         # with a bounded number of rounds hears everything in the first.
@@ -537,12 +538,16 @@ def with_plain_names(design: BuildSpec) -> tuple[BuildSpec, dict[str, str]]:
 
 
 def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False,
-          block_a_check: Callable[[BuildSpec, dict[str, str]], tuple[int, int]] | None = None) -> AuditOutcome:
+          block_a_check: Callable[[BuildSpec, dict[str, str]], tuple[int, int]] | None = None,
+          settled: frozenset[str] = frozenset()) -> AuditOutcome:
     """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
     is already locked is re-audited by the builder on the terms it was approved on.
 
     `drafted` says the planner wrote the design from prose: a contradiction between preconditions that rests on
-    numbers the request never states is then a drafting error to correct, not a result to certify."""
+    numbers the request never states is then a drafting error to correct, not a result to certify.
+
+    `settled` names units an extension takes from a certified parent with their cases unchanged: their cases must
+    still fit, but their adequacy was judged when the parent was certified."""
     outcome = AuditOutcome()
     _contradictions(design, request, outcome)
     greenfield = design.mode == "GREENFIELD"
@@ -588,7 +593,7 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
     if workspace is not None and not outcome.contradictions:
         _wire_range_audit(design, workspace, outcome)
     if workspace is not None:
-        _oracle_adequacy(design, workspace, outcome, coverage)
+        _oracle_adequacy(design, workspace, outcome, coverage, settled)
 
     if request and not outcome.contradictions:
         body = canonical_jcs(design.model_dump(mode="json"))

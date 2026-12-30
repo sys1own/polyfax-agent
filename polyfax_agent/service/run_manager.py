@@ -52,6 +52,15 @@ def describe(event: dict[str, Any]) -> str:
     if kind == "wave_recheck":
         return (f"Wave {event['wave']}: verifying the bodies already built for {', '.join(event['units'])} "
                 "against the current locked cases, with no model call")
+    if kind == "lineage":
+        return (f"Extension v{event['revision']} of {event['parent']}: {len(event['pinned'])} certified unit(s) "
+                f"pinned, {len(event['rebuilt'])} to build")
+    if kind == "wave_pinned":
+        return (f"Wave {event['wave']}: verifying the certified bodies of {', '.join(event['units'])} from "
+                f"{event['parent']}, with no model call")
+    if kind == "dual_carried":
+        return (f"Dual critic on {event['unit']}: the finding of {event['reused_from']} still applies "
+                "(same code, same locked cases, same callees)")
     if kind == "wave_restored":
         return f"Wave {event['wave']} restored from the checkpoint at no cost: {', '.join(event['units'])}"
     if kind == "progress":

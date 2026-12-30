@@ -8,6 +8,8 @@ from pydantic import ValidationError
 
 from polyfax_agent.schemas import blueprint as bp
 from polyfax_agent.schemas import certificates as cert
+from polyfax_agent.schemas import extension as ext
+from polyfax_agent.schemas.design import UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError
 from polyfax_agent.storage import sealing
 from polyfax_agent.storage.sealing import Tag
@@ -83,6 +85,22 @@ def _models():
         dependency_constraints=(bp.DependencyConstraintSpec(ecosystem="cargo", package_name="serde",
                                                             version_constraint="^1"),),
         global_invariants=(bp.GlobalInvariantSpec(invariant_id="i", natural_language="n", scope_uids=()),))
+    changed = bp.UnitChange(name="f", change_reasons=("TYPE_CHANGED", "SPEC_REFINED"))
+    lineage = bp.ExtensionLineage(
+        parent_run_id="run_v1", parent_certificate_digest_0x0c=H, parent_wave_root_0x0e=H,
+        parent_manifest_digest_0x15=H, revision_number=2, pinned_unit_uids={"g": H}, modified_units=(changed,),
+        added_units=("h",), removed_units=("i",), recheck_units=("g",))
+    delta = ext.ExtensionDelta(
+        title="t", summary="s", add_types={"B": {"x": "int"}}, modify_types={"A": {"x": "int?"}},
+        add_units=(UnitDesign(name="h", language="rust", signature="h(A) -> B", spec="s", callees=("g",)),),
+        remove_units=("i",), open_questions=("which?",))
+    summary = ext.ExtensionSummary(
+        parent_run_id="run_v1", parent_certificate_digest_0x0c=H, revision_number=2, pinned=("g",),
+        modified=(changed,), added=(ext.AddedUnit(name="h", language="rust", lane="LLM_BLU_NARROW"),),
+        changed_types=("A",), new_contracts=("h calls g",))
+    record = cert.ExtensionRecord(
+        lineage=lineage, reused_units=(cert.ReusedUnit(name="g", source_digest_0x03=H, evidence_run_id="run_v1"),),
+        rebuilt_pinned_units=("f",))
     return [ledger, contract, _component(), pack, blueprint,
             cert.ToolchainFaultCertificate(fault_subclass="MISSING_BINARY", command_argv=("x",),
                                            stderr_excerpt="", remediation_hint="install x"),
@@ -109,7 +127,8 @@ def _models():
                 audit_receipt_digest_0x14=H, final_wave_root_0x0e=H, sandbox_backend="HOST_SCRUBBED_RLIMIT",
                 network_isolation="netns", kani_available=False, mutation_backend="m", eff_mutation_score=None,
                 spr=None, dual_witness_digests_0x13=(), gate_results_jcs="{}",
-                assumptions_ledger_digest_0x06=H)]
+                assumptions_ledger_digest_0x06=H),
+            lineage, delta, summary, record, blueprint.model_copy(update={"extension": lineage})]
 
 
 @pytest.mark.parametrize("model", _models(), ids=lambda m: type(m).__name__)

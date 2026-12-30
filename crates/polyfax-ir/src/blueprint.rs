@@ -80,6 +80,45 @@ pub enum OracleAuthority {
     HumanSupplied,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeReason {
+    #[serde(rename = "SPEC_REFINED")]
+    SpecRefined,
+    #[serde(rename = "SIGNATURE_CHANGED")]
+    SignatureChanged,
+    #[serde(rename = "NEW_ERROR_CODE")]
+    NewErrorCode,
+    #[serde(rename = "CALLEE_ADDED")]
+    CalleeAdded,
+    #[serde(rename = "TYPE_CHANGED")]
+    TypeChanged,
+    #[serde(rename = "AFFECTED_DOWNSTREAM")]
+    AffectedDownstream,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UnitChange {
+    pub name: String,
+    pub change_reasons: Vec<ChangeReason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionLineage {
+    pub schema_version: String,
+    pub parent_run_id: String,
+    pub parent_certificate_digest_0x0c: String,
+    pub parent_wave_root_0x0e: String,
+    pub parent_manifest_digest_0x15: String,
+    pub revision_number: u32,
+    pub pinned_unit_uids: BTreeMap<String, String>,
+    pub modified_units: Vec<UnitChange>,
+    pub added_units: Vec<String>,
+    pub removed_units: Vec<String>,
+    pub recheck_units: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AssumptionEntry {
@@ -224,4 +263,6 @@ pub struct TaskBlueprint {
     pub dependency_constraints: Vec<DependencyConstraintSpec>,
     pub requested_tcb_tier: TcbTier,
     pub human_approval_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionLineage>,
 }

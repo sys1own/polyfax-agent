@@ -6,6 +6,7 @@ run_manifest.json (0x15). Unsealed and freely editable: ARCHITECTURE_SPEC.md and
 
 from __future__ import annotations
 
+import difflib
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -16,7 +17,8 @@ from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import BILLING_SLICE
 from polyfax_agent.emitters import ffi
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
-from polyfax_agent.storage.manifest import write_manifest
+from polyfax_agent.governance.lineage import UNIT_BODIES
+from polyfax_agent.storage.manifest import verify_manifest, write_manifest
 from polyfax_agent.storage.sealing import Tag, canonical_jcs_text, seal_file
 from polyfax_agent.storage.state_db import StateDB
 
@@ -24,8 +26,9 @@ DOSSIER = "BUILD_DOSSIER.md"
 SUMMARY = "run_summary.json"
 SPEC = "ARCHITECTURE_SPEC.md"
 LOG = "PROGRESS_LOG.md"
+CHANGES = "changes.diff"  # an extension build only: parent workspace to this one
 CONTRACT_FILES = ("design.json", "blueprint.json", "oracle_pack.json", "assumptions.json", "audit_receipt.json",
-                  "certificate.json")
+                  "certificate.json", UNIT_BODIES)
 
 _TIER_TEXT = {
     "TIER_1_FORMAL_CHECKED": "every certified unit carries a Z3 proof with non-vacuity checks",
@@ -55,8 +58,10 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
     ]
     if result.message:
         lines.append(f"- Detail: {clip_sentences(result.message, 2000)}")
-    lines += ["", "## Locked digests", ""]
     certificate = result.certificates[0] if result.certificate_tag == 0x0C else {}
+    if blueprint.get("extension"):
+        lines += _lineage_section(blueprint["extension"], certificate.get("extension"), result.run_id)
+    lines += ["", "## Locked digests", ""]
     digests = [["Blueprint INIT_LOCK (0x07)",
                 seal_file(Tag.POLYFAX_INIT_LOCK_BLUEPRINT, run_dir / "blueprint.json")],
                ["Locked oracle pack (0x0B)", blueprint["locked_oracle_blake3"]],
@@ -127,6 +132,53 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
     return "\n".join(lines) + "\n"
 
 
+def _lineage_section(lineage: dict[str, Any], record: dict[str, Any] | None, run_id: str) -> list[str]:
+    """What this build took from its parent and what it wrote itself. The record is only there once certified."""
+    lines = ["", "## Extension lineage", "",
+             f"- Revision v{lineage['revision_number']}, extending run `{lineage['parent_run_id']}`",
+             f"- Parent certificate (0x0C): `{lineage['parent_certificate_digest_0x0c']}`",
+             f"- Parent wave root (0x0E): `{lineage['parent_wave_root_0x0e']}`",
+             f"- Parent manifest (0x15): `{lineage['parent_manifest_digest_0x15']}`", ""]
+    reused = {r["name"]: r for r in (record or {}).get("reused_units", ())}
+    rebuilt = set((record or {}).get("rebuilt_pinned_units", ()))
+    rows = []
+    for name, digest in lineage["pinned_unit_uids"].items():
+        change = "re-verified against what changed" if name in lineage["recheck_units"] else "unchanged"
+        if name in reused:
+            origin = reused[name]["evidence_run_id"]
+            source = "parent source, byte for byte"
+            evidence = "this run" if origin == run_id else f"reused_from: {origin}"
+        else:
+            source = "written again to pass" if name in rebuilt else "pinned"
+            evidence = "this run" if name in rebuilt else "not certified"
+        rows.append([name, change, source, digest[:16], evidence])
+    rows += [[m["name"], "modified: " + ", ".join(m["change_reasons"]), "written again", "", "this run"]
+             for m in lineage["modified_units"]]
+    rows += [[name, "added", "written", "", "this run"] for name in lineage["added_units"]]
+    rows += [[name, "removed", "not in this build", "", ""] for name in lineage["removed_units"]]
+    return lines + _table(["Unit", "Change", "Source", "Parent digest (0x03)", "Dual Critic evidence"], rows)
+
+
+def render_changes(parent_workspace_files: dict[str, bytes], workspace_files: dict[str, bytes]) -> str:
+    """A unified diff from the parent's tree to this one, in name order; binary files are left out."""
+    chunks: list[str] = []
+    for name in sorted(set(parent_workspace_files) | set(workspace_files)):
+        before, after = parent_workspace_files.get(name), workspace_files.get(name)
+        if before == after or b"\x00" in (before or b"")[:4096] + (after or b"")[:4096]:
+            continue
+        old, new = ((data or b"").decode("utf-8", "replace").splitlines(keepends=True) for data in (before, after))
+        lines = list(difflib.unified_diff(old, new, "/dev/null" if before is None else f"a/{name}",
+                                          "/dev/null" if after is None else f"b/{name}"))
+        chunks.append(f"diff --git a/{name} b/{name}\n")
+        chunks += [line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines]
+    return "".join(chunks)
+
+
+def _sealed_workspace(run_dir: Path, names: list[str]) -> dict[str, bytes]:
+    return {name.removeprefix("workspace/"): (run_dir / name).read_bytes()
+            for name in names if name.startswith("workspace/")}
+
+
 def render_architecture(run_dir: Path, result: RunResult) -> str:
     design = json.loads((run_dir / "design.json").read_text(encoding="utf-8"))
     lines = [f"# {design['title']}", "",
@@ -165,6 +217,8 @@ def write_summary(run_dir: Path, result: RunResult) -> None:
 def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | None = None) -> str:
     """Write both documents and seal the run. Returns the manifest digest."""
     run_dir = Path(run_dir)
+    lineage = json.loads((run_dir / "blueprint.json").read_text(encoding="utf-8")).get("extension")
+    (run_dir / CHANGES).unlink(missing_ok=True)  # of an earlier segment of a resumed run
     (run_dir / DOSSIER).write_text(render_dossier(run_dir, result, db, session_id), encoding="utf-8")
     (run_dir / SPEC).write_text(render_architecture(run_dir, result), encoding="utf-8")
     with (run_dir / LOG).open("a", encoding="utf-8") as handle:
@@ -180,11 +234,20 @@ def finalize(run_dir: Path, result: RunResult, db: StateDB, session_id: str | No
     sealed = [DOSSIER, SUMMARY, BILLING_SLICE, *[n for n in CONTRACT_FILES if (run_dir / n).is_file()]]
     for tree in ("workspace", "baseline"):
         sealed += [p.relative_to(run_dir).as_posix() for p in sorted((run_dir / tree).rglob("*")) if p.is_file()]
+    if lineage and any(name.startswith("workspace/") for name in sealed):
+        parent = run_dir.parent / lineage["parent_run_id"]
+        diff = render_changes(_sealed_workspace(parent, list(verify_manifest(parent)["sealed_files"])),
+                              _sealed_workspace(run_dir, sealed))
+        (run_dir / CHANGES).write_bytes(diff.encode("utf-8"))
+        sealed.append(CHANGES)
     build = {}
     if "workspace/rust/src/ffi_lib.rs" in sealed and "workspace/BUILD.md" in sealed:
         # An export carries no binaries, so the manifest names the step that builds the library.
         build = {"workspace_build": {"cwd": "workspace", "command": ffi.SHELL_BUILD}}
     return write_manifest(run_dir, result.run_id, result.verdict, sealed,
                           {"exit_code": int(result.exit_code), **build,
+                           **({"extension": {key: lineage[key] for key in (
+                               "parent_run_id", "parent_certificate_digest_0x0c", "revision_number")}}
+                              if lineage else {}),
                            **({"checkpoint_digest": checkpoint["checkpoint_digest"]} if checkpoint else {}),
                            "dossier_digest_0x16": seal_file(Tag.POLYFAX_SEALED_BUILD_DOSSIER, run_dir / DOSSIER)})

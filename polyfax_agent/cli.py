@@ -19,6 +19,7 @@ from polyfax_agent.control import credentials, resume_guard, service
 from polyfax_agent.control.deepseek_provider import Provider, cases_model, planner_model, pulse_text
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.docs_writer.dossier import CHANGES
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
 from polyfax_agent.planner.action_card_service import Approval, PlannerService, assumption_ids
@@ -27,6 +28,7 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service import builds
+from polyfax_agent.storage.manifest import verify_manifest
 
 DEFAULT_BUDGET = 0.50
 
@@ -182,6 +184,8 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
     summary = card.architecture_summary
     click.echo(f"Action card {card.plan_session_id} [{card.entry_flow}] state: {card.card_state}")
     click.echo(f"{summary['title']} ({summary['mode']})")
+    if card.extension:
+        _show_extension(card)
     for unit in summary["units"]:
         lane = unit["emitter"] or "model-compiled"
         click.echo(f"  unit {unit['language']} {unit['signature']}  [{lane}]")
@@ -221,6 +225,36 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
     if card.blueprint_digest:
         click.echo(f"  blueprint_digest   {card.blueprint_digest}")
         click.echo(f"  assumptions_digest {card.assumptions_digest}")
+
+
+def _show_extension(card: ActionCard) -> None:
+    grown = card.extension
+    click.echo(f"  EXTENSION v{grown.revision_number - 1} -> v{grown.revision_number} of {grown.parent_run_id}")
+    if grown.pinned:
+        again = f" (re-verified against changed callees: {', '.join(grown.rechecked)})" if grown.rechecked else ""
+        click.echo(f"    = pinned, 0 model calls: {', '.join(grown.pinned)}{again}")
+    for change in grown.modified:
+        click.echo(f"    ~ modified {change.name}: {', '.join(change.change_reasons)}")
+    for unit in grown.added:
+        calls = f", calls {', '.join(unit.callees)}" if unit.callees else ""
+        click.echo(f"    + added {unit.name} [{unit.language}{calls}]")
+    for name in grown.removed:
+        click.echo(f"    - removed {name}")
+    cost = card.cost_projection
+    if "reused_units" in cost:
+        click.echo(f"    reusing {cost['reused_units']} certified unit(s); building everything again was projected "
+                   f"at {cost['full_rebuild_expected_usd']} USD")
+
+
+def _extension_usage(extend_run: str | None, request: str | None, session: str | None, design_file: str | None,
+                     repo: str | None, examples: str | None, acceptance: tuple[str, ...]) -> None:
+    if not extend_run:
+        return
+    if not request or session:
+        raise click.UsageError("--extend takes a request; continue the card it prints with --session alone")
+    if design_file or repo or examples or acceptance:
+        raise click.UsageError("--extend grows a certified build: it takes no --design, --repo, --examples or "
+                               "--acceptance-test")
 
 
 def _next_step(card: ActionCard) -> None:
@@ -315,12 +349,15 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @click.option("--repo", type=click.Path(exists=True, file_okay=False), help="Plan a patch to this repository.")
 @click.option("--examples", type=click.Path(exists=True), help="Your own ok/nok cases (JSON list).")
 @click.option("--acceptance-test", "acceptance", multiple=True, help="DEST=FILE test for a repository patch.")
+@click.option("--extend", "extend_run", metavar="RUN_ID",
+              help="Grow this certified run of the project: only what the request changes is drafted and built.")
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
 def plan(context: Context, request, session, answer, edit_file, corrections, dropped, design_file, files, repo,
-         examples, acceptance, as_json, planner_model, cases_model, planner_daily_cap) -> None:
+         examples, acceptance, extend_run, as_json, planner_model, cases_model, planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
+    _extension_usage(extend_run, request, session, design_file, repo, examples, acceptance)
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
@@ -348,6 +385,9 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
     elif design_file:
         card = planner.import_design(_with_inputs(_load_design(design_file), acceptance, examples), request or "",
                                      "INTERACTIVE_PLANNER")
+    elif extend_run:
+        card = planner.draft_extension(context.project.resolve_run(extend_run), request,
+                                       files=[Path(f) for f in files])
     elif request:
         card = planner.draft(request, files=[Path(f) for f in files], repo=Path(repo) if repo else None,
                              examples=_examples(examples), acceptance=_acceptance(acceptance))
@@ -380,13 +420,15 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
               help="Accept one check listed on the card, by id (repeatable). --approve-all does not cover checks.")
 @click.option("--budget", type=float, default=DEFAULT_BUDGET, show_default=True, help="Builder cap in USD.")
 @click.option("--hidden-cases", type=click.Path(exists=True), help="Host-only checks, never shown to a model.")
+@click.option("--extend", "extend_run", metavar="RUN_ID", help="Grow this certified run of the project.")
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
 def run(context: Context, request, session, design_file, files, repo, examples, acceptance, approve_blueprint,
-        approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, as_json, planner_model,
+        approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, extend_run, as_json, planner_model,
         cases_model, planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
+    _extension_usage(extend_run, request, session, design_file, repo, examples, acceptance)
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
@@ -403,6 +445,9 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
         card = planner.card(session)
     elif design_file:
         card = planner.import_design(_with_inputs(_load_design(design_file), acceptance, examples), request or "")
+    elif extend_run:
+        card = planner.draft_extension(context.project.resolve_run(extend_run), request, "DIRECT_TO_BUILDER",
+                                       files=[Path(f) for f in files])
     elif request:
         card = planner.draft(request, "DIRECT_TO_BUILDER", files=[Path(f) for f in files],
                              repo=Path(repo) if repo else None, examples=_examples(examples),
@@ -513,9 +558,12 @@ def verify(context: Context, target) -> None:
 @click.argument("target")
 @click.pass_obj
 def diff(context: Context, target) -> None:
-    """Print the unified patch of a repository run, or the files of a greenfield run."""
+    """Print the unified patch of a repository run or of an extension, or the files of a greenfield run."""
     run_dir = context.project.resolve_run(target)
     audit_run(run_dir)
+    if (run_dir / CHANGES).is_file() and CHANGES in verify_manifest(run_dir)["sealed_files"]:
+        click.echo((run_dir / CHANGES).read_text(encoding="utf-8", errors="replace"), nl=False)
+        return
     if (run_dir / "baseline").is_dir():
         click.echo(packager.unified_patch(run_dir).decode("utf-8", "replace"), nl=False)
         return

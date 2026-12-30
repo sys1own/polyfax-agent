@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 
 TargetLang = Literal["rust", "python", "typescript", "javascript", "cpp20", "go"]
 BuildMode = Literal["GREENFIELD", "BROWNFIELD_PATCH"]
@@ -32,6 +32,44 @@ EmitterKind = Literal[
 
 class Frozen(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Extensible(Frozen):
+    """A contract that gained an optional `extension` field. Unset, it is left out altogether, so a document written
+    before the field existed and one written now without it have the same bytes and the same digest."""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_extension(self, handler):
+        data = handler(self)
+        if data.get("extension") is None:
+            data.pop("extension", None)
+        return data
+
+
+ChangeReason = Literal[
+    "SPEC_REFINED", "SIGNATURE_CHANGED", "NEW_ERROR_CODE", "CALLEE_ADDED", "TYPE_CHANGED", "AFFECTED_DOWNSTREAM",
+]
+
+
+class UnitChange(Frozen):
+    name: str
+    change_reasons: tuple[ChangeReason, ...] = Field(min_length=1)
+
+
+class ExtensionLineage(Frozen):
+    """What a build that extends a certified one takes from it (`polyfax.extension_lineage.v1`)."""
+
+    schema_version: Literal["polyfax.extension_lineage.v1"] = "polyfax.extension_lineage.v1"
+    parent_run_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    parent_certificate_digest_0x0c: str
+    parent_wave_root_0x0e: str
+    parent_manifest_digest_0x15: str
+    revision_number: int = Field(ge=2)
+    pinned_unit_uids: dict[str, str]  # unit name -> digest (0x03) of the source file it keeps from the parent
+    modified_units: tuple[UnitChange, ...] = ()
+    added_units: tuple[str, ...] = ()
+    removed_units: tuple[str, ...] = ()
+    recheck_units: tuple[str, ...] = ()  # pinned, but something it calls or a locked case of it changed
 
 
 class AssumptionEntry(Frozen):
@@ -154,7 +192,7 @@ class DependencyConstraintSpec(Frozen):
     offline_vendored_required: bool = True
 
 
-class TaskBlueprint(Frozen):
+class TaskBlueprint(Extensible):
     """The Plane 1 -> Plane 2 contract locked as INIT_LOCK under tag 0x07."""
 
     schema_version: Literal["polyfax.blueprint.v1"] = "polyfax.blueprint.v1"
@@ -173,3 +211,4 @@ class TaskBlueprint(Frozen):
     dependency_constraints: tuple[DependencyConstraintSpec, ...] = ()
     requested_tcb_tier: TcbTier = "TIER_2_EMPIRICAL_HARDENED"
     human_approval_digest: str
+    extension: ExtensionLineage | None = None

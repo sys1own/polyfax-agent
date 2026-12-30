@@ -16,7 +16,8 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 from support import QUOTA_RUST, ScriptedTransport, body, user_text
-from test_planner_airgap import CANARY, ESCALATE, REPORT, escalation_replies, planner_replies
+from test_extension_builds import NOTE_PYTHON, add_note_replies
+from test_planner_airgap import CANARY, ESCALATE, REPORT, TYPES, escalation_replies, planner_replies
 
 from polyfax_agent import cli
 from polyfax_agent.control import credentials, deepseek_provider
@@ -820,3 +821,104 @@ def test_a_silent_model_times_out_and_is_retried_a_bounded_number_of_times(silen
     assert silent_model.requests == 2 and time.monotonic() - began < 8
     limits = DeepSeekTransport("https://model.invalid", api_key="dummy")._client.timeout
     assert (limits.connect, limits.read) == (15.0, 120.0)
+
+
+@needs
+def test_a_follow_up_in_the_same_project_extends_the_certified_build(tmp_path):
+    first, grown = planner_replies(), add_note_replies()
+    transport = WebTransport(
+        planner={"CONTRACT": first["CONTRACT"], "CASES": [first["CASES"], grown["CASES"]],
+                 "EXTEND_CONTRACT": grown["EXTEND_CONTRACT"]},
+        compile={"check_quota": body(QUOTA_RUST), "format_note": body(NOTE_PYTHON)})
+    studio, client = make(tmp_path, transport)
+    project = new_project(client)
+    _, v1 = build(studio, client, project)
+    [listed] = client.get(f"/api/v1/projects/{project}").json()["runs"]
+    assert (listed["revision"], listed["certified"], listed["extendable"]) == (1, True, True)
+
+    asked = {"project_id": project, "message": "Add a Python note formatter.", "extend_run_id": v1}
+    response = client.post("/api/v1/plan/chat", json=asked)
+    assert response.status_code == 200, response.text
+    card = response.json()["card"]
+    assert card["extension"]["parent_run_id"] == v1 and card["extension"]["pinned"] == ["check_quota"]
+    assert [u["name"] for u in card["extension"]["added"]] == ["format_note"]
+    v2 = client.post("/api/v1/runs", json=approval(project, card)).json()["run_id"]
+    studio.runs.wait(v2)
+
+    view = client.get(f"/api/v1/projects/{project}").json()
+    assert [(r["run_id"], r["revision"], r["parent_run_id"]) for r in view["runs"]] == [(v1, 1, None), (v2, 2, v1)]
+    assert view["run"]["run_id"] == v2 and view["run"]["exit_code"] == 0, view["run"]["message"]
+    assert view["run"]["extension"]["lineage"]["parent_run_id"] == v1
+    assert client.get(f"/api/v1/projects/{project}/runs/{v1}").json()["extension"] is None
+    base = f"/api/v1/projects/{project}/runs/{v2}"
+    listing = client.get(f"{base}/files").json()
+    statuses = {f["path"]: f["status"] for f in listing["files"]}
+    assert listing["extension"] and statuses["rust/src/units/check_quota.rs"] == "unchanged"
+    assert statuses["py/units/format_note.py"] == "new"
+    diff = client.get(f"{base}/diff").json()
+    assert diff["extension"] and "+++ b/py/units/format_note.py" in diff["diff"]
+    for run in (v1, v2):
+        assert client.get(f"/api/v1/projects/{project}/runs/{run}/audit").status_code == 200
+
+    # a parent with one altered byte is refused before anything is said or spent
+    sealed = studio.store.run_dir(project, v1) / "BUILD_DOSSIER.md"
+    sealed.write_bytes(sealed.read_bytes() + b" ")
+    calls, said = len(transport.seen), len(view["chat"])
+    refused = client.post("/api/v1/plan/chat", json={**asked, "message": "Add another."})
+    assert refused.status_code == 422, refused.text
+    assert len(transport.seen) == calls and len(client.get(f"/api/v1/projects/{project}").json()["chat"]) == said
+    studio.close()
+
+
+@needs
+def test_only_a_certified_run_can_be_extended_over_the_api(tmp_path):
+    wrong = body('Err("E_AMOUNT")')
+    transport = WebTransport(planner=planner_replies(), compile={"check_quota": wrong}, patch={"check_quota": wrong})
+    studio, client = make(tmp_path, transport)
+    project = new_project(client)
+    _, run_id = build(studio, client, project)
+    calls = len(transport.seen)
+    asked = {"project_id": project, "message": "Add a formatter.", "extend_run_id": run_id}
+    for flow in ("chat", "direct"):
+        response = client.post(f"/api/v1/plan/{flow}", json=asked)
+        assert response.status_code == 400 and "certified" in response.json()["error"]["message"], response.text
+    assert len(transport.seen) == calls
+    [listed] = client.get(f"/api/v1/projects/{project}").json()["runs"]
+    assert not listed["extendable"] and not listed["certified"]
+    studio.close()
+
+
+@needs
+def test_an_escalation_inside_an_extension_is_answered_and_resumed(tmp_path):
+    first, asked = planner_replies(), escalation_replies()
+    report = asked["CONTRACT"]["units"][1]
+    delta = {"title": "quota report", "summary": "Adds a report.", "add_types": {"Note": TYPES["Note"]},
+             "add_units": [report], "modify_units": [], "remove_units": [], "assumptions": []}
+    cases = [c for c in asked["CASES"]["cases"] if c["unit"] == "report"]
+    transport = WebTransport(
+        planner={"CONTRACT": first["CONTRACT"], "CASES": [first["CASES"], {"cases": cases}],
+                 "EXTEND_CONTRACT": delta, "REVISE": asked["REVISE"]},
+        compile={"check_quota": body(QUOTA_RUST), "report": [ESCALATE, body(REPORT)]})
+    studio, client = make(tmp_path, transport)
+    project = new_project(client)
+    _, v1 = build(studio, client, project)
+    card = client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Add a report of the decision.",
+                                                  "extend_run_id": v1}).json()["card"]
+    v2 = client.post("/api/v1/runs", json=approval(project, card)).json()["run_id"]
+    studio.runs.wait(v2)
+    runs = f"/api/v1/projects/{project}/runs/{v2}"
+    assert client.get(runs).json()["certificate_tag"] == 0x27
+
+    revision = client.post(f"/api/v1/plan/{card['plan_session_id']}/escalation", json={
+        "project_id": project, "run_id": v2, "answer": "Use full when nothing remains."}).json()["card"]
+    assert revision["entry_flow"] == "ESCALATION_REVISION"
+    assert revision["extension"]["parent_run_id"] == v1 and revision["extension"]["pinned"] == ["check_quota"]
+    resumed = client.post("/api/v1/runs", json=approval(project, revision, resume_run_id=v2))
+    assert resumed.status_code == 200, resumed.text
+    studio.runs.wait(v2)
+    done = client.get(runs).json()
+    assert done["exit_code"] == 0, done["message"]
+    assert done["extension"]["lineage"]["parent_run_id"] == v1
+    assert [key for mode, key in transport.seen if mode == "COMPILE"] == ["check_quota", "report", "report"]
+    assert client.get(f"{runs}/audit").status_code == 200
+    studio.close()

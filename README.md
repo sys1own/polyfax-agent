@@ -386,9 +386,27 @@ The resume button reads **Resume (0 Re-Buy)** only when at least one wave was co
 
 If the builder stops on a behaviour the specification does not decide, an **EscalationWitness** card shows the wave, a minimal reproduction and the digest of the waves already verified. Write your decision, approve the revision card it produces, and the run resumes without buying verified waves again. A revision that fails the audit goes back to the planner up to three times; if it still fails, the card says why and you can answer again.
 
+### Growing a certified build
+
+Once a project holds a certified build, the composer shows **Extend Build (vN → vN+1)**, selected by default, beside **New Project**. A follow-up sent in Extend Build stays in the same chat and changes the last certified build instead of starting over. The toggle is not offered while a build is running or paused on a question. Only builds made from scratch can be extended, not repository patches.
+
+The planner is shown the certified design and writes only the change: units and types to add, modify or remove. The host merges that into the parent's design and audits the whole result. New cases are drafted and read a second time only for units whose contract is new or different. The card carries an **Extension Contract**:
+
+| Group | Meaning |
+|---|---|
+| Pinned & reused | The parent's source is used byte for byte, with no model call to write it. `re-verify` marks a unit whose callee changed. |
+| Modified (`~`) | Written again, with the reason: specification, signature, types, a new error code or callee, or a change downstream. |
+| Added (`+`) / Removed (`-`) | New units with their language, lane and callees; dropped units. A unit that is still called cannot be removed. |
+
+**What is reused, and what runs again.** Before planning, and again before building, the parent is audited from its own seals: one altered byte refuses with exit 6 (HTTP 422), and a run that did not certify refuses with exit 5 (HTTP 400), both before any model call. Each reused body must reproduce the certified source file exactly. Reused units are compiled into the new system and pass the same locked cases, mutation audit and fuzzer as new ones. Only the Dual Critic's evidence is carried over, and only when the source, the locked cases, everything the unit calls and the toolchain are unchanged; the dossier names the run it came from. A reused unit that no longer passes is repaired like any other, and the certificate lists it as rebuilt. The builder sees reused units as signatures with a one-line summary, and never sees the chat.
+
+Every revision is its own sealed run with the digests of its parent. Earlier runs are not touched. An extension carries `changes.diff` against its parent, shown in the inspector and by `polyfax diff`, and its exported archive holds the complete system, so it audits and verifies without the parent. The `v1 | v2 | v3` switcher in the project bar chooses which revision the inspector shows; the chat stays on the latest.
+
+From the command line, `polyfax plan --extend RUN_ID "add ..."` drafts the card, and `polyfax run --extend RUN_ID "add ..."` drafts it and pauses with exit 4; approve it with `polyfax run --session` as usual. The web API takes `extend_run_id` on `POST /api/v1/plan/chat` and `/api/v1/plan/direct`.
+
 ### Around the chat
 
-- **Active project bar & auto-new projects.** Submitting a new prompt when no project is open or while viewing a built/terminal project automatically creates and switches to a fresh project (keeping prior sealed runs untouched and linking follow-up provenance). The active project bar above the telemetry deck always shows the open project's name, ID, status, inline rename, and follow-up parent chip, while Plane 1 receives a bounded read-only Workspace Projects summary (excluding trashed, tampered, and secret-bearing projects) that never crosses into Plane 2.
+- **Active project bar & auto-new projects.** Submitting a prompt when no project is open, or on a project whose run ended without a certified build to grow, creates and switches to a fresh project (keeping prior sealed runs untouched and linking follow-up provenance). A certified project is extended in place unless you choose New Project. The active project bar above the telemetry deck always shows the open project's name, ID, status, inline rename, and follow-up parent chip, while Plane 1 receives a bounded read-only Workspace Projects summary (excluding trashed, tampered, and secret-bearing projects) that never crosses into Plane 2.
 - **Left rail** (`Ctrl+B`). Projects with search and a verdict filter, Trash with Undo, and a link mode for `@project:ID` references: Auto opens the project, Resume continues its checkpoint, Iterate starts a child project from its first request, Ask prints its state from disk. The ID may be shortened to its first six or more characters, as the list shows it; a prefix that two projects share is refused. A message that starts with such a tag is looked up on disk first, and the tag itself is never sent to the planner. Text after it is sent only in Iterate mode, to the child project. Below it, the collapsible Workspace Context and Vault panel, described next.
 - **Telemetry deck.** The controller stage strip, phase badge and phase-separated clock (`Plan MM:SS` vs `Build MM:SS`), waves, gate pips, progress, KV-cache hit rate, spend, and Pause, Stop and Resume. Pause takes effect at the next unit boundary; Stop also abandons a model call in flight (the provider may still bill the tokens it had produced). The log below it records the start of a run immediately, and a reload replays the history without duplicate rows. A planner request is run beside the HTTP request that asked for it and collected with short requests, so a reverse proxy does not have to hold one open for the minutes it can take (`Prefer: respond-async` on the `/api/v1/plan/*` and enrichment endpoints; without it they answer in the same request). During a long model call or compile, one log row says how long it has been waiting. If the live stream stalls without closing, the page notices that the server has newer rows and fetches them with an ordinary request.
 - **A run that ends is shown as ended.** If a proxy drops the event stream, the page reconnects on its own, and while a build is running it also asks for the run's status every 8 seconds. Pause or Stop on a run that has already finished reloads it and says how it ended. A build that dies on an unexpected error is logged with its traceback in the server's terminal, recorded as `RUN_FAILED` and can be resumed if the builder had got as far as storing its design.
@@ -474,12 +492,12 @@ Global options come before the command: `--project DIR` (where `.polyfax/` lives
 
 | Command | What it does |
 |---|---|
-| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--correct CASE_ID=JSON`, `--drop-case`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
-| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (default 0.5 USD), `--hidden-cases`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax plan [REQUEST]` | Draft or revise an Action Card. Never builds. Options: `--extend RUN_ID`, `--session`, `--answer`, `--edit`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test DEST=FILE`, `--correct CASE_ID=JSON`, `--drop-case`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
+| `polyfax run [REQUEST]` | Build an approved card. A prose request, or a design with assumptions, pauses first with exit 4. Options: `--extend RUN_ID`, `--session`, `--design`, `--file`, `--repo`, `--examples`, `--acceptance-test`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (default 0.5 USD), `--hidden-cases`, `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
 | `polyfax resume RUN_ID` | Continue a checkpointed run. Options: `--answer`, `--approve-blueprint`, `--approve-assumptions`, `--assumption`, `--approve-all`, `--accept-flag`, `--budget` (keeps or raises the cap; a lower value is refused), `--planner-model`, `--cases-model`, `--planner-daily-cap`, `--json`. |
 | `polyfax audit TARGET` | Check every seal of a run (id or directory). Exit 0 or 6. |
 | `polyfax verify TARGET` | Audit, then rebuild the sealed code and rerun its locked checks. |
-| `polyfax diff TARGET` | Print the patch of a repository run, or the file list of a new build. |
+| `polyfax diff TARGET` | Print the patch of a repository run or of an extension against its parent, or the file list of a new build. |
 | `polyfax export TARGET --mode archive\|patch\|merge` | Deliver a certified run. `--out` names the archive or patch directory; `--target` names the repository to merge into. |
 | `polyfax serve` | Run the local web workspace. Options: `--projects-dir`, `--provider`, `--pricing`, `--host`, `--port`, `--open`, `--allow-cloud-preview`, `--allow-origin URL`, `--auto-setup`, `--planner-model`, `--cases-model`, `--planner-daily-cap`. |
 | `polyfax setup-tools` | Find the build tools and install the missing ones. Options: `--check-only`, `--no-system`. Exit 0 or 7. |
@@ -529,6 +547,7 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 ## 10. Limits
 
 - A certificate is about the approved card. It cannot show that the card is what you meant. Read it before approving.
+- An extension reuses source, not judgement: what counts as a change is decided by the merged design, and a change to a shared type rewrites every unit that uses it.
 - Tier 2 is testing evidence. Inputs that no case, mutant, fuzzer or critic tried are not covered.
 - Formal proof is limited to integer numeric kernels. Kani and other verifiers are detected but not used.
 - Mutation testing uses the built-in syntax-tree mutator. `mutmut`, `cargo-mutants`, Stryker, Mull and Gremlins are not wired in. A unit with nothing to mutate gets no score and cannot exceed Tier 3.
@@ -555,7 +574,7 @@ Use `bwrap`, a container or a virtual machine when the request or the repository
 | `polyfax_agent/sandbox/`, `toolchain/` | Command sandbox, Z3 worker, tool detection. |
 | `polyfax_agent/verify_core/` | Gates, mutation audit, fuzzer, prover, leak scanner; byte-locked by `FROZEN_CORE.lock`. |
 | `polyfax_agent/overlay/`, `emitters/`, `contracts/`, `consistency/` | Wave harness, language backends, upstream tool bridge, specification audit. |
-| `polyfax_agent/governance/` | Budget, refutation ledger, progress and search. |
+| `polyfax_agent/governance/` | Budget, refutation ledger, progress and search, run audit and the parent checks of an extension. |
 | `polyfax_agent/control/`, `planner/` | Builder and planner, including GitHub ingestion and the Context Vault. |
 | `polyfax_agent/docs_writer/`, `export/`, `cli.py` | Dossier and audit, delivery, command line. |
 | `polyfax_agent/service/` | Headless projects, planning, the Context Vault, runs, event stream and terminal sessions. |

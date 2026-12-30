@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::blueprint::{TargetLang, TcbTier};
+use crate::blueprint::{ExtensionLineage, TargetLang, TcbTier};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +94,22 @@ pub struct MinimalExclusionPredicate {
     pub directive: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReusedUnit {
+    pub name: String,
+    pub source_digest_0x03: String,
+    pub evidence_run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExtensionRecord {
+    pub lineage: ExtensionLineage,
+    pub reused_units: Vec<ReusedUnit>,
+    pub rebuilt_pinned_units: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildCertificate {
@@ -116,6 +132,8 @@ pub struct BuildCertificate {
     pub dual_witness_digests_0x13: Vec<String>,
     pub gate_results_jcs: String,
     pub assumptions_ledger_digest_0x06: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<ExtensionRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

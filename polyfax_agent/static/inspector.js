@@ -88,6 +88,7 @@
 
   function laneBadge(unit, run) {
     const evidence = ((run && run.units) || []).find((u) => u.name === unit.name);
+    if (evidence && evidence.source === "reused") return el("span", "badge ok", "Reused");
     if (evidence && evidence.lane === "VERBATIM_PINNED") return el("span", "badge", "Verbatim");
     if (unit.emitter_kind) return el("span", "badge ok", "Emitter");
     const calls = (run && run.calls) || state.live.calls || [];
@@ -193,6 +194,13 @@
         button.addEventListener("click", () => { setView("file"); openFile(file.path); });
         tree.append(el("li", "", button));
       }
+      if (listing.extension && state.run.extension) {
+        const version = state.run.extension.lineage.revision_number;
+        const touched = listing.files.filter((f) => f.status !== "unchanged").length;
+        badge.hidden = false;
+        badge.textContent = `v${version - 1} \u2192 v${version}: ${touched} file(s) changed`;
+        badge.className = "badge proof";
+      }
       if (listing.brownfield) {
         badge.hidden = false;
         badge.textContent = `untouched_byte_identity ${Number(listing.untouched_byte_identity).toFixed(3)}`;
@@ -202,7 +210,7 @@
       if (state.view === "diff") {
         const diff = await state.ctx.api(`${state.ctx.runUrl()}/diff`);
         if (token !== state.token) return;
-        const chunks = diff.diff.split(/^(?=--- )/m);
+        const chunks = diff.diff.split(diff.extension ? /^(?=diff --git )/m : /^(?=--- )/m);
         chunks.sort((a, b) => Number(/^\+\+\+ b\/.*units\//m.test(b)) - Number(/^\+\+\+ b\/.*units\//m.test(a)));
         codeLines(chunks.join(""), true);
       } else {
@@ -430,6 +438,8 @@
       const changed = !state.run || !run || state.run.run_id !== run.run_id;
       state.run = run;
       if (changed) { state.live = { stages: {} }; state.file = null; $("export-result").textContent = ""; }
+      // An extension opens on what it changed; any other run opens on its files.
+      if (run && run.sealed && state.defaulted !== run.run_id) { state.defaulted = run.run_id; setView(run.extension ? "diff" : "file"); }
       render();
     },
     // Live gate progress from the event stream, between full refreshes.

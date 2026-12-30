@@ -13,12 +13,14 @@ from typing import Any
 
 from polyfax_agent.consistency.autospec_gate import AuditOutcome, audit
 from polyfax_agent.consistency.blueprint_builder import Locked, oracle_cases, unit_uid, workspace_from_design
+from polyfax_agent.consistency.extension_merger import lineage_for
 from polyfax_agent.contracts.cbir_bridge import CbirBridge
 from polyfax_agent.control import resume_guard
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
 from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.inner_wave_loop import Escalation, Synthesizer, clip_sentences, parse_escalation
 from polyfax_agent.control.run_model import EventHook, Mode, RunConfig, RunResult
+from polyfax_agent.governance.lineage import BODIES_SCHEMA, UNIT_BODIES, ParentRun, load_parent, pinned_bodies
 from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, MomeArchive, StallDetector
 from polyfax_agent.governance.progress import ProgressTracker
 from polyfax_agent.governance.refutation_ledger import RefutationLedger, normalized_ast_hash
@@ -47,6 +49,7 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import (
     BudgetExhausted,
     CallCancelled,
+    IntegrityError,
     PolyfaxError,
     PreflightError,
     ProviderError,
@@ -158,6 +161,13 @@ class BuilderOrchestrator:
         # all and was refused only because they were too weak to tell it from its mutants.
         self.suites: dict[str, str] = {}
         self.candidates: dict[str, dict[str, Any]] = {}
+        # An extension build: the certified run it grows from, the bodies it takes from it, the units it need not
+        # even show in full, and those whose Dual Critic evidence still holds.
+        self.lineage = locked.blueprint.extension
+        self.parent: ParentRun | None = None
+        self.pinned: dict[str, UnitCode] = {}
+        self.untouched: frozenset[str] = frozenset()
+        self.carried: set[str] = set()
 
     # ---- shared plumbing --------------------------------------------------------------------------------
 
@@ -354,6 +364,33 @@ class BuilderOrchestrator:
             raise PreflightError("Auto-Specification Audit failed: " + "; ".join(
                 f"{f.code} {f.message}" for f in self.audit_outcome.findings)[:1500])
         require_languages(tuple(self.locked.blueprint.target_languages))
+        if self.lineage:
+            self._inherit()
+
+    def _inherit(self) -> None:
+        """Audit the parent again and take from it only what the locked lineage names, byte for byte."""
+        lineage = self.lineage
+        try:
+            parent = load_parent(self.run_dir.parent / lineage.parent_run_id)
+            if lineage_for(parent.build, self.design) != lineage:
+                raise IntegrityError("the locked lineage does not describe this design and the certified parent")
+            self.pinned = pinned_bodies(parent, self.design, lineage.pinned_unit_uids)
+        except IntegrityError as exc:
+            raise _Halt(PolyfaxExitCode.FATAL_INTEGRITY_OR_SECURITY_HALT, "FATAL_INTEGRITY_OR_SECURITY_HALT",
+                        f"LOCK_DIGEST_MISMATCH: the parent build failed its audit: {exc}",
+                        cert.SecurityOrTamperCertificate(
+                            violation="LOCK_DIGEST_MISMATCH", offending_path=lineage.parent_run_id,
+                            evidence_digest=seal_jcs(Tag.CERT_SECURITY_OR_TAMPER, str(exc))), 0x25) from exc
+        self.parent = parent
+        self.untouched = frozenset(lineage.pinned_unit_uids) - set(lineage.recheck_units)
+        # Dual Critic evidence is carried only where nothing it was about has moved: the source, the locked cases,
+        # everything called (that is what "untouched" means) and the toolchain that ran it.
+        same_toolchain = parent.certificate["toolchain_digest_0x18"] == self.result.toolchain["digest_0x18"]
+        self.carried = {n for n in self.untouched if same_toolchain and parent.suites.get(n, "") == self._suite(n)
+                        and parent.units.get(n, {}).get("dual_survived")}
+        self.emit("lineage", parent=lineage.parent_run_id, revision=lineage.revision_number,
+                  pinned=sorted(self.untouched), rechecked=list(lineage.recheck_units),
+                  rebuilt=[*lineage.added_units, *(m.name for m in lineage.modified_units)])
 
     def _verify_locks(self) -> None:
         """The design, hidden suite and oracle pack that run must be exactly what was locked."""
@@ -388,7 +425,7 @@ class BuilderOrchestrator:
         cases = oracle_cases(self.design)
         harness = Harness(ws, self.design, runner, scratch / "overlay", cases,
                           policy=self.locked.oracle_pack.mutation_policy, max_mutants=self.config.max_mutants)
-        kept = self._restorable()
+        kept = {**self.pinned, **self._restorable()}
         committed = [n for n in self._committed_names() if n in kept or ws.units[n].lane == "DETERMINISTIC_EMITTER"]
         waves = harness.waves()
         self.result.waves_total = len(waves)
@@ -405,9 +442,10 @@ class BuilderOrchestrator:
         # Committed again wave by wave, so the changed cases of a later wave are not run against an earlier one.
         harness.committed = []
         self.evidence: dict[str, Any] = {}
-        self.dual_checked: set[str] = set()
+        self.dual_checked: set[str] = set(self.carried)
         self.critic_inputs: list[Any] = []
-        compiler = SoftwareEpochContextCompiler(self.design, self.uids, approved_resolutions=self.approved_resolutions)
+        compiler = SoftwareEpochContextCompiler(self.design, self.uids, approved_resolutions=self.approved_resolutions,
+                                                pinned=self.untouched)
         synthesizer = self._synthesizer(compiler, any(u.lane == "LLM_BLU_NARROW" for u in ws.units.values()))
         self.emit("plan", waves=[list(w) for w in waves],
                   units={n: {"lane": u.lane, "language": u.language} for n, u in ws.units.items()})
@@ -427,7 +465,11 @@ class BuilderOrchestrator:
                 self.emit("wave_restored", wave=wave_id, units=names)
                 continue
             seed = self._bodies_to_recheck(names, kept, trusted, changed)
-            if seed:
+            seed.update({n: self.pinned[n] for n in names if n in self.pinned and n not in seed})
+            reused = [n for n in names if self.lineage and n in self.lineage.pinned_unit_uids]
+            if reused:
+                self.emit("wave_pinned", wave=wave_id, units=reused, parent=self.lineage.parent_run_id)
+            elif seed:
                 self.emit("wave_recheck", wave=wave_id, units=sorted(seed))
             outcome = self._wave(harness, synthesizer, compiler, wave_id, list(names), len(waves), seed)
             self.completed_waves.append(wave_id)
@@ -439,7 +481,11 @@ class BuilderOrchestrator:
             self._progress("WAVE_COMMITTED", outcome, len(waves))
             self.emit("wave_commit", wave=wave_id, units=list(names), wave_root=outcome.wave_root)
         self._dual_audit(harness, synthesizer, compiler, len(waves))
-        self._sibling_audit(harness, synthesizer, compiler)
+        rewritten = self._sibling_audit(harness, synthesizer, compiler) & self.carried
+        if rewritten:  # a sibling disagreed and a carried unit was written again: its old evidence is gone
+            self.carried -= rewritten
+            self.dual_checked -= rewritten
+            self._dual_audit(harness, synthesizer, compiler, len(waves), only=rewritten)
         self._certify(harness, ws, cases)
 
     def _bodies_to_recheck(self, names: tuple[str, ...] | list[str], kept: dict[str, UnitCode],
@@ -620,6 +666,7 @@ class BuilderOrchestrator:
                 raise _Halt(PolyfaxExitCode.INCONCLUSIVE_UNVERIFIED, "INCONCLUSIVE_UNVERIFIED",
                             f"{failure.stage}: {failure.slice}", self._bug_certificate(failure, names), 0x21)
             unit = ws.units[name]
+            compiler.expand([name])
             mep, fresh = self.ledger.record(
                 unit.uid, normalized_ast_hash(unit.language, codes[name].body, codes[name].imports),
                 self._dependencies(harness, name),
@@ -764,14 +811,17 @@ class BuilderOrchestrator:
     # ---- dual audit and certification -------------------------------------------------------------------
 
     def _dual_audit(self, harness: Harness, synthesizer: Synthesizer | None,
-                    compiler: SoftwareEpochContextCompiler, total_waves: int) -> None:
+                    compiler: SoftwareEpochContextCompiler, total_waves: int, only: set[str] | None = None) -> None:
         self.mode(Mode.DUAL_AUDIT_AND_INFEASIBILITY)
         self.stall.dual_audit_done = True
         if synthesizer is None or not self.config.dual_critic:
             return
         ws = harness.ws
         for name, unit in sorted(ws.units.items()):
-            if unit.lane != "LLM_BLU_NARROW":
+            if unit.lane != "LLM_BLU_NARROW" or (only is not None and name not in only):
+                continue
+            if name in self.carried:
+                self.emit("dual_carried", unit=name, reused_from=self.parent.evidence_origin(name))
                 continue
             self._check_halt()
             self._record_prefix(compiler)
@@ -799,10 +849,11 @@ class BuilderOrchestrator:
                 self._repair_after_dual(harness, synthesizer, compiler, name, total_waves)
 
     def _sibling_audit(self, harness: Harness, synthesizer: Synthesizer | None,
-                       compiler: SoftwareEpochContextCompiler) -> None:
+                       compiler: SoftwareEpochContextCompiler) -> set[str]:
         """Units that share one contract must answer alike. Which of two is wrong is unknown, so the units outside
         the majority, or else each side in turn, are written again; a disagreement that stays refuses the build."""
         ws = harness.ws
+        rewritten: set[str] = set()
         for names in harness.sibling_groups():
             blamed = dict.fromkeys(names, 0)
             for attempt in range(self.config.max_unit_repairs + 1):
@@ -823,6 +874,7 @@ class BuilderOrchestrator:
                     self._mismatch(names[0], text)
                 name = min(suspects, key=lambda n: blamed[n])
                 blamed[name] += 1
+                compiler.expand([name])
                 self._record_prefix(compiler)
                 self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempt + 1)
                 code, _ = synthesizer.compile(
@@ -840,6 +892,8 @@ class BuilderOrchestrator:
                     rows = self.db.query("SELECT wave_id FROM wave_states WHERE run_id=? AND uid=?",
                                          (self.run_id, ws.units[name].uid))
                     self._save_unit(rows[0]["wave_id"] if rows else 0, name, code)
+                    rewritten.add(name)
+        return rewritten
 
     @staticmethod
     def _classify_repair_failure(failure: Failure, *, has_declared_errors: bool) -> str:
@@ -859,6 +913,7 @@ class BuilderOrchestrator:
     def _repair_after_dual(self, harness: Harness, synthesizer: Synthesizer,
                            compiler: SoftwareEpochContextCompiler, name: str, total_waves: int) -> None:
         unit = harness.ws.units[name]
+        compiler.expand([name])
         witness = next(w for w in self._witness_pool() if w.unit_uid == unit.uid)
         initial_failure = refutation(witness, harness.specs[name].postconditions, unit=unit)
         failure = initial_failure
@@ -1026,12 +1081,31 @@ class BuilderOrchestrator:
         self.result.hidden_total, self.result.hidden_passed = len(hidden), hidden_passed
         self.result.committed_wave_integration_errors = len(cases) - passed
         clone_tree(harness.current, self.run_dir / "workspace")
+        self._write(UNIT_BODIES, {"schema_version": BODIES_SCHEMA, "units": {
+            name: {"body": code.body, "imports": list(code.imports)}
+            for name, code in harness.code.items() if name in ws.units}})
         self._seal_certificate(tuple(units), declared=len(cases), executed=len(replies),
+                               extension=self._extension_record(harness, ws),
                                fidelity=passed / len(cases) if cases else 1.0, hidden_total=len(hidden),
                                hidden_passed=hidden_passed, wave_root=tree_root(harness.current),
                                measured={"build_passed": final.ok, "interface_parity": parity,
                                          "boundary_recall": recall, "mep_collision": repeated,
                                          "dual_counterexamples": surviving})
+
+    def _extension_record(self, harness: Harness, ws) -> cert.ExtensionRecord | None:
+        """Which of the pinned units still are what the parent certified, read back from the sealed tree."""
+        if not self.lineage:
+            return None
+        reused, rebuilt = [], []
+        for name, digest in sorted(self.lineage.pinned_unit_uids.items()):
+            path = self.run_dir / "workspace" / unit_source(ws, ws.units[name], harness.code.get(name))[0]
+            if path.is_file() and seal_file(Tag.POLYFAX_VERBATIM_OR_EMITTED_KERNEL, path) == digest:
+                origin = self.parent.evidence_origin(name) if name in self.carried else self.run_id
+                reused.append(cert.ReusedUnit(name=name, source_digest_0x03=digest, evidence_run_id=origin))
+            else:
+                rebuilt.append(name)
+        return cert.ExtensionRecord(lineage=self.lineage, reused_units=tuple(reused),
+                                    rebuilt_pinned_units=tuple(rebuilt))
 
     @staticmethod
     def _artifact(tree: Path, relative: str) -> str | None:
@@ -1040,7 +1114,8 @@ class BuilderOrchestrator:
 
     def _seal_certificate(self, units: tuple[gates.UnitEvidence, ...], *, declared: int, executed: int,
                           fidelity: float, hidden_total: int, hidden_passed: int, wave_root: str,
-                          untouched: float = 1.0, measured: dict[str, Any] | None = None) -> None:
+                          untouched: float = 1.0, measured: dict[str, Any] | None = None,
+                          extension: cert.ExtensionRecord | None = None) -> None:
         toolchain = self.result.toolchain
         evidence = gates.SystemEvidence(
             units=units,
@@ -1072,11 +1147,18 @@ class BuilderOrchestrator:
             dual_witness_digests_0x13=tuple(seal_jcs(Tag.POLYFAX_DUAL_FALSIFIER_WITNESS,
                                                      w.model_dump(mode="json")) for w in self._witness_pool()),
             gate_results_jcs=canonical_jcs(results),
-            assumptions_ledger_digest_0x06=self.locked.blueprint.assumptions_ledger_blake3)
+            assumptions_ledger_digest_0x06=self.locked.blueprint.assumptions_ledger_blake3, extension=extension)
         self.result.gates, self.result.tcb_tier = results, tier
         self.result.units = [{**asdict(u), "tier": gates.unit_tier(u),
                               "name": next((n for n, i in self.uids.items() if i == u.uid), u.uid)}
                              for u in units]
+        if extension:
+            origins = {r.name: r.evidence_run_id for r in extension.reused_units}
+            for entry in self.result.units:
+                name = entry["name"]
+                entry["source"] = "reused" if name in origins else "built"
+                if origins.get(name, self.run_id) != self.run_id:
+                    entry["reused_from"] = origins[name]
         failed = [g for g, ok in results.items() if not ok]
         self._finish(exit_code, verdict, f"failed gates: {', '.join(failed)}" if failed else "", certificate, 0x0C)
 

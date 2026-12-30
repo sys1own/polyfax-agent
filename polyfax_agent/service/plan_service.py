@@ -33,6 +33,7 @@ from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
+from polyfax_agent.governance.lineage import require_certified
 from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import (
     PlannerService,
@@ -306,11 +307,16 @@ class PlanService:
         return {"text": text, "state": state, "decisions": waiting}
 
     def turn(self, project_id: str, message: str, *, session_id: str | None = None,
-             direct: bool = False) -> dict[str, Any]:
-        """One chat turn. It drafts or refines a card and never starts a build."""
+             direct: bool = False, extend_run_id: str | None = None) -> dict[str, Any]:
+        """One chat turn. It drafts or refines a card and never starts a build. With `extend_run_id` the card grows
+        that certified run of the project instead of starting a new system."""
         message = _validate_directive(message or "")
         if session_id:
             self.check_session(project_id, session_id)
+        parent_dir = None
+        if extend_run_id:  # audited before anything is said or spent: tamper is 422, not certified is 400
+            parent_dir = self.store.run_dir(project_id, extend_run_id)
+            require_certified(parent_dir)
         lock = self._lock(project_id)
         if not lock.acquire(blocking=False):
             raise ServiceError(409, "the planner is still working on the previous message")
@@ -321,14 +327,16 @@ class PlanService:
             if session_id:
                 previous = planner.card(session_id)
                 refine = previous.card_state not in ("LOCKED_DISPATCHED", "INFEASIBLE") \
-                    and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct
+                    and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct \
+                    and (not extend_run_id or (previous.extension is not None
+                                               and previous.extension.parent_run_id == extend_run_id))
             reference, used = self.vault(project_id).references()
             parent_summary, other_summaries = self.store.workspace_project_summaries(
                 project_id, meta.get("parent_id"))
             workspace_projects = workspace_context.pack_workspace_projects(parent_summary, other_summaries)
             self._say(project_id, "user", session_id or "", {
                 "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
-                "vault": used["vault_repos"], "direct": direct})
+                "vault": used["vault_repos"], "direct": direct, "extend_run_id": extend_run_id})
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
                 "text": "Planner is drafting the contract. Nothing is being built."})
             self._publish_budget(project_id, session_id or "plan")
@@ -339,6 +347,11 @@ class PlanService:
                 if refine:
                     card = planner.clarify(session_id, message, reference=reference, reference_report=used,
                                            workspace_projects=workspace_projects)
+                elif parent_dir is not None:
+                    card = planner.draft_extension(
+                        parent_dir, message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER",
+                        files=self._uploads(project_id), reference=reference, reference_report=used,
+                        workspace_projects=workspace_projects)
                 else:
                     repo = meta.get("repo")
                     card = planner.draft(

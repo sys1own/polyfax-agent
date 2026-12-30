@@ -19,6 +19,7 @@ from typing import Any
 
 from polyfax_agent.control import resume_guard, service
 from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.docs_writer.dossier import CHANGES
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
 from polyfax_agent.schemas.errors import IntegrityError, PolyfaxError
@@ -81,12 +82,26 @@ def _tampered_view(run_id: str, problem: str) -> dict[str, Any]:
         "run_id": run_id, "tampered": not stale, "stale_core": stale, "audit_ok": False, "exit_code": 6,
         "verdict": "FROZEN_CORE_DRIFT" if stale else "TAMPERED_SEAL_MISMATCH",
         "sealed": True, "group": "STALE CORE" if stale else "SECURITY HALT", "certificate_tag": 0, "certificates": [],
-        "certificate_digest_0x0c": None, "calls": [], "tcb_tier": None, "gate_results": {}, "budget_cap_usd": None,
+        "certificate_digest_0x0c": None, "calls": [], "tcb_tier": None, "extension": None, "gate_results": {},
+        "budget_cap_usd": None,
         "completed_waves": [], "wave_root_0x0e": "", "blueprint_digest_0x07": "", "committed_units": 0,
         "resumable": False, "resume_blocked": None,
         "design": dict.fromkeys(("title", "mode", "summary", "units", "assumptions", "constraints")),
         "units": [], "waves": [], "mutation": {}, "message": problem[:600], "spent_usd": 0.0,
     }
+
+
+def _diffed(path: Path) -> dict[str, str]:
+    """{file name: "new" or "modified"} for every file a sealed changes.diff says this revision touched."""
+    found: dict[str, str] = {}
+    name = None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("diff --git a/"):
+            name = line.split(" b/", 1)[1]
+            found[name] = "modified"
+        elif name and line == "--- /dev/null":
+            found[name] = "new"
+    return found
 
 
 class ProjectStore:
@@ -321,6 +336,34 @@ class ProjectStore:
             return "the run claims a final verdict but carries no seal"
         return None
 
+    def revisions(self, project_id: str) -> list[dict[str, Any]]:
+        """Every run of a project in build order with its place in the line of extensions. Nothing of a run whose
+        seals do not verify is passed on."""
+        found = []
+        for run_id in self.meta(project_id)["runs"]:
+            if self.is_active(run_id) or self.seal_problem(project_id, run_id):
+                found.append({"run_id": run_id, "revision": None, "parent_run_id": None, "certified": False,
+                              "verdict": None, "tcb_tier": None, "extendable": False,
+                              "active": self.is_active(run_id)})
+                continue
+            run_dir = self.project(project_id).run_dir(run_id)
+            record = self._certificate(project_id, run_id)
+            sealed = (run_dir / "run_manifest.json").is_file()
+            extension, greenfield = None, False
+            try:
+                extension = service.read_json(run_dir / "blueprint.json").get("extension")
+                greenfield = service.read_json(run_dir / "design.json").get("mode") == "GREENFIELD"
+            except (PolyfaxError, OSError, ValueError, AttributeError):
+                pass
+            certified = bool(sealed and record and record["exit_code"] == 0 and record["certificate_tag"] == 0x0C)
+            build = record["certificates"][0] if certified else {}
+            found.append({
+                "run_id": run_id, "revision": extension["revision_number"] if extension else 1,
+                "parent_run_id": extension["parent_run_id"] if extension else None, "certified": certified,
+                "verdict": record["verdict"] if record else None, "tcb_tier": build.get("tcb_tier"),
+                "extendable": certified and greenfield, "active": False})
+        return found
+
     def checkpoint_status(self, project_id: str, run_id: str) -> str | None:
         found = self.project(project_id).state_db().load_checkpoint(run_id, legacy_ok=True)
         return found["status"] if found else None
@@ -386,7 +429,7 @@ class ProjectStore:
             "certificate_tag": tag, "certificates": certificates,
             "certificate_digest_0x0c": seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build) if build else None,
             "calls": summary.get("calls", []),
-            "tcb_tier": build.get("tcb_tier"),
+            "tcb_tier": build.get("tcb_tier"), "extension": build.get("extension"),
             "gate_results": json.loads(build["gate_results_jcs"]) if build.get("gate_results_jcs") else {},
             "budget_cap_usd": checkpoint.get("budget_cap_usd"),
             "completed_waves": checkpoint.get("completed_wave_ids", []),
@@ -416,10 +459,15 @@ class ProjectStore:
         sealed = verify_manifest(run_dir)["sealed_files"]
         names = sorted(n.removeprefix("workspace/") for n in sealed if n.startswith("workspace/"))
         base = {n.removeprefix("baseline/"): d for n, d in sealed.items() if n.startswith("baseline/")}
+        changed_since = _diffed(run_dir / CHANGES) if CHANGES in sealed else None  # an extension, by its sealed diff
         files = []
         for name in names:
             digest = sealed["workspace/" + name]
-            status = "new" if not base or name not in base else ("unchanged" if base[name] == digest else "modified")
+            if changed_since is not None:
+                status = changed_since.get(name, "unchanged")
+            else:
+                status = "new" if not base or name not in base else (
+                    "unchanged" if base[name] == digest else "modified")
             files.append({"path": name, "size": (run_dir / "workspace" / name).stat().st_size, "status": status})
         identity = None
         if base:
@@ -427,7 +475,8 @@ class ProjectStore:
             untouched = [n for n in base if n not in changed]
             identity = sum(sealed.get("workspace/" + n) == base[n] for n in untouched) / len(untouched) \
                 if untouched else 1.0
-        return {"files": files, "brownfield": bool(base), "untouched_byte_identity": identity}
+        return {"files": files, "brownfield": bool(base), "untouched_byte_identity": identity,
+                "extension": changed_since is not None}
 
     def read_file(self, project_id: str, run_id: str, path: str) -> dict[str, Any]:
         self.audit(project_id, run_id)
@@ -445,7 +494,9 @@ class ProjectStore:
     def diff(self, project_id: str, run_id: str) -> dict[str, Any]:
         listing = self.files(project_id, run_id)
         run_dir = self.run_dir(project_id, run_id)
-        if listing["brownfield"]:
+        if listing["extension"]:
+            text = (run_dir / CHANGES).read_text(encoding="utf-8", errors="replace")
+        elif listing["brownfield"]:
             text = packager.unified_patch(run_dir).decode("utf-8", "replace")
         else:
             chunks = []
@@ -459,7 +510,8 @@ class ProjectStore:
                     chunks[-1] += "\n"
             text = "".join(chunks)
         return {"diff": text[:_MAX_VIEW_BYTES], "truncated": len(text) > _MAX_VIEW_BYTES,
-                "brownfield": listing["brownfield"], "untouched_byte_identity": listing["untouched_byte_identity"]}
+                "brownfield": listing["brownfield"], "untouched_byte_identity": listing["untouched_byte_identity"],
+                "extension": listing["extension"]}
 
     def document(self, project_id: str, run_id: str, kind: str) -> dict[str, Any]:
         if kind not in DOCUMENTS:

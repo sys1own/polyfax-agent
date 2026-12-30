@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from polyfax_agent.schemas.blueprint import Frozen
+from polyfax_agent.schemas.blueprint import Extensible
+from polyfax_agent.schemas.extension import ExtensionSummary
 
 # "INTERACTIVE_FLASH_PLANNER" is the earlier name of "INTERACTIVE_PLANNER"; saved sessions still carry it.
 EntryFlow = Literal["INTERACTIVE_PLANNER", "INTERACTIVE_FLASH_PLANNER", "DIRECT_TO_BUILDER", "ESCALATION_REVISION",
@@ -15,7 +16,7 @@ CardState = Literal[
 ]
 
 
-class ActionCard(Frozen):
+class ActionCard(Extensible):
     schema_version: Literal["polyfax.action_card.v1"] = "polyfax.action_card.v1"
     plan_session_id: str
     entry_flow: EntryFlow
@@ -32,3 +33,4 @@ class ActionCard(Frozen):
     cost_projection: dict[str, Any]
     autospec_audit: dict[str, Any]
     checks: dict[str, Any] = {}  # flags the approver must resolve or accept, and notes
+    extension: ExtensionSummary | None = None  # set when the card extends a certified build

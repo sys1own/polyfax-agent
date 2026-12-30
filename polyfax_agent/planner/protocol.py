@@ -164,6 +164,25 @@ conditional value write "a == (x if c else y)".
 For a brownfield patch, "units" are the functions or methods to change or add: "name" is the symbol
 ("Type::method" allowed), "signature" is the exact native header line, "path" the file, "types" is {}.
 
+== MODE: EXTEND_CONTRACT ==
+"CERTIFIED DESIGN" has been built and certified. "REQUEST" asks to extend or change it. Reply with only the
+difference: a unit or type you do not name stays exactly as it is, with its certified code and cases.
+Reply:
+{"title": str, "summary": "what this change does",
+ "add_types": {TypeName: {field: type}}, "modify_types": {TypeName: {field: type}},
+ "add_units": [unit entries as in MODE: CONTRACT],
+ "modify_units": [for each unit whose behaviour, signature or callees change, its whole entry as it is to be],
+ "remove_units": [names], "add_wire_contracts": [..], "add_constraints": [..], "assumptions": [..],
+ "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
+Change as little as the request needs. Never restate an unchanged unit or type, never rename one, and remove a unit
+only when the request asks for that. "modify_types" lists the whole record, old fields included. The "spec" of a
+modified unit is the complete behaviour, old and new, since the builder reads nothing else. A unit that reads or
+returns a changed record, and whose behaviour changes with it, belongs in "modify_units"; so does every caller that
+has to pass or read a new field. Keep existing callers valid where the request allows it: an input field the request
+calls optional takes a "?" type, and the spec says what its absence means. A new unit that calls an existing one
+lists it in "callees" and uses its records. Everything in MODE: CONTRACT about units, types, error codes, names,
+predicates, rejection scenarios and wire invariants applies to what you add or modify.
+
 == MODE: VERIFY_CONTRADICTION ==
 A solver found that the listed constraints cannot all hold at once. Decide from the request alone whether it
 really demands them of the same value at the same time, or whether some are edges of alternative input cases

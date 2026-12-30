@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, Write};
 
-use polyfax_ir::{blueprint, certificates, jcs, sealing};
+use polyfax_ir::{blueprint, certificates, extension, jcs, sealing};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -33,7 +33,12 @@ fn mirror<T: DeserializeOwned + Serialize>(payload: &str) -> Result<String, Stri
 fn roundtrip(kind: &str, payload: &str) -> Result<String, String> {
     use blueprint as b;
     use certificates as c;
+    use extension as x;
     match kind {
+        "ExtensionLineage" => mirror::<b::ExtensionLineage>(payload),
+        "ExtensionDelta" => mirror::<x::ExtensionDelta>(payload),
+        "ExtensionSummary" => mirror::<x::ExtensionSummary>(payload),
+        "ExtensionRecord" => mirror::<c::ExtensionRecord>(payload),
         "AssumptionLedger" => mirror::<b::AssumptionLedger>(payload),
         "BoundaryContractSpec" => mirror::<b::BoundaryContractSpec>(payload),
         "SubComponentSpec" => mirror::<b::SubComponentSpec>(payload),
