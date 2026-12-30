@@ -22,6 +22,7 @@ from support import (
     quota_unit,
     run_build,
     take_replies,
+    user_text,
 )
 from test_planner_airgap import service
 from test_web_api_and_sse import WebTransport, approval, build, draft, events, make, new_project
@@ -108,7 +109,7 @@ def test_gaps_go_back_to_the_case_writer_which_only_adds(tmp_path):
     transport = ScriptedTransport(planner=replies)
     card = service(tmp_path, transport).draft("take from a count")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    asked = [p["messages"][1]["content"] for p in transport.payloads]
+    asked = [user_text(p) for p in transport.payloads]
     second = [text for text in asked if "MODE: CASES" in text][-1]
     assert "requested == 100" in second and "## EXISTING CASES" in second
     assert card.oracle_preview["take"]["ok"] + card.oracle_preview["take"]["nok"] == 13
@@ -147,8 +148,8 @@ def _weak_run(tmp_path, compile_replies, enriched=None):
 
 
 def _users(transport, mode):
-    return [p["messages"][1]["content"] for p in transport.payloads
-            if re.search(rf"^MODE: {mode}$", p["messages"][1]["content"], re.M)]
+    return [user_text(p) for p in transport.payloads
+            if re.search(rf"^MODE: {mode}$", user_text(p), re.M)]
 
 
 def _resume(project, run_id, card=None, **override):

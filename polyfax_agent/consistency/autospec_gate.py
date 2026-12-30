@@ -35,6 +35,7 @@ from polyfax_agent.sandbox import z3_worker
 from polyfax_agent.schemas.control_contracts import AutoSpecAuditReceipt
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
+from polyfax_agent.schemas.repeats import RepeatError, expand_text
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_jcs
 from polyfax_agent.verify_core import formal, predicates, schema_prover
 
@@ -266,7 +267,14 @@ def _distinct_cases(name: str, found: list[dict[str, Any]],
 def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome, coverage: bool) -> None:
     by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
     try:
-        cases = oracle_cases(design)
+        readable = []
+        for drafted_case in design.cases:
+            try:
+                expand_text(drafted_case.input_jcs), expand_text(drafted_case.expect_jcs)
+                readable.append(drafted_case)
+            except RepeatError as exc:  # never cut to fit: the case is refused, and the reason names the bound
+                outcome.fail(4, exc.code, f"{drafted_case.unit}/{drafted_case.case_id}: {exc.detail}")
+        cases = oracle_cases(design.model_copy(update={"cases": tuple(readable)}))
     except ValueError as exc:
         outcome.fail(4, "VACUOUS_ORACLE", f"case JSON does not parse: {exc}")
         return
@@ -552,7 +560,8 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
         except (PreflightError, ValueError, KeyError, TypeError) as exc:
             head = str(exc).split(":")[0]
             code = head if re.fullmatch(r"[A-Z][A-Z0-9_]{5,}", head) else "DANGLING_SYMBOL_REF"
-            outcome.fail(1, code, str(exc)[:400])
+            # The finding carries the code itself, so a message that already opens with it loses that opening.
+            outcome.fail(1, code, str(exc).removeprefix(f"{code}: ")[:400])
     else:
         per_file: dict[str, int] = {}
         for unit in design.units:

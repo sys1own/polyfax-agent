@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from support import TAKE_RUST, ScriptedTransport, body, quota_design, take_replies
+from support import TAKE_RUST, ScriptedTransport, body, quota_design, take_replies, user_text
 from test_planner_airgap import planner_replies
 from test_web_api_and_sse import WebTransport, quota_transport
 
@@ -312,7 +312,7 @@ def test_a_lost_event_stream_cannot_leave_a_finished_run_looking_alive(tmp_path)
         """The first project's build is held by one gate, the second's by another."""
 
         def complete(self, payload):
-            user = payload["messages"][1]["content"]
+            user = user_text(payload)
             if "MODE: COMPILE" not in user:
                 return transports[0].complete(payload)
             name = "first" if not (tmp_path / "used").exists() else "second"
@@ -487,7 +487,7 @@ def test_a_held_back_stream_does_not_cut_the_log_short(tmp_path):
 
     class Gated:
         def complete(self, payload):
-            if "MODE: COMPILE" in payload["messages"][1]["content"]:
+            if "MODE: COMPILE" in user_text(payload):
                 deadline = time.time() + 90
                 while not Path(f"{release}-go").exists() and time.time() < deadline:
                     time.sleep(0.05)

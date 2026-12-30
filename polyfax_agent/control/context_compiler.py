@@ -13,6 +13,7 @@ from polyfax_agent.control.deepseek_provider import estimate_tokens
 from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.schemas.repeats import marked_sizes
 from polyfax_agent.storage.sealing import Tag, seal_bytes
 
 BLOCK_A_MAX, BLOCK_B_MAX, BLOCK_C_MAX, TOTAL_MAX, K_MAX = 6800, 2600, 1800, 11200, 6
@@ -40,9 +41,11 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
     for item in approved_resolutions:
         name = str(item.get("unit", ""))
         if name:
+            given = _maybe_json(str(item.get("input", "")))
+            sizes = marked_sizes(given)  # a repeat marker stays a marker: the builder reads its length, not its items
             by_unit.setdefault(name, []).append(
-                {"input": _maybe_json(str(item.get("input", ""))),
-                 "expect": _maybe_json(str(item.get("expect", "")))})
+                {"input": given, "expect": _maybe_json(str(item.get("expect", ""))),
+                 **({"sizes": sizes} if sizes else {})})
     units = []
     for unit in design.units:
         entry: dict[str, Any] = {"uid": uids[unit.name], "name": unit.name, "language": unit.language,

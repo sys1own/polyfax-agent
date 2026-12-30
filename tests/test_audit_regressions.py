@@ -16,7 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from fixtures import LEDGER_10_FILES, write_tree
-from support import QUOTA_PYTHON, QUOTA_RUST, ScriptedTransport, body, case, quota_design, run_build
+from support import QUOTA_PYTHON, QUOTA_RUST, ScriptedTransport, body, case, quota_design, run_build, user_text
 from test_dossier_cli_export import cli
 from test_planner_airgap import ESCALATE, REPORT, escalation_replies, planner_replies
 from test_polyfax_verify_core import PATCHES, brownfield_design
@@ -493,8 +493,8 @@ def _escalated(tmp_path, revisions):
 def test_audit_findings_go_back_to_the_reviser(tmp_path):
     studio, transport, answer = _escalated(tmp_path, ["bad", "good"])
     assert answer("Use full when nothing remains.")["card_state"] == "READY_FOR_APPROVAL"
-    revisions = [p["messages"][1]["content"] for p in transport.payloads
-                 if p["messages"][1]["content"].startswith("MODE: REVISE")]
+    revisions = [user_text(p) for p in transport.payloads
+                 if user_text(p).startswith("MODE: REVISE")]
     assert len(revisions) == 2
     assert "## PROBLEMS TO FIX" not in revisions[0] and "VACUOUS_ORACLE" in revisions[1]
     studio.close()

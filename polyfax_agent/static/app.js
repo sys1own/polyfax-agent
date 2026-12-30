@@ -441,8 +441,8 @@
     }
     const c = card() && card().card;
     if (c) {
-      const flags = (c.checks && c.checks.flags) || [];
-      if (c.card_state === "READY_FOR_APPROVAL" && flags.length) return ["NEEDS DECISIONS", "warn"];
+      const waiting = waitingChecks(c);
+      if (c.card_state === "READY_FOR_APPROVAL" && waiting) return [`NEEDS DECISIONS (${waiting})`, "warn"];
       if (c.card_state === "READY_FOR_APPROVAL") return ["READY", "ok"];
       if (c.card_state === "AWAITING_ASSUMPTIONS_APPROVAL") return ["AWAITING APPROVAL", "warn"];
       if (c.card_state === "NEEDS_CLARIFICATION") return ["AWAITING ANSWER", "warn"];
@@ -651,7 +651,7 @@
     if (event.type === "terminate" || event.type === "run_finished") return code === 0 ? "ok" : code === 2 ? "proof" : code === 4 || code === 3 ? "warn" : "bad";
     if (event.type === "wave_commit") return "ok";
     if (event.type === "repair_attempt") return event.data.ok ? "ok" : "warn";
-    if (["escalation", "halt_requested", "card_stale", "rung0_block"].includes(event.type)) return "warn";
+    if (["escalation", "halt_requested", "card_stale", "rung0_block", "retry"].includes(event.type)) return "warn";
     if (["run_failed", "plan_failed"].includes(event.type)) return "bad";
     return "";
   }
@@ -911,7 +911,9 @@
 
   // One locked case: its expected result can be replaced or the case removed, on a card that is still undecided.
   function caseRow(s, canCorrect) {
-    const text = el("span", "", `${s.input} \u2192 ${s.expect}`);
+    // A repeat marker is shown as written, with the length the host counted for it.
+    const shown = s.sizes ? `${s.input} (${s.sizes})` : s.input;
+    const text = el("span", "", `${shown} \u2192 ${s.expect}`);
     const row = el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), s.new ? badge("new", "live") : null, text);
     if (!canCorrect) return row;
     const correct = button("link-btn spacer", "Correct", () => {
@@ -920,7 +922,7 @@
         try { expect = JSON.parse(value); } catch (error) { report(error); return; }
         correctCase({ case_id: s.case_id, expect });
       }, () => {});
-      text.replaceChildren(`${s.input} \u2192 `, box);
+      text.replaceChildren(`${shown} \u2192 `, box);
       correct.remove();
       box.focus();
     });
@@ -932,6 +934,10 @@
   const DECISIONS = { ACCEPTED: "Accepted as is", SECOND_ANSWER: "Used second answer", REMOVED: "Removed", CORRECTED: "Corrected by hand" };
 
   const checkKey = (c, f) => `${c.blueprint_digest}:${f.id}`;
+
+  // Checks still waiting for the approver: blocking ones, and those not yet accepted.
+  const waitingChecks = (c) => ((c.checks && c.checks.flags) || []).filter((f) => f.blocking || !state.acceptedChecks.has(checkKey(c, f))).length;
+  const checksTitle = (total, waiting) => waiting ? `Checks to decide (${waiting}${waiting < total ? ` of ${total}` : ""})` : `Checks: all ${total} accepted`;
 
   // What the card asks the approver to decide. Approval stays off until each one is accepted or gone.
   function checkRow(f, key, canCorrect, onToggle) {
@@ -976,7 +982,7 @@
     node.dataset.digest = (locked && run() && run().blueprint_digest_0x07) || c.blueprint_digest || "";
 
     const flags = (c.checks && c.checks.flags) || [];
-    const undecided = () => flags.filter((f) => f.blocking || !state.acceptedChecks.has(checkKey(c, f))).length;
+    const undecided = () => waitingChecks(c);
     const stateBadge = badge("", "");
     // A card is not ready while it still asks something of the approver, whatever the audit said of the design.
     const paintState = () => {
@@ -1014,13 +1020,20 @@
     const unaccepted = () => undecided() > 0;
     const toggled = () => {
       paintState();
+      renderActiveProject();  // the header and the heading count the same checks as the badge
+      const heading = node.querySelector("details.checks > summary");
+      if (heading) heading.textContent = checksTitle(flags.length, undecided());
       const approve = node.querySelector("#approve-run");
       if (approve) approve.disabled = stale || unaccepted() || Boolean(run() && run().active) || state.planning;
     };
     // Once dispatched nothing is left to decide: what was chosen for each check is shown instead.
     const resolved = [...((c.checks && c.checks.resolved) || [])];
     if (locked) for (const f of flags) if (!resolved.some((d) => d.flag_id === f.id)) resolved.push({ flag_id: f.id, message: f.message, action: "ACCEPTED" });
-    if (flags.length && !locked) node.append(fold("checks", `Checks to decide (${flags.length})`, flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true));
+    if (flags.length && !locked) {
+      const checks = fold("checks", checksTitle(flags.length, undecided()), flags.map((f) => checkRow(f, checkKey(c, f), canCorrect, toggled)), true);
+      checks.classList.add("checks");
+      node.append(checks);
+    }
     if (resolved.length) node.append(fold("resolved", `Resolved checks (${resolved.length})`, resolved.map((d) => el("div", "check-row", badge(DECISIONS[d.action] || d.action, "ok"), el("p", "", d.message))), false));
     for (const note of (c.checks && c.checks.notes) || []) node.append(el("p", "notice", note));
     const short = c.checks && c.checks.replace;
@@ -1155,6 +1168,35 @@
     await refresh().catch(report);
   }
 
+  // Ready-made decisions for an EscalationWitness, read from the certificate alone: no model is asked. Each is
+  // [label, the text it puts in the answer box]. The text quotes no number the design may not hold.
+  function escalationChoices(witness) {
+    let behaviors = [];
+    try { behaviors = JSON.parse(witness.competing_behaviors_jcs) || []; } catch (error) { behaviors = []; }
+    const unit = (/^([A-Za-z_]\w*) \(/.exec(witness.ambiguous_contract_or_uid || "") || [])[1] || "the unit";
+    const cases = [...new Set(behaviors.map((b) => (/^case ([\w.-]+):/.exec(b) || [])[1]).filter(Boolean))];
+    if (witness.witness_kind === "CONTRACT_CONFLICT" && cases.length) {
+      const ids = cases.join(", ");
+      const named = `case${cases.length > 1 ? "s" : ""} ${ids}`;
+      return [
+        ["Follow the contract rule (fix the conflicting case)",
+          `Keep the contract rule of ${unit} exactly as it is written. Fix ${named}, which contradicts it: replace it with a case that obeys the rule, writing any long list or string as a $repeat marker, and remove ${ids} where its input changes.`],
+        ["Keep the locked case (update the contract rule)",
+          `Keep the locked outcome of ${named} of ${unit}. Update the rule in its spec so that it requires exactly that outcome, and leave every other case as it is.`],
+        ["Remove conflicting case & adjust spec",
+          `Remove ${named} of ${unit}. Drop or tighten any rule or error branch that cannot be tested with an allowed input, and keep the remaining cases.`],
+      ];
+    }
+    const state_it = "State it in the spec and add a case that shows it.";
+    const choices = behaviors.slice(0, 3).map((b) => [b.length > 70 ? `${b.slice(0, 68)}\u2026` : b,
+      `Decide the open behaviour of ${unit} this way: ${b}. ${state_it}`]);
+    if (choices.length < 2) {
+      choices.push(["Return an error on this edge case", `On this edge case ${unit} returns an error: use a declared error code that fits, or add one. ${state_it}`]);
+      choices.push(["Return an ok value (specify)", `On this edge case ${unit} succeeds and returns this value: (write it here). ${state_it}`]);
+    }
+    return choices.slice(0, 3);
+  }
+
   function escalationCard(r) {
     const witness = r.certificates[0];
     const answer = el("textarea", "well");
@@ -1192,7 +1234,18 @@
         const findings = (current.autospec_audit.findings || []).slice(0, 5).join(" \u00B7 ");
         node.append(el("p", "notice warn", `The revision did not pass the audit. Say more about the behaviour and draft it again. ${findings}`));
       }
-      node.append(answer, el("div", "row end", send));
+      const chips = escalationChoices(witness).map(([label, text]) => {
+        const chip = button("chip", label, () => {
+          answer.value = text;
+          answer.rows = Math.min(6, Math.ceil(text.length / 70));
+          for (const other of chip.parentElement.children) other.classList.toggle("picked", other === chip);
+          answer.focus();
+        });
+        chip.title = text;
+        return chip;
+      });
+      node.append(el("p", "muted", "Pick a resolution, edit it if you like, or write your own."),
+        el("div", "chips resolutions", ...chips), answer, el("div", "row end", send));
     }
     return node;
   }

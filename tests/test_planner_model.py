@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from support import QUOTA_RUST, ScriptedTransport, body, quota_design
+from support import QUOTA_RUST, ScriptedTransport, body, quota_design, user_text
 from test_planner_airgap import planner_replies
 
 from polyfax_agent import cli
@@ -114,8 +114,8 @@ def test_the_command_line_chooses_the_planner_model(tmp_path, monkeypatch, flags
     with pytest.raises(SystemExit) as done:
         cli.main(["--project", str(tmp_path), "plan", "Check a quota.", *flags], transport)
     assert done.value.code == 0
-    contract_models = {p["model"] for p in transport.payloads if "MODE: CONTRACT" in p["messages"][1]["content"]}
-    cases_models = {p["model"] for p in transport.payloads if "MODE: CASES" in p["messages"][1]["content"]}
+    contract_models = {p["model"] for p in transport.payloads if "MODE: CONTRACT" in user_text(p)}
+    cases_models = {p["model"] for p in transport.payloads if "MODE: CASES" in user_text(p)}
     assert contract_models == {expected}
     assert cases_models == {FLASH}
     for command in ("plan", "run", "resume", "serve"):
@@ -392,7 +392,7 @@ def test_every_planner_call_of_a_session_opens_with_the_same_bytes(tmp_path, mon
     session = view["card"]["plan_session_id"]
     assert client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Zero is allowed.",
                                                   "session_id": session}).is_success
-    users = [p["messages"][1]["content"] for p in transport.payloads]
+    users = [user_text(p) for p in transport.payloads]
     assert {p["messages"][0]["content"] for p in transport.payloads} == {transport.payloads[0]["messages"][0][
         "content"]}, "the instructions never change"
     modes = [u.split("MODE: ", 1)[1].split("\n", 1)[0] for u in users]
@@ -421,9 +421,9 @@ def test_documents_stay_in_plane_1_and_the_builder_uses_flash(tmp_path, monkeypa
     builder = transport.payloads[planned:]
     assert builder and {p["model"] for p in builder} == {FLASH}
     assert {p["model"] for p in transport.payloads[:planned]
-            if "MODE: CONTRACT" in p["messages"][1]["content"]} == {PRO}
+            if "MODE: CONTRACT" in user_text(p)} == {PRO}
     assert {p["model"] for p in transport.payloads[:planned]
-            if "MODE: CASES" in p["messages"][1]["content"]} == {FLASH}
+            if "MODE: CASES" in user_text(p)} == {FLASH}
     sent = json.dumps(builder)
     for secret in ("CANARY_WIRE_TABLE", "CANARY_REPO_MAP", "protocol_spec", "MODE: CONTRACT"):
         assert secret not in sent
@@ -444,7 +444,7 @@ def test_a_code_spelled_err_can_be_declared_and_a_wrong_one_is_redrawn_in_the_ca
     card = client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Check a quota."}).json()["card"]
     assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
     assert "ERR_AMOUNT" in card["architecture_summary"]["units"][0]["signature"]
-    asked = [p["messages"][1]["content"] for p in transport.payloads if "MODE: CASES" in p["messages"][1]["content"]]
+    asked = [user_text(p) for p in transport.payloads if "MODE: CASES" in user_text(p)]
     assert len(asked) == 2 and "ERR_OTHER is not declared; the signature of check_quota declares" in asked[1]
     log = client.get(f"/api/v1/projects/{project}/events", params={"follow": False}).text
     assert "Audit round 1 of 3 found" in log

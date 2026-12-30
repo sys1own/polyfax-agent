@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from support import QUOTA_PYTHON, ScriptedTransport, case, quota_cases, quota_design
+from support import QUOTA_PYTHON, ScriptedTransport, case, quota_cases, quota_design, user_text
 from test_dossier_cli_export import cli
 from test_planner_airgap import CORE, planner_replies, raw_cases, service
 
@@ -90,7 +90,7 @@ def test_the_planner_is_told_which_languages_this_host_has(tmp_path, fake_node):
     fake_node("v20.18.1", strips=False)
     transport = ScriptedTransport(planner=planner_replies())
     service(tmp_path, transport).draft("Check a quota.")
-    user = transport.payloads[0]["messages"][1]["content"]
+    user = user_text(transport.payloads[0])
     section = user.split("## HOST LANGUAGES\n")[1].split("\n## ")[0]
     available = section.splitlines()[0]
     assert available.startswith("available: ") and "javascript" in available and "typescript" not in available
@@ -154,7 +154,7 @@ def test_the_planner_repairs_conflicting_cases_before_showing_a_card(tmp_path):
     card = service(tmp_path, transport).draft("Check a quota.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CASES", "CASES", "REVIEW"]
-    assert "CONFLICTING_ORACLE_CASE" in transport.payloads[-2]["messages"][1]["content"]
+    assert "CONFLICTING_ORACLE_CASE" in user_text(transport.payloads[-2])
 
 
 def test_a_revision_repairs_conflicting_cases(tmp_path):
@@ -172,7 +172,7 @@ def test_a_revision_repairs_conflicting_cases(tmp_path):
     revised = planner.revise(card.plan_session_id, {"blueprint_digest_0x07": card.blueprint_digest}, "allow it")
     assert revised.card_state == "READY_FOR_APPROVAL", revised.autospec_audit["findings"]
     assert [mode for mode, _ in transport.seen][-2:] == ["REVISE", "REVISE"]
-    assert "CONFLICTING_ORACLE_CASE" in transport.payloads[-1]["messages"][1]["content"]
+    assert "CONFLICTING_ORACLE_CASE" in user_text(transport.payloads[-1])
 
 
 def test_a_supplied_design_with_conflicting_cases_is_refused(tmp_path):
@@ -198,7 +198,7 @@ class Truncating(ScriptedTransport):
         self.mode, self.times = mode, times
 
     def complete(self, payload):
-        if self.times and re.search(rf"^MODE: {self.mode}$", payload["messages"][1]["content"], re.M):
+        if self.times and re.search(rf"^MODE: {self.mode}$", user_text(payload), re.M):
             self.times -= 1
             self.payloads.append(payload)
             self.seen.append((self.mode, "cut"))
@@ -223,7 +223,7 @@ def test_a_cut_off_reply_is_asked_for_again_with_more_room(tmp_path):
     db, provider = _asked(tmp_path, transport)
     assert provider.call_json("planner", "system", "MODE: CASES", label="plan:cases")["cases"]
     assert [p["max_tokens"] for p in transport.payloads] == [4096, 8192]
-    assert "compact" in transport.payloads[1]["messages"][1]["content"]
+    assert "compact" in user_text(transport.payloads[1])
     assert [c.diagnostic for c in provider.calls] == ["TRUNCATED_JSON", ""]
     assert not _dangling(db)
 
@@ -298,8 +298,8 @@ def test_the_planners_own_mismatch_is_repaired_on_a_shared_type(tmp_path):
     _, card, transport = _drafted(tmp_path, [SPLIT, ALIGNED])
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert [mode for mode, _ in transport.seen] == ["CONTRACT", "CONTRACT", "CASES", "REVIEW"]
-    asked = transport.payloads[1]["messages"][1]["content"]
-    assert "WIRE CONTRACT CONFLICT verdict_wire" in asked and "$.verdict" in asked
+    sent = user_text(transport.payloads[1])
+    assert "WIRE CONTRACT CONFLICT verdict_wire" in sent and "$.verdict" in sent
 
 
 @pytest.mark.parametrize("second", [

@@ -17,7 +17,7 @@ from polyfax_agent.contracts.cbir_bridge import CbirBridge
 from polyfax_agent.control import resume_guard
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
 from polyfax_agent.control.deepseek_provider import Provider
-from polyfax_agent.control.inner_wave_loop import Escalation, Synthesizer, parse_escalation
+from polyfax_agent.control.inner_wave_loop import Escalation, Synthesizer, clip_sentences, parse_escalation
 from polyfax_agent.control.run_model import EventHook, Mode, RunConfig, RunResult
 from polyfax_agent.governance.primal_dual_engine import BeliefMeter, Elite, MomeArchive, StallDetector
 from polyfax_agent.governance.progress import ProgressTracker
@@ -456,7 +456,11 @@ class BuilderOrchestrator:
     def _synthesizer(self, compiler: SoftwareEpochContextCompiler, needed: bool) -> Synthesizer | None:
         if needed and self.provider is None:
             raise PreflightError("this build has model-compiled units but no model provider is configured")
-        return Synthesizer(self.provider, compiler) if self.provider else None
+        if not self.provider:
+            return None
+        synthesizer = Synthesizer(self.provider, compiler)
+        synthesizer.notify = lambda label, reason: self.emit("retry", label=label, reason=reason)
+        return synthesizer
 
     def _record_prefix(self, compiler: SoftwareEpochContextCompiler) -> None:
         key = str(compiler.epoch)
@@ -545,8 +549,13 @@ class BuilderOrchestrator:
                         self._escalate(escalation, wave_id, harness)
                     failures[name] = "The specification decides this behaviour. Implement it; do not escalate."
                 if code is None:
-                    self._progress("JSON_PARSE_ERROR", waves=total_waves)
-                    failures.setdefault(name, "The reply was not one JSON object with a non-empty body_code.")
+                    refusal = synthesizer.refusal
+                    self._progress("EXTERNAL_CRATE" if refusal else "JSON_PARSE_ERROR", waves=total_waves)
+                    if refusal:
+                        self.emit("retry", label=name, reason=refusal)
+                        failures[name] = refusal
+                    else:
+                        failures.setdefault(name, "The reply was not one JSON object with a non-empty body_code.")
                 else:
                     digest = normalized_ast_hash(unit.language, code.body, code.imports)
                     if self.ledger.blocks(unit.uid, digest, self._dependencies(harness, name)):
@@ -672,7 +681,7 @@ class BuilderOrchestrator:
         parties = [f"case{'s' if len(case_ids) > 1 else ''} {', '.join(case_ids)}"]
         if analysis.clause:
             parties.append(f"the contract clause \"{analysis.clause.rstrip('. ')}\"")
-        statement = f"{' and '.join(parties)} cannot all be satisfied. {analysis.why}"[:700]
+        statement = clip_sentences(f"{' and '.join(parties)} cannot all be satisfied. {analysis.why}", 1600)
         behaviors = tuple(f"case {c}: input {compact(first[c]['input'], 60)} expects "
                           f"{compact(first[c]['expect'], 60)}" for c in case_ids)[:4]
         trace = "; ".join(f"{c} input={compact(first[c]['input'], 90)} observed={compact(first[c]['observed'], 60)}"

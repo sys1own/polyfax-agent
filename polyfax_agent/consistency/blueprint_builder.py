@@ -24,6 +24,7 @@ from polyfax_agent.schemas.blueprint import (
 )
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import PreflightError
+from polyfax_agent.schemas.repeats import expand_text
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, cbir_bridge, seal_jcs
 
 _EXT = {"rust": "rust/src/units/{}.rs", "python": "py/units/{}.py", "typescript": "ts/units/{}.ts",
@@ -62,8 +63,9 @@ def workspace_from_design(design: BuildSpec) -> Workspace:
 
 
 def oracle_cases(design: BuildSpec) -> list[dict[str, Any]]:
-    return [{"unit": c.unit, "case_id": c.case_id, "kind": c.kind, "input": json.loads(c.input_jcs),
-             "expect": json.loads(c.expect_jcs)} for c in design.cases]
+    """The cases as they are sealed and executed: every repeat marker written out."""
+    return [{"unit": c.unit, "case_id": c.case_id, "kind": c.kind, "input": expand_text(c.input_jcs),
+             "expect": expand_text(c.expect_jcs)} for c in design.cases]
 
 
 @dataclass(frozen=True)

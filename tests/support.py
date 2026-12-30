@@ -17,6 +17,11 @@ from polyfax_agent.storage.state_db import StateDB
 APPROVAL = "a" * 64
 
 
+def user_text(payload) -> str:
+    """Everything a call sends as the user: the shared context, when it has one, then what it asks."""
+    return "".join(m["content"] for m in payload["messages"][1:])
+
+
 class ScriptedTransport:
     """Replies from a script keyed by unit name (or file path). Each key may hold a list consumed in order."""
 
@@ -28,7 +33,7 @@ class ScriptedTransport:
 
     def complete(self, payload):
         self.payloads.append(payload)
-        system, user = (m["content"] for m in payload["messages"])
+        system, user = payload["messages"][0]["content"], user_text(payload)
         if user.startswith("ANALYSE"):
             mode, key = "ANALYSE", re.search(r"name=(\w+)", user).group(1)
         else:

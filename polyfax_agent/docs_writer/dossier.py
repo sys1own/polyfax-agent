@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from polyfax_agent.control.inner_wave_loop import clip_sentences
 from polyfax_agent.control.run_model import RunResult
 from polyfax_agent.docs_writer.audit import BILLING_SLICE
 from polyfax_agent.emitters import ffi
@@ -53,7 +54,7 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
         f"- TCB tier: **{badge}**" + (f": {_TIER_TEXT[result.tcb_tier]}" if certified else ""),
     ]
     if result.message:
-        lines.append(f"- Detail: {result.message.splitlines()[0][:400]}")
+        lines.append(f"- Detail: {clip_sentences(result.message, 2000)}")
     lines += ["", "## Locked digests", ""]
     certificate = result.certificates[0] if result.certificate_tag == 0x0C else {}
     digests = [["Blueprint INIT_LOCK (0x07)",
@@ -112,6 +113,7 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
                      + (", ".join(f"`{p}`" for p in result.changed_files) or "none"))
     verify_chain(db)
     rows = ledger_rows(db, result.run_id) + (ledger_rows(db, session_id) if session_id else [])
+    rows.sort(key=lambda r: r["seq"])  # the order the calls were made in: the planner's came before the builder's
     lines += ["", "## Reconciled cost ledger (builder calls and the planner calls of this request)", ""]
     lines += _table(["Seq", "Role", "Model", "Prompt", "Cached", "Completion", "USD"],
                     [[r["seq"], r["role"], r["model"], r["prompt_tokens"], r["cached_tokens"],

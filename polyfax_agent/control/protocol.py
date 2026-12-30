@@ -89,7 +89,9 @@ Return Ok(Out { .. }) on success and return Err("E_CODE") for a declared error.
 `let tokens = if a { b } else { c };`. Do not declare `let tokens;` and then assign it twice.
 Call a listed callee as callee(value)? with an owned argument; clone what you still need.
 extra_std_imports are use paths, for example "std::collections::BTreeSet" or "std::collections::BTreeMap"
-(BTreeMap is not in scope unless you list it or write the full path). Std library only; no external crates.
+(BTreeMap is not in scope unless you list it or write the full path).
+**Rust units compile with std ONLY. NO external crate exists in Cargo.toml: no serde, serde_json, regex, itertools
+or any other. Parse and write JSON with std only.**
 
 == PYTHON ==
 Signature (provided): def name(input: In) -> Out
@@ -117,6 +119,8 @@ is an unused local variable.
 
 == C++20 ==
 Signature (provided): Out name(const In& input)
+In and Out above stand for the unit's input and output structs; inside the function both names are declared as
+aliases of them, so In and Out may be written as types.
 Types: std::int64_t, double, std::string, bool, std::vector<T>, std::map<std::string, T>, std::optional<T>.
 Constants in scope: WIRE_INT_MIN and WIRE_INT_MAX (std::int64_t).
 Build a result with Out out; out.field = value; return out; throw PolyError("E_CODE") for a declared error.

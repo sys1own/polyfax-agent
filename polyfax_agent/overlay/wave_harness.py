@@ -79,8 +79,13 @@ def compact(value: Any, limit: int = 160) -> str:
     """One value on one line. A long list or string is shortened inside, so what follows it is never lost."""
     def short(item: Any) -> Any:
         if isinstance(item, str):
+            if len(item) > 48 and item == item[0] * len(item):
+                return f"[{item[0]!r} repeated {len(item)} times]"
             return item if len(item) <= 48 else f"{item[:40]}..({len(item)} chars)"
         if isinstance(item, list):
+            if len(item) > 16 and isinstance(item[0], (int, float, str, type(None))) \
+                    and all(type(x) is type(item[0]) and x == item[0] for x in item):
+                return f"[{json.dumps(short(item[0]), ensure_ascii=False)} repeated {len(item)} times] len={len(item)}"
             if len(item) <= 16:
                 return [short(x) for x in item]
             return [*(short(x) for x in item[:8]), f"..{len(item) - 12} more..", *(short(x) for x in item[-4:])]
@@ -141,7 +146,8 @@ def _wire_violation_guidance(observed: str, unit: Unit | None = None) -> str:
 
 def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...], *, unit: Unit | None = None) -> str:
     """A confirmed counterexample, naming the clause it breaks: a repair cannot work from a clause's number."""
-    text = f"counterexample input={witness.input_jcs} observed={witness.observed_jcs} violates={witness.violated_id}"
+    shown = witness.input_jcs if len(witness.input_jcs) <= 600 else compact(json.loads(witness.input_jcs), 600)
+    text = f"counterexample input={shown} observed={witness.observed_jcs} violates={witness.violated_id}"
     kind, _, index = witness.violated_id.partition(":")
     if kind == "POSTCONDITION" and index.isdigit() and int(index) < len(postconditions):
         text += f", which requires: {postconditions[int(index)]}"
@@ -151,8 +157,11 @@ def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...], *
 
 
 def describe(case: dict[str, Any], reply: dict[str, Any], *, unit: Unit | None = None) -> str:
-    text = json.dumps({"unit": case["unit"], "input": case["input"], "expected": case["expect"],
-                       "observed": reply})[:700]
+    record = {"unit": case["unit"], "input": case["input"], "expected": case["expect"], "observed": reply}
+    text = json.dumps(record)
+    # A large input is shortened inside, so what was expected and what came back are never cut off.
+    text = text[:700] if len(text) <= 700 else "{" + ", ".join(
+        f'"{key}": {compact(value, 200)}' for key, value in record.items()) + "}"
     if "schema_violation" in reply:
         text += _wire_violation_guidance(str(reply["schema_violation"]), unit)
     return text

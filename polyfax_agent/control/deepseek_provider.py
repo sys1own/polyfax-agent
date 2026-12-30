@@ -32,6 +32,7 @@ PLANNER_MODEL_ENV = "POLYFAX_PLANNER_MODEL"
 CASES_MODEL_ENV = "POLYFAX_CASES_MODEL"
 # A reply cut off at its output ceiling is asked for once more, with this much room if the budget covers it.
 TRUNCATION_RETRY_TOKENS = 8192
+PREFIX_TOKENS = 16  # the output ceiling of a call made only to fill the prefix cache
 # A reasoning planner spends output tokens on thought before it writes, so it gets far more room. It is given
 # less when the budget left cannot reserve that much, but never less than the floor: below it the call is refused.
 PLANNER_PRO_TOKENS = 16384
@@ -141,6 +142,7 @@ class DeepSeekTransport:
 
     supports_cancel = True
     supports_progress = True
+    supports_prefix_cache = True  # a request that ends at shared context is served back to the calls that follow
 
     def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None,
                  progress: Callable[[str], None] | None = None,
@@ -336,15 +338,17 @@ class Provider:
         return value
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
-             prefix_digest: str = "", frequency_penalty: float = 0.0) -> dict[str, Any] | None:
-        """One JSON call. Returns None when the reply does not decode (costed, no credit)."""
+             prefix_digest: str = "", frequency_penalty: float = 0.0, shared: str = "") -> dict[str, Any] | None:
+        """One JSON call. Returns None when the reply does not decode (costed, no credit).
+
+        `shared` is context that several calls hold in common. It goes as a message of its own, ahead of `user`:
+        DeepSeek caches whole messages, so a second call hits it, where one long message is only hit by a third."""
         model = self.model(role)
+        messages = [{"role": "system", "content": system},
+                    *([{"role": "user", "content": shared}] if shared else []), {"role": "user", "content": user}]
         payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-            "response_format": {"type": "json_object"},
-        }
-        estimated = estimate_tokens(system + user) + 64
+            "model": model, "messages": messages, "response_format": {"type": "json_object"}}
+        estimated = estimate_tokens(system + shared + user) + 64
         if model == PRO and role in ("planner", "planner_cases"):
             # The endpoint ignores a temperature while it thinks, so none is sent.
             payload["thinking"] = {"type": "enabled"}
@@ -389,20 +393,59 @@ class Provider:
         self._observe("done", **asdict(self.calls[-1]))
         return value
 
+    def warm(self, role: str, system: str, shared: str, *, label: str) -> None:
+        """Send the context that the next calls of `role` share, so that the first of them already finds it in the
+        provider's cache. The reply is not wanted; a failure only means those calls pay full price."""
+        if not getattr(self.transport, "supports_prefix_cache", False):
+            return
+        model = self.model(role)
+        payload: dict[str, Any] = {
+            "model": model, "response_format": {"type": "json_object"}, "max_tokens": PREFIX_TOKENS,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": shared}]}
+        # The cache is kept apart for each way of thinking, so this thinks the way the calls after it will.
+        if model == PRO and role in ("planner", "planner_cases"):
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "low" if role == "planner_cases" else self.effort
+        else:
+            payload["thinking"] = {"type": "disabled"}
+            payload["temperature"] = 0.0
+        estimated = estimate_tokens(system + shared) + 64
+        _raise_if_cancelled(self.cancel_event)
+        try:
+            hold = self.governor.reserve(role, model, estimated, PREFIX_TOKENS)
+        except BudgetExhausted:
+            return
+        try:
+            self._observe("start", role=role, model=model, label=label)
+            done = self._complete(payload, label)
+        except ProviderError as exc:
+            self.governor.release(hold)
+            log.warning("%s failed: %s", label, exc)
+            return
+        except BaseException:
+            self.governor.release(hold)
+            raise
+        usd = self.governor.settle(hold, done.prompt_tokens, done.cached_tokens, done.completion_tokens)
+        self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
+                                     usd, True, label, "", done.finish_reason, PREFIX_TOKENS, "",
+                                     done.reasoning_tokens))
+        self._observe("done", **asdict(self.calls[-1]))
+
     @property
     def unparsed_reply(self) -> str:
         """The text of the last reply that did not decode, or ""."""
         return self._unparsed
 
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
-                  max_tokens: int = 4096) -> dict[str, Any] | None:
+                  max_tokens: int = 4096, shared: str = "") -> dict[str, Any] | None:
         """A reply that decodes, within at most one plain retry and at most one retry at a larger ceiling.
 
         None when the reply still does not decode. A reply that stays cut off, or a budget that cannot cover a
         larger one, raises TRUNCATED_JSON instead of repeating a call that must fail the same way."""
         prompt, ceiling, reworded, raised, penalty = user, max_tokens, False, False, 0.0
         while True:
-            value = self.call(role, system, prompt, label=label, max_tokens=ceiling, frequency_penalty=penalty)
+            value = self.call(role, system, prompt, label=label, max_tokens=ceiling, frequency_penalty=penalty,
+                              shared=shared)
             if value is not None:
                 return value
             if self.calls[-1].diagnostic == "TRUNCATED_JSON":
@@ -414,7 +457,7 @@ class Provider:
                 larger = PLANNER_PRO_RETRY_TOKENS if role in ("planner", "planner_cases") and self.model(role) == PRO \
                     else TRUNCATION_RETRY_TOKENS
                 ceiling = self.governor.affordable_output(
-                    role, self.model(role), estimate_tokens(system + prompt) + 64, larger)
+                    role, self.model(role), estimate_tokens(system + shared + prompt) + 64, larger)
                 if ceiling <= used:
                     raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
                                         "reply; ask for fewer or smaller units")

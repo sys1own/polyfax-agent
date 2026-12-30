@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
-from polyfax_agent.control.deepseek_provider import Provider
+from polyfax_agent.control.deepseek_provider import TRUNCATION_RETRY_TOKENS, Provider, estimate_tokens
 from polyfax_agent.emitters.model import Unit
 from polyfax_agent.overlay.workspace import UnitCode
 
@@ -16,6 +18,7 @@ UNDECIDED = re.compile(
     r"(?i)\b(undecided|unspecified|tbd|to be (?:confirmed|decided|determined)|not (?:yet )?(?:decided|specified)|"
     r"open question)\b")
 WITNESS_KINDS = ("UNDERSPECIFIED_EDGE_CASE", "DEPENDENCY_INFEASIBLE", "CONTRACT_CONFLICT")
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -36,6 +39,17 @@ class Analysis:
     clause: str = ""
     why: str = ""
     contradiction: bool = False
+
+
+def clip_sentences(text: str, limit: int) -> str:
+    """`text` on one line, within `limit`: cut after a sentence where one ends late enough, else after a word."""
+    line = " ".join(text.split())
+    if len(line) <= limit:
+        return line
+    head = line[:limit - 2]
+    end = max(head.rfind(". "), head.rfind("; "))
+    head = head[:end + 1] if end >= limit // 2 else head[:head.rfind(" ")] if " " in head else head
+    return f"{head} …"
 
 
 def parse_escalation(reply: dict[str, Any], unit_name: str, uid: str, spec_text: str) -> Escalation | None:
@@ -70,18 +84,62 @@ def salvage_inputs(text: str) -> list[Any]:
             inputs.append(value)
 
 
+# The calls that write code: one that is cut off is asked for once more with room to finish.
+_BODY_ROLES = ("role3_compiler", "role2_translator")
+_CUT_OFF_NOTE = ("\nThe previous reply was cut off at the output token limit. Reply with one complete JSON object and "
+                 "keep the code compact.")
+# Crates a model reaches for that no greenfield Rust unit has: Cargo.toml lists none.
+_CRATES = r"(serde_json|serde|regex|itertools|anyhow|once_cell|lazy_static|chrono|byteorder|crc32fast|sha2|base64)"
+_CRATE_USE = re.compile(rf"\b{_CRATES}::|\b(?:use|extern\s+crate)\s+{_CRATES}\b")
+_RUST_TEXT = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def external_crate(body: str, imports: tuple[str, ...]) -> str:
+    """The outside crate a Rust body names, "" when it keeps to std. Strings and comments do not count."""
+    code = _RUST_TEXT.sub('""', "\n".join([*imports, body]))
+    for found in _CRATE_USE.finditer(code):
+        name = found.group(1) or found.group(2)
+        if not re.search(rf"\bmod\s+{name}\b", code):
+            return name
+    return ""
+
+
 class Synthesizer:
     def __init__(self, provider: Provider, compiler: SoftwareEpochContextCompiler):
         self.provider, self.compiler = provider, compiler
+        self.notify: Callable[[str, str], None] | None = None  # told why a call is being made again
+        self.refusal = ""  # why the last body was not taken, when the host can say
+
+    def _send(self, role: str, user: str, label: str, max_tokens: int = 4096) -> dict[str, Any] | None:
+        def ask(text: str, ceiling: int) -> dict[str, Any] | None:
+            return self.provider.call(role, self.compiler.prefix, text, label=label, max_tokens=ceiling,
+                                      prefix_digest=self.compiler.prefix_digest)
+
+        reply = ask(user, max_tokens)
+        if reply is not None or role not in _BODY_ROLES or self.provider.calls[-1].diagnostic != "TRUNCATED_JSON":
+            return reply
+        used = self.provider.calls[-1].max_tokens
+        ceiling = self.provider.governor.affordable_output(
+            role, self.provider.model(role), estimate_tokens(self.compiler.prefix + user + _CUT_OFF_NOTE) + 64,
+            TRUNCATION_RETRY_TOKENS)
+        if ceiling <= used:
+            return None
+        why = f"TRUNCATED_JSON: cut off at {used} output tokens; retrying with {ceiling}"
+        log.warning("%s: %s", label, why)
+        if self.notify:
+            self.notify(label, why)
+        return ask(user + _CUT_OFF_NOTE, ceiling)
 
     def _call(self, role: str, header: str, details: dict[str, str], label: str,
               max_tokens: int = 4096) -> dict[str, Any] | None:
-        return self.provider.call(role, self.compiler.prefix, self.compiler.task(header, details), label=label,
-                                  max_tokens=max_tokens, prefix_digest=self.compiler.prefix_digest)
+        return self._send(role, self.compiler.task(header, details), label, max_tokens)
 
     def _compile_request(self, unit: Unit, failure: str, previous: str, guidance: str
                          ) -> tuple[str, str, dict[str, str]]:
         header = f"MODE: COMPILE\nTARGET uid={unit.uid} name={unit.name} language={unit.language}"
+        if unit.language == "cpp20":
+            header += (f"\nSIGNATURE: {unit.out_type} {unit.name}(const {unit.in_type}& input). Inside it, In is "
+                       f"{unit.in_type} and Out is {unit.out_type}.")
         role = "role2_translator" if guidance else "role3_compiler"
         return role, header, {"ARCHITECT GUIDANCE": guidance, "PREVIOUS FAILURE": failure, "PREVIOUS BODY": previous}
 
@@ -95,11 +153,17 @@ class Synthesizer:
                 ) -> tuple[UnitCode | None, dict[str, Any] | None]:
         """(code, raw reply). Code is None when the reply is unusable or an escalation."""
         role, header, details = self._compile_request(unit, failure, previous, guidance)
+        self.refusal = ""
         reply = self._call(role, header, details, unit.name)
         if not reply or not isinstance(reply.get("body_code"), str) or not reply["body_code"].strip():
             return None, reply
         imports = reply.get("extra_std_imports") or []
         imports = tuple(str(i).strip() for i in imports if str(i).strip()) if isinstance(imports, list) else ()
+        crate = external_crate(reply["body_code"], imports) if unit.language == "rust" else ""
+        if crate:
+            self.refusal = (f"The body uses the crate {crate}, which does not exist here: Rust units compile with std "
+                            "only. Write it again with std only.")
+            return None, reply
         return UnitCode(reply["body_code"], imports), reply
 
     def patch(self, uid: str, path: str, names: list[str], source: str, *, failure: str = "",
@@ -107,9 +171,8 @@ class Synthesizer:
         header = f"MODE: PATCH\nTARGET uid={uid} file={path} units={', '.join(names)}"
         block = self.compiler.task(header, {"ARCHITECT GUIDANCE": guidance, "PREVIOUS FAILURE": failure})
         # The file is the task's payload, so it is carried whole beside the clipped details.
-        return self.provider.call("role2_translator" if guidance else "role3_compiler", self.compiler.prefix,
-                                  f"{block}\nCURRENT FILE {path}:\n{source[:9000]}", label=path,
-                                  prefix_digest=self.compiler.prefix_digest)
+        return self._send("role2_translator" if guidance else "role3_compiler",
+                          f"{block}\nCURRENT FILE {path}:\n{source[:9000]}", path)
 
     def analyse(self, unit: Unit, failure: str, previous: str, refutations: str = "") -> Analysis:
         """Role 1: root cause and approach, or a contradiction among what was refuted. Never code."""
@@ -123,7 +186,8 @@ class Synthesizer:
             return Analysis(guidance)
         named = reply.get("case_ids")
         return Analysis(guidance, tuple(dict.fromkeys(str(c) for c in named)) if isinstance(named, list) else (),
-                        str(reply.get("contract_clause") or "")[:300], str(reply.get("why") or "")[:300], True)
+                        str(reply.get("contract_clause") or "")[:300],
+                        clip_sentences(str(reply.get("why") or ""), 900), True)
 
     def falsify(self, unit: Unit) -> list[Any] | None:
         """Role 4: blind to every implementation, its inputs are judged only by the host. A reply that is cut off

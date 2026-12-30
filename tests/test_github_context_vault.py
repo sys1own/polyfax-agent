@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from support import QUOTA_RUST, body
+from support import QUOTA_RUST, body, user_text
 from test_web_api_and_sse import (
     BASE,
     TOKEN,
@@ -342,7 +342,7 @@ def test_vaulted_maps_reach_the_planner_and_never_the_builder(tmp_path, git, scr
     assert used["vault_items_used"] == 1 and used["vault_repos"] == ["octo/ledger"]
     assert used["vault_tokens_injected"] > 0
 
-    planner_prompts = [p["messages"][1]["content"] for p in transport.payloads]
+    planner_prompts = [user_text(p) for p in transport.payloads]
     contract = next(p for p in planner_prompts if "MODE: CONTRACT\n" in p)
     shared = contract.split("MODE: ")[0]
     assert shared and all(p.startswith(shared) for p in planner_prompts), "one shared prefix"

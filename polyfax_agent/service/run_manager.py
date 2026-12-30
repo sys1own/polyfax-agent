@@ -67,6 +67,8 @@ def describe(event: dict[str, Any]) -> str:
         outcome = "verified" if event.get("ok") else f"{event.get('category', 'failed')} [{event.get('stage', '')}]"
         detail = f" - {event['detail'][:700]}" if not event.get("ok") and event.get("detail") else ""
         return f"Repair {event['unit']} attempt {event['attempt']} ({event.get('role', '')}): {outcome}{detail}"
+    if kind == "retry":
+        return f"{event['label']}: {event['reason']}"
     if kind == "escalation_refused":
         return f"Builder did not accept a claimed contradiction in {event['unit']}: {event['reason']}"
     if kind == "escalation" and event.get("witness_kind") == "CONTRACT_CONFLICT":

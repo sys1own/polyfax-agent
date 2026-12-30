@@ -14,6 +14,7 @@ import time
 
 import httpx
 import pytest
+from support import user_text
 
 from polyfax_agent.consistency.autospec_gate import name_problems, with_plain_names
 from polyfax_agent.control.deepseek_provider import FLASH, PRO, Completion, Provider
@@ -61,7 +62,7 @@ REPAIR = verdict({"used": 1, "amount": 2, "limit": 10}, GRANTED)
 
 
 def asked(transport, mode: str) -> list[str]:
-    return [p["messages"][1]["content"] for p in transport.payloads if f"MODE: {mode}\n" in p["messages"][1]["content"]]
+    return [user_text(p) for p in transport.payloads if f"MODE: {mode}\n" in user_text(p)]
 
 
 def section(text: str, name: str) -> object:
@@ -86,7 +87,7 @@ def test_a_miscalculated_case_is_repaired_and_reread_blindly(tmp_path):
     assert [json.loads(c.input_jcs) for i, c in cases.items() if i != "check_quota-1"] \
         == [c["input"] for c in raw_cases()[1:]], "agreed cases are left as they were"
 
-    [reconciling] = [p for p in transport.payloads if "MODE: RECONCILE\n" in p["messages"][1]["content"]]
+    [reconciling] = [p for p in transport.payloads if "MODE: RECONCILE\n" in user_text(p)]
     assert (reconciling["model"], reconciling["thinking"], reconciling["reasoning_effort"]) \
         == (FLASH, {"type": "enabled"}, "low")
     [question] = section(asked(transport, "RECONCILE")[0], "DISPUTES")
@@ -266,7 +267,7 @@ def test_broken_syntax_is_mended_by_the_fast_model_not_drafted_again(tmp_path):
     first, mend = transport.payloads
     assert first["model"] == PRO and first["reasoning_effort"] == "low"
     assert mend["model"] == FLASH and mend["thinking"] == {"type": "disabled"}
-    assert BROKEN in mend["messages"][1]["content"]
+    assert BROKEN in user_text(mend)
     assert [label for label, _ in said] == ["plan:contract"] and "not valid JSON" in said[0][1]
 
 
@@ -401,8 +402,11 @@ def test_browser_shows_decisions_before_ready_and_labels_the_builder_spend(tmp_p
             pw.expect(title).to_have_text("NEEDS DECISIONS (1)")
             assert "warn" in title.get_attribute("class")
             assert page.locator("#approve-run").is_disabled()
+            heading = page.locator("#action-card details.checks > summary")
+            pw.expect(heading).to_have_text("Checks to decide (1)")
             page.get_by_label("Accept as it is").check()
             pw.expect(title).to_have_text("READY FOR APPROVAL")
+            pw.expect(heading).to_have_text("Checks: all 1 accepted")  # nothing left "to decide" beside a ready badge
             assert "ok" in title.get_attribute("class")
             assert page.locator("#approve-run").is_enabled()
             page.get_by_label("Accept as it is").uncheck()

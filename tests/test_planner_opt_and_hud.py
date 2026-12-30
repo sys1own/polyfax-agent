@@ -14,7 +14,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi.testclient import TestClient
-from support import ScriptedTransport
+from support import ScriptedTransport, user_text
 from test_planner_airgap import planner_replies
 
 from polyfax_agent import cli
@@ -136,7 +136,7 @@ def test_pre_cases_gate_catches_unsupported_schema_keyword_before_cases(tmp_path
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
     modes = [mode for mode, _ in transport.seen]
     assert modes == ["CONTRACT", "CONTRACT", "CASES"], modes
-    second_contract_user = transport.payloads[1]["messages"][1]["content"]
+    second_contract_user = user_text(transport.payloads[1])
     assert "maxLength" in second_contract_user and "AMBIGUOUS_WIRE_ENCODING" in second_contract_user
 
 
@@ -169,8 +169,8 @@ def test_hybrid_role_split_and_cases_model_override_bounds_effort(tmp_path, monk
     with pytest.raises(SystemExit) as done:
         cli.main(["--project", str(tmp_path / "default"), "plan", "Check a quota."], transport)
     assert done.value.code == 0
-    contract_p = [p for p in transport.payloads if "MODE: CONTRACT" in p["messages"][1]["content"]]
-    cases_p = [p for p in transport.payloads if "MODE: CASES" in p["messages"][1]["content"]]
+    contract_p = [p for p in transport.payloads if "MODE: CONTRACT" in user_text(p)]
+    cases_p = [p for p in transport.payloads if "MODE: CASES" in user_text(p)]
     assert contract_p and contract_p[0]["model"] == PRO and contract_p[0]["reasoning_effort"] == "low"
     assert cases_p and cases_p[0]["model"] == FLASH and cases_p[0]["thinking"] == {"type": "disabled"}
     assert cases_p[0]["temperature"] == 0.0 and cases_p[0]["response_format"] == {"type": "json_object"}
@@ -182,8 +182,8 @@ def test_hybrid_role_split_and_cases_model_override_bounds_effort(tmp_path, monk
         cli.main(["--project", str(tmp_path / "override"), "plan", "Check a quota.",
                   "--cases-model", PRO], override_transport)
     assert done2.value.code == 0
-    c_pro = [p for p in override_transport.payloads if "MODE: CONTRACT" in p["messages"][1]["content"]][0]
-    k_pro = [p for p in override_transport.payloads if "MODE: CASES" in p["messages"][1]["content"]][0]
+    c_pro = [p for p in override_transport.payloads if "MODE: CONTRACT" in user_text(p)][0]
+    k_pro = [p for p in override_transport.payloads if "MODE: CASES" in user_text(p)][0]
     assert c_pro["model"] == PRO and c_pro["reasoning_effort"] == "high"
     assert k_pro["model"] == PRO and k_pro["reasoning_effort"] == "low"
 
@@ -245,7 +245,7 @@ def test_browser_shows_live_planner_logs_and_spend_mid_plan(tmp_path, monkeypatc
 
     class StagedTransport:
         def complete(self, payload):
-            user = payload["messages"][1]["content"]
+            user = user_text(payload)
             if "MODE: CONTRACT" in user:
                 time.sleep(0.55)
                 contract_done.set()

@@ -25,6 +25,7 @@ from tests.support import (
     quota_design,
     quota_unit,
     run_build,
+    user_text,
 )
 from tests.test_card_trust import Reviewer, quota_truth
 from tests.test_planner_airgap import service
@@ -110,8 +111,8 @@ def test_a_contradiction_goes_back_to_the_planner_and_keeps_committed_waves(tmp_
     assert len(json.loads(certificate["competing_behaviors_jcs"])) == 2
     assert result.waves_committed == 1 and certificate["origin_wave_id"] == 1
     assert [mode for mode, key in transport.seen if key == "check_quota"] == ["COMPILE", "COMPILE", "ANALYSE"]
-    asked = next(p["messages"][1]["content"] for p in transport.payloads
-                 if p["messages"][1]["content"].startswith("ANALYSE"))
+    asked = next(user_text(p) for p in transport.payloads
+                 if user_text(p).startswith("ANALYSE"))
     assert '- id="check_quota-10":' in asked and '- id="check_quota-1":' in asked
 
 
@@ -156,8 +157,8 @@ def test_two_different_bodies_failing_one_case_the_same_way_are_two_refutations(
                                   analyse={"check_quota": claim})
     result = run_build(tmp_path, contradictory(), transport)
     assert (result.exit_code, result.certificate_tag) == (4, 0x27), result.message
-    asked = next(p["messages"][1]["content"] for p in transport.payloads
-                 if p["messages"][1]["content"].startswith("ANALYSE"))
+    asked = next(user_text(p) for p in transport.payloads
+                 if user_text(p).startswith("ANALYSE"))
     assert "(2 different bodies)" in asked
 
 

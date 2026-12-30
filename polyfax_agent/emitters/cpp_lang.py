@@ -367,7 +367,10 @@ def signature(ws: Workspace, unit: Unit) -> str:
 def unit_file(ws: Workspace, unit: Unit, body: str, imports: tuple[str, ...]) -> tuple[str, str]:
     head = [*[f"#include <{m}>" for m in imports], '#include "../units.hpp"', "", signature(ws, unit) + " {"]
     text = textwrap.indent(textwrap.dedent(body.strip("\n")).rstrip(), "    ")
-    return f"{ROOT}/units/{unit.name}.cpp", "\n".join(head) + f"\n{text}\n}}\n"
+    # A body may call its records In and Out, as the signature line in the compiler's instructions does.
+    aliases = "".join(f"    using {alias} [[maybe_unused]] = {record};\n"
+                      for alias, record in (("In", unit.in_type), ("Out", unit.out_type)) if alias not in ws.types)
+    return f"{ROOT}/units/{unit.name}.cpp", "\n".join(head) + f"\n{aliases}{text}\n}}\n"
 
 
 def sentinel_body(unit: Unit) -> str:

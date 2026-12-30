@@ -189,7 +189,8 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
         if preview and preview["scenarios"]:
             click.echo(f"    locked cases: {preview['ok']} ok, {preview['nok']} nok")
             for scenario in preview["scenarios"][:4]:
-                click.echo(f"      {scenario['case_id']}  {scenario['kind']:3} {scenario['input']} -> "
+                sizes = f" ({scenario['sizes']})" if scenario.get("sizes") else ""
+                click.echo(f"      {scenario['case_id']}  {scenario['kind']:3} {scenario['input']}{sizes} -> "
                            f"{scenario['expect']}")
     for name, preview in card.oracle_preview.items():
         if "content" in preview:

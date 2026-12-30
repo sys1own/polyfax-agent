@@ -12,7 +12,7 @@ import time
 
 import httpx
 import pytest
-from support import QUOTA_RUST, ScriptedTransport, body, quota_design
+from support import QUOTA_RUST, ScriptedTransport, body, quota_design, user_text
 from test_planner_airgap import planner_replies
 from test_web_api_and_sse import TOKEN, WebTransport, approval, draft, make, new_project
 
@@ -65,7 +65,7 @@ class _SlowPlanTransport(WebTransport):
         self.plan_delay = plan_delay
 
     def complete(self, payload):
-        user = payload["messages"][1]["content"]
+        user = user_text(payload)
         if "MODE: CONTRACT" in user and self.plan_delay > 0:
             time.sleep(self.plan_delay)
         return super().complete(payload)
@@ -137,7 +137,7 @@ def test_batched_plan_review_handles_25_cases_across_three_units(tmp_path):
 
     class ReviewTransport(ScriptedTransport):
         def complete(self, payload):
-            user = payload["messages"][1]["content"]
+            user = user_text(payload)
             assert "MODE: REVIEW" in user
             # Extract INPUTS section JSON
             marker = "## INPUTS\n"
@@ -174,8 +174,9 @@ def test_batched_plan_review_handles_25_cases_across_three_units(tmp_path):
     readings = planner._second_reading(payload, design, outcome, planned_ids)
 
     assert len(review_calls) == 3  # 10 + 10 + 5 = 25
-    assert [c["count"] for c in review_calls] == [10, 10, 5]
-    assert [c["has_list_parts"] for c in review_calls] == [True, False, False]
+    # The first batch goes alone; the other two run side by side and may arrive in either order.
+    assert review_calls[0] == {"count": 10, "has_list_parts": True}
+    assert sorted((c["count"], c["has_list_parts"]) for c in review_calls[1:]) == [(5, False), (10, False)]
     assert len(readings) == 3
     assert payload["review"].get("status") == "done"
     assert payload["review"].get("failed") == ""
@@ -244,7 +245,7 @@ def test_workspace_projects_context_in_plane1_only_and_excludes_trashed_tampered
         assert planner_payloads and builder_payloads
 
         # Plane 1 received bounded WORKSPACE PROJECTS with parent A, excluding chat canary, trashed T, tampered X
-        first_planner_user = planner_payloads[0]["messages"][1]["content"]
+        first_planner_user = user_text(planner_payloads[0])
         assert "## WORKSPACE PROJECTS" in first_planner_user
         assert "### Parent Project (Follow-Up Reference)" in first_planner_user
         assert proj_a in first_planner_user

@@ -23,6 +23,7 @@ from polyfax_agent.emitters.model import drop_nulls, parse_signature
 from polyfax_agent.planner.request_parts import missing_parts
 from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
+from polyfax_agent.schemas.repeats import RepeatError, expand, expand_text, marked_sizes
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
 from polyfax_agent.verify_core.compare import values_equal
@@ -310,7 +311,11 @@ def input_counts(value: Any) -> dict[str, dict[str, Any]]:
 
 
 def _question(identifier: str, unit: str, value: Any) -> dict[str, Any]:
-    counts = input_counts(value)
+    """The input as written, repeat markers and all, with the host's count of what it expands to."""
+    try:
+        counts = input_counts(expand(value))
+    except RepeatError:
+        counts = {}
     return {"id": identifier, "unit": unit, "input": value, **({"counts": counts} if counts else {})}
 
 
@@ -326,7 +331,77 @@ def review_questions(design: BuildSpec, names: list[str], cases: list[dict[str, 
 
 
 def _same(left: str, right: str) -> bool:
-    return values_equal(drop_nulls(json.loads(left)), drop_nulls(json.loads(right)))
+    """Whether two expected values are one answer. A repeat marker equals what it expands to."""
+    try:
+        return values_equal(drop_nulls(expand_text(left)), drop_nulls(expand_text(right)))
+    except RepeatError:
+        return False
+
+
+# Words that make the spacing of a JSON string part of the answer. "no spaces after" is the opposite of that.
+_SPACED = re.compile(r"(?i)\b(?:pretty[- ]?print\w*|pretty[- ]?(?:json|format\w*)|indent\w*|multi[- ]?line json|"
+                     r"(?<!no )(?<!without a )(?<!without )(?:single |one )?space after (?:each |every |the )?"
+                     r"(?:comma|colon|separator|[\"'`]?[,:])|default json\.dumps (?:spacing|separators|format))")
+
+
+def squeeze_json(text: str) -> str | None:
+    """`text` without the whitespace between its JSON tokens, when it is one JSON object or array; else None.
+    Keys, their order, numbers and the inside of every string stay as written."""
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    kept, in_string, escaped = [], False, False
+    for char in text:
+        if in_string:
+            kept.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char not in " \t\r\n":
+            kept.append(char)
+            in_string = char == '"'
+    return "".join(kept)
+
+
+def _strings(value: Any) -> set[str]:
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, dict):
+        return set().union(*map(_strings, value.values()))
+    return set().union(*map(_strings, value)) if isinstance(value, list) else set()
+
+
+def _squeezed(value: Any, passed_through: set[str]) -> Any:
+    """`value` with each JSON text in it written compactly. A string the input holds is left as it is: a unit that
+    hands it back must hand it back unchanged."""
+    if isinstance(value, str):
+        compact_text = squeeze_json(value)
+        return value if compact_text is None or value in passed_through else compact_text
+    if isinstance(value, dict):
+        return {key: _squeezed(item, passed_through) for key, item in value.items()}
+    return [_squeezed(item, passed_through) for item in value] if isinstance(value, list) else value
+
+
+def respaced(unit: UnitDesign | None, request: str, case: dict[str, Any], other: str) -> str | None:
+    """The locked expected value written compactly, when the two readings differ only in the spacing of JSON held in
+    a string and nothing asks for that spacing. None for any other difference."""
+    if unit is None or _SPACED.search(" ".join([unit.spec, *unit.postconditions, request])):
+        return None
+    try:
+        passed = _strings(json.loads(case["input_jcs"]))
+        mine = _squeezed(json.loads(case["expect_jcs"]), passed)
+        theirs = _squeezed(json.loads(other), passed)
+    except (ValueError, RecursionError):
+        return None
+    written = _canonical(mine)
+    second = _canonical(theirs)
+    return written if written and second and _same(written, second) else None
 
 
 def _canonical(value: Any) -> str | None:
@@ -356,7 +431,8 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
             unprovided = isinstance(units, list) and not names & set(map(str, units))
             if unprovided and len(quote) >= 2 and quote.lower() in said:
                 parts.append({"part": str(raw.get("part") or quote)[:120], "quote": quote[:200]})
-    disputes, checked = [], []
+    disputes, checked, spaced = [], [], []
+    designs = {u.name: u for u in design.units}
     for case in cases:
         raw = answers.get(case["case_id"])
         if raw is None:
@@ -367,11 +443,19 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
         other = _canonical(expect)
         if other is None:
             continue
-        checked.append(case_mark(case))
-        if expect is None or not _same(case["expect_jcs"], other):
-            kind = raw.get("kind")
-            disputes.append({"unit": case["unit"], "input_jcs": case["input_jcs"], "expect_jcs": case["expect_jcs"],
-                             "other_jcs": other, "other_kind": kind if kind in ("ok", "nok") else ""})
+        if expect is not None and _same(case["expect_jcs"], other):
+            checked.append(case_mark(case))
+            continue
+        kind = raw.get("kind")
+        item = {"unit": case["unit"], "input_jcs": case["input_jcs"], "expect_jcs": case["expect_jcs"],
+                "other_jcs": other, "other_kind": kind if kind in ("ok", "nok") else ""}
+        compact_expect = None if expect is None else respaced(designs.get(case["unit"]), request, case, other)
+        if compact_expect is None:
+            checked.append(case_mark(case))
+            disputes.append(item)
+        else:  # one answer, spaced two ways: the card service locks the compact spelling
+            checked.append(case_mark({**case, "expect_jcs": compact_expect}))
+            spaced.append({**item, "case_id": case["case_id"], "compact_jcs": compact_expect})
     refused, accepted = [], []
     for unit in design.units:
         key = contract_key(unit, design.types)
@@ -381,7 +465,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
                 refused.append({"contract": key, "input_jcs": value, "code": str(expect["err"])})
             elif isinstance(expect, dict) and set(expect) == {"ok"}:
                 accepted.append({"contract": key, "input_jcs": value})
-    return {"status": "done", "disputes": disputes, "checked": checked, "parts": parts,
+    return {"status": "done", "disputes": disputes, "checked": checked, "parts": parts, "respaced": spaced,
             "units": sorted(names), "refused": refused, "accepted": accepted}
 
 
@@ -411,13 +495,14 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
         other = item["other_jcs"]
         undecided = other == "null"
         second = "says the spec does not decide this input" if undecided else f"gets {other[:300]}"
-        message = (f"{case['case_id']}: input {case['input_jcs'][:300]} is locked as {case['expect_jcs'][:300]}; a "
-                   f"second reading of the contract {second}.")
+        sizes = marked_sizes(json.loads(case["input_jcs"]))
+        message = (f"{case['case_id']}: input {case['input_jcs'][:300]}{f' ({sizes})' if sizes else ''} is locked as "
+                   f"{case['expect_jcs'][:300]}; a second reading of the contract {second}.")
         answer = {} if undecided else json.loads(other)
         if "ok" in answer:
             try:
                 broken = [p for p in designs[item["unit"]].postconditions
-                          if not predicates.evaluate(p, json.loads(case["input_jcs"]), answer["ok"])]
+                          if not predicates.evaluate(p, expand_text(case["input_jcs"]), expand(answer["ok"]))]
             except PreflightError:  # a hand edit left a predicate that does not parse: the audit says so
                 broken = []
             if broken:

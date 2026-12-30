@@ -8,7 +8,7 @@ import json
 import shutil
 
 import pytest
-from support import ScriptedTransport, body, case, run_build
+from support import ScriptedTransport, body, case, run_build, user_text
 from test_card_trust import QUOTA, Reviewer, _approve, _flags, quota_truth, refused_where_the_spec_grants
 from test_planner_airgap import service
 
@@ -186,8 +186,8 @@ def test_pre_case_contract_validation_prevents_wasted_plan_cases(tmp_path):
     modes = [m for m, _ in transport.seen]
     # Both DANGLING_SYMBOL_REF and WIRE_RANGE_OVERFLOW_UNHANDLED were repaired BEFORE a single CASES call ran!
     assert modes == ["CONTRACT", "CONTRACT", "CONTRACT", "CASES", "REVIEW"], modes
-    assert "DANGLING_SYMBOL_REF" in transport.payloads[1]["messages"][1]["content"]
-    assert "WIRE_RANGE_OVERFLOW_UNHANDLED" in transport.payloads[2]["messages"][1]["content"]
+    assert "DANGLING_SYMBOL_REF" in user_text(transport.payloads[1])
+    assert "WIRE_RANGE_OVERFLOW_UNHANDLED" in user_text(transport.payloads[2])
 
 
 # ---- 4. Disputed-case resolution propagation to Builder Block A -----------------------------------------------
@@ -310,8 +310,8 @@ def test_stage5_escalation_retries_empty_translator_reply_and_certifies(tmp_path
     assert repairs[0]["category"] == "schema_violation"
     assert repairs[2]["ok"] is True and repairs[2]["category"] == "ok"
     # Verify role1_architect actually received the enriched wire bounds and prior attempt summary.
-    analyse_prompts = [p["messages"][1]["content"] for p in transport.payloads
-                       if p["messages"][1]["content"].startswith("ANALYSE")]
+    analyse_prompts = [user_text(p) for p in transport.payloads
+                       if user_text(p).startswith("ANALYSE")]
     assert len(analyse_prompts) == 1
     assert "WIRE_INT_MAX" in analyse_prompts[0] and "PRIOR ATTEMPTS" in analyse_prompts[0]
 

@@ -14,7 +14,7 @@ import threading
 from pathlib import Path
 
 import pytest
-from support import TAKE_BOUNDARY_CASES, ScriptedTransport, take_replies
+from support import TAKE_BOUNDARY_CASES, ScriptedTransport, take_replies, user_text
 from test_planner_airgap import CORE, TYPES, planner_replies, raw_cases, service
 from test_web_api_and_sse import approval, draft, make, new_project
 
@@ -44,7 +44,7 @@ class Reviewer(ScriptedTransport):
         self.answer, self.parts = answer, list(parts)
 
     def complete(self, payload):
-        user = payload["messages"][1]["content"]
+        user = user_text(payload)
         if not re.search(r"^MODE: REVIEW$", user, re.M):
             return super().complete(payload)
         self.payloads.append(payload)
@@ -116,7 +116,7 @@ def test_a_wrong_expected_value_is_flagged_and_blocks_a_silent_approval(tmp_path
 def test_the_second_reading_is_not_shown_the_expected_values(tmp_path):
     transport = Reviewer(quota_truth, planner=refused_where_the_spec_grants())
     service(tmp_path, transport).draft(QUOTA)
-    asked = [p["messages"][1]["content"] for p in transport.payloads if "MODE: REVIEW" in p["messages"][1]["content"]]
+    asked = [user_text(p) for p in transport.payloads if "MODE: REVIEW" in user_text(p)]
     assert asked
     for text in asked:
         design = json.loads(re.search(r"^## DESIGN\n(.*)$", text, re.M).group(1))
@@ -211,7 +211,7 @@ def test_a_second_reading_that_did_not_happen_is_said_on_the_card(tmp_path, monk
 
     class Down(Reviewer):
         def complete(self, payload):
-            if "MODE: REVIEW" in payload["messages"][1]["content"]:
+            if "MODE: REVIEW" in user_text(payload):
                 raise ProviderError("DeepSeek unreachable after retries: ConnectError")
             return super().complete(payload)
 
@@ -242,7 +242,7 @@ def test_an_enrichment_card_reads_only_its_new_cases_and_alters_no_locked_one(tm
                               {"take": ("take BOUNDARY_RELATIONAL line 2: '<' -> '<='",)})
     assert enriched.card_state == "READY_FOR_APPROVAL", enriched.autospec_audit["findings"]
     [flag] = _flags(enriched, DISPUTED)
-    asked = transport.payloads[-1]["messages"][1]["content"]
+    asked = user_text(transport.payloads[-1])
     assert '"id":"take-1"' not in asked and f'"id":"{flag["case_id"]}"' in asked
     with pytest.raises(CardError, match="never alters or removes"):
         planner.correct_case(card.plan_session_id, "take-1", drop=True)
@@ -320,7 +320,7 @@ def test_the_contract_is_repaired_before_any_case_is_paid_for(tmp_path):
     transport = Reviewer(bucket_truth, planner={"CONTRACT": [bucket(), fixed], "CASES": bucket_cases()})
     card = service(tmp_path, transport).draft("Refill a token bucket.")
     assert _modes(transport) == ["CONTRACT", "CONTRACT", "CASES", "REVIEW"]
-    assert NO_OUTPUT in transport.payloads[1]["messages"][1]["content"]
+    assert NO_OUTPUT in user_text(transport.payloads[1])
     assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"], card.autospec_audit["findings"]
 
 
@@ -386,7 +386,7 @@ def test_a_missing_wrapper_is_asked_for_and_added(tmp_path):
         "CONTRACT": [quota_contract(), quota_contract(CLI_UNIT, types=CLI_TYPES)],
         "CASES": {"cases": raw_cases() + cli_cases()}})
     card = service(tmp_path, transport).draft(CLI_REQUEST)
-    assert MISSING in transport.payloads[1]["messages"][1]["content"]
+    assert MISSING in user_text(transport.payloads[1])
     assert [u["name"] for u in card.architecture_summary["units"]] == ["check_quota", "quota_cli"]
     assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"], card.autospec_audit["findings"]
 
@@ -466,7 +466,7 @@ class Gauge(Reviewer):
         self.started: list[int] = []  # how many case calls were in flight as each one began
 
     def complete(self, payload):
-        if "MODE: CASES" not in payload["messages"][1]["content"]:
+        if "MODE: CASES" not in user_text(payload):
             return super().complete(payload)
         with self.lock:
             self.now += 1
@@ -488,7 +488,7 @@ def test_the_first_case_batch_goes_alone_and_the_rest_side_by_side(tmp_path):
     assert transport.started[:2] == [1, 1], "nothing runs beside the call that writes the shared prefix"
     assert transport.most == 2 and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert [c for c in card.oracle_preview] == NAMES
-    assert [mode for mode, _ in transport.seen].count("REVIEW") == 1, "45 inputs are read in one call"
+    assert [mode for mode, _ in transport.seen].count("REVIEW") == 5, "45 inputs are read ten at a time"
     assert all(card.oracle_preview[n]["ok"] + card.oracle_preview[n]["nok"] == 9 for n in NAMES)
 
 
@@ -593,7 +593,7 @@ def test_a_unit_that_refuses_nothing_is_given_a_rejection_the_approver_is_told_o
     card = service(tmp_path, transport).draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert _modes(transport) == ["CONTRACT", "CONTRACT", "CASES", "REVIEW"]
-    assert "declares no error" in transport.payloads[1]["messages"][1]["content"]
+    assert "declares no error" in user_text(transport.payloads[1])
     [added] = [a for a in card.assumptions if "refuses some input" in a["statement"]]
     for said in ("total refuses some input with E_NEGATIVE", "Reject a negative"):
         assert said in added["statement"]
@@ -603,7 +603,7 @@ class Frugal(Reviewer):
     """A case drafter that writes only what a finding calls missing, unless told that nothing earlier is kept."""
 
     def complete(self, payload):
-        user = payload["messages"][1]["content"]
+        user = user_text(payload)
         if re.search(r"^MODE: CASES$", user, re.M) and f"has {len(SUMS)} and 0" in user and "still stands" not in user:
             self.payloads.append(payload)
             self.seen.append(("CASES", "planner"))
@@ -692,7 +692,7 @@ class Forgetful(Reviewer):
     drawn = 0
 
     def complete(self, payload):
-        user = payload["messages"][1]["content"]
+        user = user_text(payload)
         if not re.search(r"^MODE: CASES$", user, re.M):
             return super().complete(payload)
         self.drawn += 1
@@ -728,7 +728,7 @@ def test_a_unit_whose_cases_went_with_its_contract_gets_a_whole_set_not_only_the
                                   "CASES": [first, coded_cases(*SUMS)]})
     card = service(tmp_path, transport).draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    asked = [p["messages"][1]["content"] for p in transport.payloads]
+    asked = [user_text(p) for p in transport.payloads]
     assert any("None of the earlier cases of total still stands" in text for text in asked)
 
 

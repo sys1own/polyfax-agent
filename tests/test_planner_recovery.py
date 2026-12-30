@@ -11,6 +11,7 @@ import time
 
 import httpx
 import pytest
+from support import user_text
 
 from polyfax_agent.control.deepseek_provider import FLASH
 from polyfax_agent.planner.action_card_service import _clip, _findings_line
@@ -84,10 +85,10 @@ def test_removing_a_needed_case_with_replacement_draws_only_what_is_missing(tmp_
     assert new != "check_quota-5", "a removed case's id is not handed to another"
 
     drawn, read = transport.payloads[calls:]
-    assert drawn["model"] == FLASH and "MODE: CASES\n" in drawn["messages"][1]["content"]
-    sent = drawn["messages"][1]["content"]
+    assert drawn["model"] == FLASH and "MODE: CASES\n" in user_text(drawn)
+    sent = user_text(drawn)
     assert "## DELTA\n" in sent and "## UNITS\ncheck_quota\n" in sent
-    assert section(read["messages"][1]["content"], "INPUTS") == [
+    assert section(user_text(read), "INPUTS") == [
         {"id": new, "unit": "check_quota", "input": {"used": 1, "amount": 0, "limit": 10}}], "only the new one, blind"
     assert any("Added replacement case" in line for line in said)
     planner.approve(card.plan_session_id, after.blueprint_digest, after.assumptions_digest,
@@ -164,7 +165,7 @@ def test_every_stage_on_a_contract_opens_with_the_same_bytes(tmp_path):
     prefixes = [end.match(text).group(1) for text in stages]
     assert len(set(prefixes)) == 1
     assert prefixes[0].startswith(f"## REQUEST\n{QUOTA}\n\n## DESIGN\n{{"), "nothing about the stage comes first"
-    on_contract = [p for p in transport.payloads if "## DESIGN\n" in p["messages"][1]["content"]]
+    on_contract = [p for p in transport.payloads if "## DESIGN\n" in user_text(p)]
     assert {p["messages"][0]["content"] for p in on_contract} == {PLANNER_PROTOCOL}
 
 

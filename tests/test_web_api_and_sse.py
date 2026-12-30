@@ -15,7 +15,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
-from support import QUOTA_RUST, ScriptedTransport, body
+from support import QUOTA_RUST, ScriptedTransport, body, user_text
 from test_planner_airgap import CANARY, ESCALATE, REPORT, escalation_replies, planner_replies
 
 from polyfax_agent import cli
@@ -45,7 +45,7 @@ class WebTransport(ScriptedTransport):
         self.release = threading.Event()
 
     def complete(self, payload):
-        user = payload["messages"][1]["content"]
+        user = user_text(payload)
         if user.startswith("DESIGN"):
             return Completion(json.dumps({"markdown": "# Note\n\nOne unit."}), 100, 0, 10)
         completion = super().complete(payload)
@@ -654,7 +654,7 @@ class _Crashing(WebTransport):
     failure: type[BaseException] | None = RuntimeError
 
     def complete(self, payload):
-        if self.failure and "MODE: COMPILE" in payload["messages"][1]["content"]:
+        if self.failure and "MODE: COMPILE" in user_text(payload):
             raise self.failure(f"boom near {SESSION_KEY}")
         return super().complete(payload)
 
@@ -782,7 +782,7 @@ def test_stop_aborts_a_call_that_has_gone_silent(tmp_path, silent_model):
         supports_cancel = True
 
         def complete(self, payload, cancel_event=None):
-            if "MODE: COMPILE" in payload["messages"][1]["content"]:
+            if "MODE: COMPILE" in user_text(payload):
                 return real.complete(payload, cancel_event)
             return scripted.complete(payload)
 
