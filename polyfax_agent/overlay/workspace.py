@@ -209,8 +209,9 @@ class Runner:
         return BuildResult(True)
 
     def run_cases(self, ws: Workspace, root: Path, cases: list[dict[str, Any]],
-                  timeout: float = 30.0) -> list[dict[str, Any]]:
-        """One reply per case, in order. A dead or hung process yields `crash`, `sentinel` or `timeout`."""
+                  timeout: float = 30.0, *, retry: bool = True) -> list[dict[str, Any]]:
+        """One reply per case, in order. A dead or hung process yields `crash`, `sentinel` or `timeout`.
+        A case that got no reply in its batch is run again alone, unless `retry` is off: then it stays a `crash`."""
         replies: list[dict[str, Any] | None] = [None] * len(cases)
         for language in ws.languages:
             indices = [i for i, c in enumerate(cases) if ws.units[c["unit"]].language == language]
@@ -218,8 +219,8 @@ class Runner:
                 continue
             batch = self._batch(language, root, [(i, cases[i]) for i in indices], timeout)
             for i in indices:
-                replies[i] = batch.get(i) or self._batch(language, root, [(i, cases[i])], timeout).get(
-                    i, {"crash": "no reply"})
+                replies[i] = batch.get(i) or (self._batch(language, root, [(i, cases[i])], timeout).get(
+                    i, {"crash": "no reply"}) if retry else {"crash": "no reply"})
         return [r if r is not None else {"crash": "no backend"} for r in replies]
 
     def _batch(self, language: str, root: Path, items: list[tuple[int, dict]], timeout: float) -> dict[int, dict]:

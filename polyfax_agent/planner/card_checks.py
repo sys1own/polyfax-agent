@@ -359,7 +359,7 @@ def review_questions(design: BuildSpec, names: list[str], cases: list[dict[str, 
     return asked
 
 
-def _same(left: str, right: str) -> bool:
+def same_answer(left: str, right: str) -> bool:
     """Whether two expected values are one answer. A repeat marker equals what it expands to."""
     try:
         return values_equal(drop_nulls(expand_text(left)), drop_nulls(expand_text(right)))
@@ -430,7 +430,7 @@ def respaced(unit: UnitDesign | None, request: str, case: dict[str, Any], other:
         return None
     written = _canonical(mine)
     second = _canonical(theirs)
-    return written if written and second and _same(written, second) else None
+    return written if written and second and same_answer(written, second) else None
 
 
 def _canonical(value: Any) -> str | None:
@@ -472,7 +472,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
         other = _canonical(expect)
         if other is None:
             continue
-        if expect is not None and _same(case["expect_jcs"], other):
+        if expect is not None and same_answer(case["expect_jcs"], other):
             checked.append(case_mark(case))
             continue
         kind = raw.get("kind")

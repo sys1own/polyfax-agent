@@ -71,6 +71,7 @@ from polyfax_agent.planner.card_checks import (
     rejection_request,
     review_questions,
     review_results,
+    same_answer,
     short_of_cases,
     unraised_errors,
     unraised_request,
@@ -84,16 +85,25 @@ from polyfax_agent.planner.card_checks import (
 )
 from polyfax_agent.planner.language_preflight import require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
+from polyfax_agent.planner.rehearsal import rehearse
 from polyfax_agent.planner.request_parts import required_languages
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
 from polyfax_agent.schemas.blueprint import ExtensionLineage
-from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, Provenance, UnitDesign, WireContract
+from polyfax_agent.schemas.design import (
+    AssumptionDesign,
+    BuildSpec,
+    OracleCase,
+    Provenance,
+    UnitDesign,
+    WireContract,
+)
 from polyfax_agent.schemas.errors import (
     BudgetExhausted,
     CardError,
     IntegrityError,
     PreflightError,
     ProviderError,
+    ToolchainFault,
 )
 from polyfax_agent.schemas.extension import ExtensionDelta
 from polyfax_agent.schemas.repeats import RepeatError, expand, expand_text, marked_sizes
@@ -110,6 +120,7 @@ MAX_CLARIFY_ROUNDS = 3
 MAX_PREVIEW_CASES = 60
 MAX_PARALLEL_CALLS = 4
 REVIEW_ENV = "POLYFAX_PLANNER_REVIEW"
+REHEARSAL_ENV = "POLYFAX_PLANNER_REHEARSAL"
 _UNAPPROVED = "0" * 64
 # Independent second readings are batched in small chunks sharing the byte-identical REQUEST+DESIGN prefix,
 # keeping every REVIEW call well inside the planner input cap while preserving provider KV-cache reuse.
@@ -854,10 +865,13 @@ def _prune_invalid_extra_cases(design: BuildSpec, outcome: AuditOutcome, supplie
 class PlannerService:
     def __init__(self, project: Path, db: StateDB, provider_for: Any = None, pricing: Pricing | None = None, *,
                  model: str | None = None, cases_model: str | None = None, daily_cap_usd: float | None = None,
-                 notify: Callable[[str, str], None] | None = None, review: bool | None = None):
+                 notify: Callable[[str, str], None] | None = None, review: bool | None = None,
+                 rehearsal: bool | None = None):
         """`provider_for(session_id)` returns a planner-plane Provider; it is only called when a model is needed.
         `notify(session_id, text)` hears why a draft is being revised. `review` turns the second reading of the
-        locked cases on or off; None reads POLYFAX_PLANNER_REVIEW, which is on unless it says off."""
+        locked cases on or off; None reads POLYFAX_PLANNER_REVIEW, which is on unless it says off. `rehearsal` does
+        the same for the throwaway implementation that strengthens a new draft's cases (POLYFAX_PLANNER_REHEARSAL);
+        it needs the second reading."""
         self.project, self.db, self.provider_for = Path(project), db, provider_for
         self.pricing = pricing or Pricing.load()
         self.planner_model = planner_model(model)
@@ -866,6 +880,8 @@ class PlannerService:
         self.notify = notify
         self._parents: dict[str, ParentRun] = {}
         self.review = review if review is not None else os.environ.get(REVIEW_ENV, "").strip().lower() != "off"
+        self.rehearsal = rehearsal if rehearsal is not None \
+            else os.environ.get(REHEARSAL_ENV, "").strip().lower() != "off"
 
     # ---- session state ----------------------------------------------------------------------------------
 
@@ -1633,6 +1649,71 @@ class PlannerService:
                                                       _output_fields(data.get("types"), unit.get("signature")))
             data["assumptions"] += notes
 
+    # ---- rehearsal --------------------------------------------------------------------------------------
+
+    def _read_and_settle(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome) -> ActionCard:
+        """What a freshly drafted design goes through before it is shown: rehearsal, second reading, repair."""
+        design, outcome = self._rehearse(payload, design, outcome)
+        readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
+        design, outcome = self._keep_confirmed(payload, design, outcome)
+        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
+
+    def _rehearse(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome
+                  ) -> tuple[BuildSpec, AuditOutcome]:
+        """Add the cases a throwaway implementation shows are missing. They stay only if the second reading
+        confirms them (`_keep_confirmed`), so without that reading there is nothing to do."""
+        payload.pop("rehearsal_added", None)
+        payload.pop("rehearsal_answers", None)
+        if not (self.rehearsal and self.review and self.provider_for is not None and outcome.passed
+                and design.mode == "GREENFIELD"):
+            return design, outcome
+        try:
+            found = rehearse(design, self._provider(payload), notify=lambda text: self._say(payload, text))
+        except (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError) as exc:
+            self._say(payload, f"Rehearsal skipped: {exc}")
+            return design, outcome
+        payload["rehearsal_answers"] = found.answers
+        if not found.cases:
+            return design, outcome
+        grown = design.model_copy(update={"cases": (*design.cases, *(OracleCase(**c) for c in found.cases))})
+        checked = self._audit(payload, grown)
+        if not checked.passed:
+            self._say(payload, "Rehearsal cases were left out: the audit does not accept the pack with them.")
+            return design, outcome
+        payload["rehearsal_added"] = [c["case_id"] for c in found.cases]
+        return grown, checked
+
+    def _keep_confirmed(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome
+                        ) -> tuple[BuildSpec, AuditOutcome]:
+        """Drop every rehearsal case the second reading did not answer the same way. None is ever put to the user
+        as a dispute: the drafted cases already passed the audit without it."""
+        added = payload.pop("rehearsal_added", [])
+        if not added:
+            return design, outcome
+        review = payload.get("review") or {}
+        read = set(review.get("checked", []))
+        disputed = {(d["unit"], d["input_jcs"]) for d in review.get("disputes", [])}
+        spaced = {item["case_id"] for item in review.get("respaced", [])}
+        unconfirmed = {
+            c.case_id: (c.unit, c.input_jcs) for c in design.cases if c.case_id in added and c.case_id not in spaced
+            and (case_mark(c.model_dump(mode="json")) not in read or (c.unit, c.input_jcs) in disputed)}
+        kept = [i for i in added if i not in unconfirmed]
+        if unconfirmed:
+            design = design.model_copy(update={"cases": tuple(c for c in design.cases if c.case_id not in unconfirmed)})
+            outcome = self._audit(payload, design)
+            payload["planned"] = [i for i in payload.get("planned", []) if i not in unconfirmed]
+            if review.get("disputes"):
+                gone = set(unconfirmed.values())
+                review["disputes"] = [d for d in review["disputes"] if (d["unit"], d["input_jcs"]) not in gone]
+        if kept:
+            payload["repair_notes"] = [
+                *payload.get("repair_notes", []),
+                f"A rehearsal found {len(kept)} input(s) the drafted cases did not cover. Each was added with the "
+                f"answer that a throwaway implementation and a blind second reading both gave: {', '.join(kept)}."]
+        self._say(payload, f"Rehearsal: {len(kept)} new case(s) confirmed by the second reading"
+                           + (f", {len(unconfirmed)} left out." if unconfirmed else "."))
+        return design, outcome
+
     # ---- the second reading -----------------------------------------------------------------------------
 
     def _second_reading(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
@@ -1759,6 +1840,7 @@ class PlannerService:
             if case is not None and case.expect_jcs == item["expect_jcs"] and case.case_id in planned \
                     and case.authority == "SPEC_DERIVED_PRE_IMPL":
                 disputed[case.case_id] = (case, item)
+        design, outcome = self._settle_by_rehearsal(payload, design, outcome, disputed)
         if not disputed:
             return design, outcome
         names = list(dict.fromkeys(case.unit for case, _ in disputed.values()))
@@ -1819,6 +1901,37 @@ class PlannerService:
             *payload.get("repair_notes", []),
             f"Repaired {len(agreed)} case(s) whose values did not follow from the contract, and each agreed on a "
             f"second reading that was not shown its expected value: {', '.join(sorted(agreed))}."]
+        return repaired, self._audit(payload, repaired)
+
+    def _settle_by_rehearsal(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                             disputed: dict[str, tuple[Any, dict[str, str]]]
+                             ) -> tuple[BuildSpec, AuditOutcome]:
+        """Where the throwaway implementation and the second reader agree against the drafted value, the drafted
+        value was miscalculated: neither saw it. The same limits as any repair apply. Takes what it settles out of
+        `disputed`; no model is asked."""
+        answers = payload.pop("rehearsal_answers", {})
+        agreeing = [{"id": i, "verdict": "MECHANICAL_CASE_ERROR", "input": json.loads(case.input_jcs),
+                     "expect": json.loads(item["other_jcs"])}
+                    for i, (case, item) in disputed.items()
+                    if i in answers and item["other_jcs"] != "null" and same_answer(answers[i], item["other_jcs"])]
+        settled: dict[str, dict[str, str]] = {}
+        for identifier, change in _case_repairs(design, disputed, [{"verdicts": agreeing}]).items():
+            if self._audit(payload, _with_cases(design, {**settled, identifier: change})).passed:
+                settled[identifier] = change
+        if not settled:
+            return design, outcome
+        repaired = _with_cases(design, settled)
+        review = payload["review"]
+        gone = {(disputed[i][0].unit, disputed[i][0].input_jcs) for i in settled}
+        review["disputes"] = [d for d in review["disputes"] if (d["unit"], d["input_jcs"]) not in gone]
+        review["checked"] += [case_mark(c.model_dump(mode="json")) for c in repaired.cases if c.case_id in settled]
+        for identifier in settled:
+            del disputed[identifier]
+        payload["repair_notes"] = [
+            *payload.get("repair_notes", []),
+            f"Corrected {len(settled)} miscalculated case(s): a throwaway implementation and a blind second reading, "
+            f"neither shown the drafted value, agreed on another: {', '.join(sorted(settled))}."]
+        self._say(payload, f"{len(settled)} disputed case(s) settled by the rehearsal and the second reading.")
         return repaired, self._audit(payload, repaired)
 
     def _checks(self, payload: dict[str, Any], design: BuildSpec) -> tuple[list[dict[str, Any]], list[str]]:
@@ -1983,8 +2096,7 @@ class PlannerService:
                        workspace_projects=workspace_projects,
                        acceptance=acceptance or [])
         design, outcome = self._draft_design(payload, payload["mode"], payload["examples"], payload["acceptance"])
-        readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
-        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
+        return self._read_and_settle(payload, design, outcome)
 
     def import_design(self, design: BuildSpec, request: str = "",
                       entry_flow: EntryFlow = "DIRECT_TO_BUILDER") -> ActionCard:
@@ -2020,8 +2132,7 @@ class PlannerService:
             return self._finish_extension(payload, *self._draft_extension_design(payload))
         design, outcome = self._draft_design(payload, payload["mode"], payload.get("examples", []),
                                              payload.get("acceptance", []))
-        readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
-        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
+        return self._read_and_settle(payload, design, outcome)
 
     def edit(self, session_id: str, design: BuildSpec) -> ActionCard:
         """Any edit voids both digests until `reaudit` runs."""

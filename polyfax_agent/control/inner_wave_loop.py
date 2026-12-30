@@ -114,6 +114,7 @@ class Synthesizer:
         self.provider, self.compiler = provider, compiler
         self.notify: Callable[[str, str], None] | None = None  # told why a call is being made again
         self.refusal = ""  # why the last body was not taken, when the host can say
+        self.label = ""  # put before the unit's name where the call is reported
 
     def _send(self, role: str, user: str, label: str, max_tokens: int = 4096) -> dict[str, Any] | None:
         def ask(text: str, ceiling: int, temperature: float = 0.0) -> dict[str, Any] | None:
@@ -166,7 +167,7 @@ class Synthesizer:
         """(code, raw reply). Code is None when the reply is unusable or an escalation."""
         role, header, details = self._compile_request(unit, failure, previous, guidance)
         self.refusal = ""
-        reply = self._call(role, header, details, unit.name)
+        reply = self._call(role, header, details, self.label + unit.name)
         if not reply or not isinstance(reply.get("body_code"), str) or not reply["body_code"].strip():
             return None, reply
         imports = reply.get("extra_std_imports") or []
