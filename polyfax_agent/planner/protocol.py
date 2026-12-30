@@ -144,7 +144,11 @@ target has more than 128. Where a unit multiplies, bound each input in "precondi
 the computation its "spec" describes fits, counting each factor (for a cross product of point coordinates, then
 multiplied by a coordinate again, |v| <= 1000000000), and record the bound in "assumptions". Never write a formula
 that can exceed 128 bits on an input the unit accepts: no body can follow it. Declare an overflow error only for a
-result that a bounded input can really push out of the wire range.
+result that a bounded input can really push out of the wire range, and never define an error by the size of an
+intermediate value: how a body computes is its own.
+ONE ANSWER. Outputs are compared exactly, so "spec" leaves no choice open. Where a result holds two or more things
+of one kind (the ends of an interval, a list of hits), say which comes first (smaller x, then smaller y). Where a
+unit returns text it formats, give the exact layout, and for JSON the order of its keys.
 SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it. A
 list that reaches a unit as JSON text cannot be written past a dozen items in a test case, so never give it a larger
 maximum than that.
