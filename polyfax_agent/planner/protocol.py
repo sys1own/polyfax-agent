@@ -138,6 +138,12 @@ Keep such length bounds small and realistic (8 or 64, not 10000). A limit on a l
 "preconditions"; give it its own error code only when the request asks for that, and then keep it at most 5 unless
 the request names the number, so a case can exceed it with 6 elements. Take structured data as records and lists,
 not as a string to parse, unless parsing text is what the request asks for.
+PRODUCTS. Multiplying makes numbers far larger than their inputs: two wire integers already give 106 bits, and no
+target has more than 128. Where a unit multiplies, bound each input in "preconditions" so that every intermediate of
+the computation its "spec" describes fits, counting each factor (for a cross product of point coordinates, then
+multiplied by a coordinate again, |v| <= 1000000000), and record the bound in "assumptions". Never write a formula
+that can exceed 128 bits on an input the unit accepts: no body can follow it. Declare an overflow error only for a
+result that a bounded input can really push out of the wire range.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -223,6 +229,10 @@ correct code.
 
 These cases are the only thing that can tell a correct body from one that is off by one: a body is also tested
 by changing one operator or one literal, and some case must then fail. So for every unit, whatever its language:
+- Use general inputs. A field that is 0 in every case hides + against -, and two fields that are always equal (x
+  and y, first and second) hide a swap of one for the other: most cases use different, non-zero values, records
+  inside lists included.
+- Where the spec has several branches of one shape (each endpoint, each side, each sign), each gets its own case.
 - Every comparison, threshold, limit or capacity in the spec or a predicate gets a boundary triple: one case
   strictly below, one exactly equal (==) and one strictly above, the outer two differing by 1 from the middle
   one. This holds between two inputs or computed quantities too (requested == available), not only against
@@ -311,6 +321,9 @@ input, then decide:
 Reply: {"verdicts": [{"id": the case id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC_AMBIGUITY",
 "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 "input" and "expect" are given only for a mechanical error.
+A case whose input does not do what the case was written to test is a mechanical error too: a missing-field error
+with every field present, an overflow that does not overflow, a "no" result for inputs that give "yes". Change its
+input so that it does what was intended (drop the field, raise the value, move the point), and keep that outcome.
 
 == MODE: ENRICH ==
 A locked test pack was too weak: code passed every case, and still passed them after small deliberate changes.
