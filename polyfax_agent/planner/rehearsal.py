@@ -1,10 +1,11 @@
 """A throwaway implementation, written before approval, that shows where the locked cases are weak.
 
-The compiler writes each unit from the contract alone: no locked case is in its prompt. The host runs that body
-against the cases, plants the faults the builder's mutation audit will plant, and searches for inputs that tell a
-faulty copy from the original. Each such input, with the original's answer, is a candidate case. The caller locks one
-only when a second reader, which sees neither the code nor that answer, gives the same one. The code is never saved
-and never reaches the builder.
+The compiler writes each unit from the contract alone: no locked case is in its prompt. What that first body answers
+is an independent reading of every drafted case. It must then agree with the cases already confirmed, mended once if
+it does not, so that nothing it proposes contradicts them. The host plants in it the faults the builder's mutation
+audit will plant and searches for inputs that tell a faulty copy from the original. Each such input, with the body's
+answer, is a candidate case. The caller locks one only when a second reader, which sees neither the code nor that
+answer, gives the same one. The code is never saved and never reaches the builder.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.inner_wave_loop import Synthesizer
 from polyfax_agent.emitters.model import Unit, Workspace, violations
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
-from polyfax_agent.overlay.wave_harness import case_passes
+from polyfax_agent.overlay.wave_harness import case_passes, describe
 from polyfax_agent.overlay.workspace import (
     Runner,
     UnitCode,
@@ -51,7 +52,7 @@ MAX_SEED_CHARS = 4000  # a case that spells out a length limit is not worth thou
 @dataclass
 class Rehearsal:
     cases: list[dict[str, str]] = field(default_factory=list)  # candidates, in the shape of a locked case
-    answers: dict[str, str] = field(default_factory=dict)  # case id -> what the throwaway body returns for it
+    answers: dict[str, str] = field(default_factory=dict)  # case id -> what the first body returns for it
     scores: dict[str, tuple[int, int, int]] = field(default_factory=dict)  # unit -> (faults, unnoticed, told apart)
     skipped: list[str] = field(default_factory=list)
 
@@ -118,10 +119,10 @@ def _answer(reply: dict[str, Any], spec: UnitDesign, unit: Unit, value: Any) -> 
         return None
 
 
-def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, name: str) -> UnitCode | None:
+def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, name: str, failure: str = "",
+           previous: str = "") -> UnitCode | None:
     """A body for `name` that is safe to run and builds, with one chance to mend a build error."""
     unit = ws.units[name]
-    failure = previous = ""
     for _ in range(2):
         code, _reply = synthesizer.compile(unit, failure=failure, previous=previous)
         if code is None:
@@ -143,13 +144,8 @@ def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, 
 def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: UnitDesign, code: UnitCode,
                 cases: list[dict[str, Any]], deadline: float, found: Rehearsal) -> None:
     unit = ws.units[spec.name]
-    agreed = []
-    for case, reply in zip(cases, runner.run_cases(ws, root, cases, timeout=10), strict=True):
-        answer = _answer(reply, spec, unit, case["input"])
-        if answer is not None:
-            found.answers[case["case_id"]] = answer
-        if case_passes(reply, case["expect"]):
-            agreed.append(case)
+    agreed = [case for case, reply in zip(cases, runner.run_cases(ws, root, cases, timeout=10), strict=True)
+              if case_passes(reply, case["expect"])]
 
     probes = [{"unit": spec.name, "input": v} for v in probe_inputs(
         ws.schema(unit.in_type), [c["input"] for c in cases], code.body, spec.preconditions)]
@@ -205,10 +201,36 @@ def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: 
                             "input_jcs": texts.pop(best), "expect_jcs": expect})
 
 
-def rehearse(design: BuildSpec, provider: Provider, *, notify: Callable[[str], None] | None = None,
-             seconds: float = SECONDS) -> Rehearsal:
-    """Candidate cases for the model-written units of an audited design. A unit that cannot be written is left as
-    it is; nothing here can refuse the design."""
+def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, spec: UnitDesign,
+                cases: list[dict[str, Any]], confirmed: frozenset[str], found: Rehearsal) -> UnitCode | None:
+    """A body for one unit that agrees with every confirmed case, or None. The first one's answers are kept: it was
+    written without having seen any case."""
+    name = spec.name
+    unit = ws.units[name]
+    code = _write(synthesizer, runner, ws, root, name)
+    for attempt in range(2):
+        if code is None:
+            return None
+        replies = runner.run_cases(ws, root, cases, timeout=10)
+        if attempt == 0:
+            for case, reply in zip(cases, replies, strict=True):
+                answer = _answer(reply, spec, unit, case["input"])
+                if answer is not None:
+                    found.answers[case["case_id"]] = answer
+        wrong = [describe(case, reply, unit=unit) for case, reply in zip(cases, replies, strict=True)
+                 if case["case_id"] in confirmed and not case_passes(reply, case["expect"])]
+        if not wrong:
+            return code
+        if attempt == 0:
+            code = _write(synthesizer, runner, ws, root, name, "\n".join(wrong[:4])[:1500], code.body)
+    write_text(root, *unit_source(ws, unit, None))
+    return None
+
+
+def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str] = frozenset(),
+             notify: Callable[[str], None] | None = None, seconds: float = SECONDS) -> Rehearsal:
+    """Candidate cases for the model-written units of an audited design, none of which contradicts a case named in
+    `confirmed`. A unit that cannot be written so is left as it is; nothing here can refuse the design."""
     found = Rehearsal()
     ws = workspace_from_design(design)
     wanted = [name for name, unit in ws.units.items() if unit.lane == "LLM_BLU_NARROW"]
@@ -232,8 +254,9 @@ def rehearse(design: BuildSpec, provider: Provider, *, notify: Callable[[str], N
                     continue
                 if notify:
                     notify(f"Rehearsal: writing a throwaway {name}.")
+                mine = [c for c in cases if c["unit"] == name]
                 try:
-                    code = _write(synthesizer, runner, ws, root, name)
+                    code = _consistent(synthesizer, runner, ws, root, specs[name], mine, confirmed, found)
                 except ProviderError:
                     code = None
                 if code is not None:

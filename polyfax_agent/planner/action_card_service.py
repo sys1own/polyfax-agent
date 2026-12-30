@@ -1652,67 +1652,81 @@ class PlannerService:
     # ---- rehearsal --------------------------------------------------------------------------------------
 
     def _read_and_settle(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome) -> ActionCard:
-        """What a freshly drafted design goes through before it is shown: rehearsal, second reading, repair."""
-        design, outcome = self._rehearse(payload, design, outcome)
+        """What a freshly drafted design goes through before it is shown: second reading, repair, rehearsal."""
         readings = self._second_reading(payload, design, outcome, _written_by_planner(design))
-        design, outcome = self._keep_confirmed(payload, design, outcome)
-        return self._settle(payload, *self._reconcile(payload, design, outcome, readings))
+        design, outcome = self._reconcile(payload, design, outcome, readings)
+        return self._settle(payload, *self._rehearse(payload, design, outcome, readings))
 
-    def _rehearse(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome
-                  ) -> tuple[BuildSpec, AuditOutcome]:
-        """Add the cases a throwaway implementation shows are missing. They stay only if the second reading
-        confirms them (`_keep_confirmed`), so without that reading there is nothing to do."""
-        payload.pop("rehearsal_added", None)
-        payload.pop("rehearsal_answers", None)
-        if not (self.rehearsal and self.review and self.provider_for is not None and outcome.passed
+    def _rehearse(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                  readings: list[tuple[list[str], dict[str, str]]]) -> tuple[BuildSpec, AuditOutcome]:
+        """Add the cases a throwaway implementation shows are missing, each only if a second reading that sees neither
+        the code nor its answer agrees. It never puts a new question to the user: a case the reading does not
+        confirm is dropped. Without a second reading there is nothing to confirm with, so nothing is done."""
+        if not (self.rehearsal and readings and self.provider_for is not None and outcome.passed
                 and design.mode == "GREENFIELD"):
             return design, outcome
+        review = payload["review"]
+
+        def confirmed_in(found: dict[str, Any], case: OracleCase) -> bool:
+            return case_mark(case.model_dump(mode="json")) in set(found.get("checked", [])) \
+                and (case.unit, case.input_jcs) not in {(d["unit"], d["input_jcs"]) for d in found.get("disputes", [])}
+
+        sure = frozenset(c.case_id for c in design.cases
+                         if c.authority != "SPEC_DERIVED_PRE_IMPL" or confirmed_in(review, c))
         try:
-            found = rehearse(design, self._provider(payload), notify=lambda text: self._say(payload, text))
+            found = rehearse(design, self._provider(payload), confirmed=sure,
+                             notify=lambda text: self._say(payload, text))
         except (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError) as exc:
             self._say(payload, f"Rehearsal skipped: {exc}")
             return design, outcome
-        payload["rehearsal_answers"] = found.answers
-        if not found.cases:
-            return design, outcome
-        grown = design.model_copy(update={"cases": (*design.cases, *(OracleCase(**c) for c in found.cases))})
-        checked = self._audit(payload, grown)
-        if not checked.passed:
-            self._say(payload, "Rehearsal cases were left out: the audit does not accept the pack with them.")
-            return design, outcome
-        payload["rehearsal_added"] = [c["case_id"] for c in found.cases]
-        return grown, checked
-
-    def _keep_confirmed(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome
-                        ) -> tuple[BuildSpec, AuditOutcome]:
-        """Drop every rehearsal case the second reading did not answer the same way. None is ever put to the user
-        as a dispute: the drafted cases already passed the audit without it."""
-        added = payload.pop("rehearsal_added", [])
-        if not added:
-            return design, outcome
-        review = payload.get("review") or {}
+        candidates = [OracleCase(**c) for c in found.cases]
+        # A drafted case the first reading left unanswered, and that the body answers differently, is asked about too.
         read = set(review.get("checked", []))
-        disputed = {(d["unit"], d["input_jcs"]) for d in review.get("disputes", [])}
-        spaced = {item["case_id"] for item in review.get("respaced", [])}
-        unconfirmed = {
-            c.case_id: (c.unit, c.input_jcs) for c in design.cases if c.case_id in added and c.case_id not in spaced
-            and (case_mark(c.model_dump(mode="json")) not in read or (c.unit, c.input_jcs) in disputed)}
-        kept = [i for i in added if i not in unconfirmed]
-        if unconfirmed:
-            design = design.model_copy(update={"cases": tuple(c for c in design.cases if c.case_id not in unconfirmed)})
-            outcome = self._audit(payload, design)
-            payload["planned"] = [i for i in payload.get("planned", []) if i not in unconfirmed]
-            if review.get("disputes"):
-                gone = set(unconfirmed.values())
-                review["disputes"] = [d for d in review["disputes"] if (d["unit"], d["input_jcs"]) not in gone]
-        if kept:
-            payload["repair_notes"] = [
-                *payload.get("repair_notes", []),
-                f"A rehearsal found {len(kept)} input(s) the drafted cases did not cover. Each was added with the "
-                f"answer that a throwaway implementation and a blind second reading both gave: {', '.join(kept)}."]
-        self._say(payload, f"Rehearsal: {len(kept)} new case(s) confirmed by the second reading"
-                           + (f", {len(unconfirmed)} left out." if unconfirmed else "."))
-        return design, outcome
+        doubted = [c for c in design.cases if c.case_id in set(payload.get("planned", []))
+                   and case_mark(c.model_dump(mode="json")) not in read and c.case_id in found.answers
+                   and not same_answer(found.answers[c.case_id], c.expect_jcs)]
+        asked = [c.model_dump(mode="json") for c in (*candidates, *doubted)]
+        if asked:
+            grown = design.model_copy(update={"cases": (*design.cases, *candidates)})
+            jobs = []
+            for start in range(0, len(asked), _REVIEW_BATCH_CASES):
+                batch = asked[start:start + _REVIEW_BATCH_CASES]
+                units = list(dict.fromkeys(c["unit"] for c in batch))
+                jobs.append(self._rereading(payload, grown, units, review_questions(grown, units, batch, {}),
+                                            readings))
+            replies = [r for r in self._fan_out(payload, jobs, tolerate=True) if isinstance(r, dict)]
+            again = review_results(grown, asked, {}, replies, payload["request"])
+            compact = {item["case_id"]: item["compact_jcs"] for item in again["respaced"]}
+            review["checked"] = [*review.get("checked", []), *again["checked"]]
+            unsettled = {(c.unit, c.input_jcs) for c in doubted}
+            review["disputes"] = [*review.get("disputes", []),
+                                  *(d for d in again["disputes"] if (d["unit"], d["input_jcs"]) in unsettled)]
+            kept = [c for c in candidates if c.case_id in compact or confirmed_in(again, c)]
+            kept = [c.model_copy(update={"expect_jcs": compact.get(c.case_id, c.expect_jcs)}) for c in kept]
+            if kept:
+                trial = design.model_copy(update={"cases": (*design.cases, *kept)})
+                checked = self._audit(payload, trial)
+                if checked.passed:
+                    design, outcome = trial, checked
+                    payload["planned"] = [*payload.get("planned", []), *(c.case_id for c in kept)]
+                    review["checked"] += [case_mark(c.model_dump(mode="json")) for c in kept]
+                    payload["repair_notes"] = [
+                        *payload.get("repair_notes", []),
+                        f"A rehearsal found {len(kept)} input(s) the drafted cases did not cover. Each was added with "
+                        "the answer that a throwaway implementation and a blind second reading both gave: "
+                        f"{', '.join(c.case_id for c in kept)}."]
+                    self._say(payload, f"Rehearsal: {len(kept)} new case(s) confirmed by the second reading"
+                                       + (f", {len(candidates) - len(kept)} left out." if len(kept) < len(candidates)
+                                          else "."))
+                else:
+                    self._say(payload, "Rehearsal cases were left out: the audit does not accept the pack with them.")
+        by_input = {(c.unit, c.input_jcs): c for c in design.cases}
+        disputed = {}
+        for item in review.get("disputes", []):
+            case = by_input.get((item["unit"], item["input_jcs"]))
+            if case is not None and case.expect_jcs == item["expect_jcs"] and case.authority == "SPEC_DERIVED_PRE_IMPL":
+                disputed[case.case_id] = (case, item)
+        return self._settle_by_rehearsal(payload, design, outcome, disputed, found.answers)
 
     # ---- the second reading -----------------------------------------------------------------------------
 
@@ -1840,9 +1854,6 @@ class PlannerService:
             if case is not None and case.expect_jcs == item["expect_jcs"] and case.case_id in planned \
                     and case.authority == "SPEC_DERIVED_PRE_IMPL":
                 disputed[case.case_id] = (case, item)
-        design, outcome = self._settle_by_rehearsal(payload, design, outcome, disputed)
-        if not disputed:
-            return design, outcome
         names = list(dict.fromkeys(case.unit for case, _ in disputed.values()))
         jobs = []
         for start in range(0, len(names), 2):
@@ -1904,12 +1915,10 @@ class PlannerService:
         return repaired, self._audit(payload, repaired)
 
     def _settle_by_rehearsal(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
-                             disputed: dict[str, tuple[Any, dict[str, str]]]
+                             disputed: dict[str, tuple[Any, dict[str, str]]], answers: dict[str, str]
                              ) -> tuple[BuildSpec, AuditOutcome]:
         """Where the throwaway implementation and the second reader agree against the drafted value, the drafted
-        value was miscalculated: neither saw it. The same limits as any repair apply. Takes what it settles out of
-        `disputed`; no model is asked."""
-        answers = payload.pop("rehearsal_answers", {})
+        value was miscalculated: neither saw it. The same limits as any repair apply; no model is asked."""
         agreeing = [{"id": i, "verdict": "MECHANICAL_CASE_ERROR", "input": json.loads(case.input_jcs),
                      "expect": json.loads(item["other_jcs"])}
                     for i, (case, item) in disputed.items()
@@ -1925,8 +1934,6 @@ class PlannerService:
         gone = {(disputed[i][0].unit, disputed[i][0].input_jcs) for i in settled}
         review["disputes"] = [d for d in review["disputes"] if (d["unit"], d["input_jcs"]) not in gone]
         review["checked"] += [case_mark(c.model_dump(mode="json")) for c in repaired.cases if c.case_id in settled]
-        for identifier in settled:
-            del disputed[identifier]
         payload["repair_notes"] = [
             *payload.get("repair_notes", []),
             f"Corrected {len(settled)} miscalculated case(s): a throwaway implementation and a blind second reading, "

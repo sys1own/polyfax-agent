@@ -100,6 +100,21 @@ def test_rehearsal_does_not_run_a_body_a_build_would_refuse(tmp_path, unsafe):
     assert found.skipped == ["meets"] and not found.cases and not found.answers
 
 
+def test_a_body_that_contradicts_a_confirmed_case_is_mended_once_or_left_out(tmp_path):
+    design = _segments()
+    confirmed = frozenset(c.case_id for c in design.cases)
+    wrong = body("return Out(hit=False)")
+    mended = ScriptedTransport(compile={"meets": [wrong, body(SEGMENTS)]})
+    found = rehearse(design, _provider(tmp_path, mended), confirmed=confirmed)
+    assert found.cases and not found.skipped
+    assert "meets-1" in user_text(mended.payloads[-1]) or "hit" in user_text(mended.payloads[-1])
+    assert json.loads(found.answers["meets-1"]) == {"ok": {"hit": False}}, "the first reading is what is kept"
+
+    stubborn = ScriptedTransport(compile={"meets": wrong})
+    found = rehearse(design, _provider(tmp_path / "again", stubborn), confirmed=confirmed)
+    assert found.skipped == ["meets"] and not found.cases and len(stubborn.payloads) == 2
+
+
 # ---- what the planner does with it ---------------------------------------------------------------------------
 
 def _candidate(number, value, expect):
@@ -126,20 +141,25 @@ def test_a_rehearsal_case_is_locked_only_when_the_second_reading_agrees(tmp_path
     assert "check_quota-r1" in " ".join(card.checks["notes"])
 
 
-def test_the_body_and_the_reader_together_correct_a_miscalculated_case(tmp_path, monkeypatch):
+def test_the_body_and_the_reader_correct_a_case_that_reconciliation_left_disputed(tmp_path, monkeypatch):
     cases = raw_cases()
     at, drafted = next((n, c) for n, c in enumerate(cases) if c["expect"].get("ok", {}).get("allowed"))
     truth = dict(drafted["expect"]["ok"])
     cases[at] = {**drafted, "expect": {"ok": {**truth, "remaining": truth["remaining"] + 1}}}
     identifier = f"check_quota-{at + 1}"
-    monkeypatch.setattr(action_card_service, "rehearse",
-                        lambda design, provider, **how: Rehearsal(answers={identifier: canonical_jcs({"ok": truth})}))
+    held = []
+
+    def throwaway(design, provider, **how):
+        held.append(how["confirmed"])
+        return Rehearsal(answers={identifier: canonical_jcs({"ok": truth})})
+
+    monkeypatch.setattr(action_card_service, "rehearse", throwaway)
     transport = Reviewer(quota_truth, planner={**planner_replies(), "CASES": {"cases": cases}})
     planner = _planner(tmp_path, transport)
     card = planner.draft(QUOTA)
     assert card.card_state == "READY_FOR_APPROVAL"
     assert not [f for f in card.checks["flags"] if f["code"] == DISPUTED]
-    assert "RECONCILE" not in [mode for mode, _ in transport.seen], "no model was asked to settle it"
+    assert identifier not in held[0] and len(held[0]) == len(cases) - 1, "the body is held to the confirmed cases only"
     fixed = next(c for c in planner.design(card.plan_session_id).cases if c.case_id == identifier)
     assert json.loads(fixed.expect_jcs) == {"ok": truth}
 
@@ -150,5 +170,5 @@ def test_a_draft_is_rehearsed_from_its_own_contract(tmp_path):
                          compile={"check_quota": body(QUOTA_PYTHON)})
     card = _planner(tmp_path, transport).draft(QUOTA)
     modes = [mode for mode, _ in transport.seen]
-    assert modes.index("COMPILE") < modes.index("REVIEW") and card.card_state == "READY_FOR_APPROVAL"
+    assert modes.index("REVIEW") < modes.index("COMPILE") and card.card_state == "READY_FOR_APPROVAL"
     assert not card.checks["flags"]
