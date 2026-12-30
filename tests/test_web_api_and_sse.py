@@ -15,7 +15,18 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
-from support import QUOTA_RUST, ScriptedTransport, body, user_text
+from support import (
+    QUOTA_RUST,
+    TAKE_BOUNDARY_CASES,
+    TAKE_RUST,
+    TAKE_TYPES,
+    TAKE_UNIT,
+    TAKE_WEAK_CASES,
+    ScriptedTransport,
+    body,
+    take_replies,
+    user_text,
+)
 from test_extension_builds import NOTE_PYTHON, add_note_replies
 from test_planner_airgap import CANARY, ESCALATE, REPORT, TYPES, escalation_replies, planner_replies
 
@@ -921,4 +932,39 @@ def test_an_escalation_inside_an_extension_is_answered_and_resumed(tmp_path):
     assert done["extension"]["lineage"]["parent_run_id"] == v1
     assert [key for mode, key in transport.seen if mode == "COMPILE"] == ["check_quota", "report", "report"]
     assert client.get(f"{runs}/audit").status_code == 200
+    studio.close()
+
+
+@needs
+def test_a_weak_new_unit_in_an_extension_is_enriched_without_touching_the_certified_core(tmp_path):
+    first, taken = planner_replies(), take_replies(TAKE_BOUNDARY_CASES)
+    delta = {"title": "quota and take", "summary": "Adds take.", "add_types": TAKE_TYPES, "add_units": [TAKE_UNIT],
+             "modify_units": [], "remove_units": [], "assumptions": []}
+    transport = WebTransport(
+        planner={"CONTRACT": first["CONTRACT"], "CASES": [first["CASES"], {"cases": TAKE_WEAK_CASES}],
+                 "EXTEND_CONTRACT": delta, "ENRICH": taken["ENRICH"]},
+        compile={"check_quota": body(QUOTA_RUST), "take": body(TAKE_RUST)})
+    studio, client = make(tmp_path, transport)
+    project = new_project(client)
+    _, v1 = build(studio, client, project)
+    card = client.post("/api/v1/plan/chat", json={"project_id": project, "message": "Add take from a count.",
+                                                  "extend_run_id": v1}).json()["card"]
+    v2 = client.post("/api/v1/runs", json=approval(project, card)).json()["run_id"]
+    studio.runs.wait(v2)
+    weak = client.get(f"/api/v1/projects/{project}/runs/{v2}").json()
+    assert weak["certificate_tag"] == 0x24, weak["message"]
+
+    answer = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={})
+    assert answer.status_code == 200, answer.text
+    enriched = answer.json()["card"]
+    assert enriched["card_state"] == "READY_FOR_APPROVAL", enriched["autospec_audit"]["findings"]
+    assert enriched["extension"]["parent_run_id"] == v1 and enriched["extension"]["pinned"] == ["check_quota"]
+    resumed = client.post("/api/v1/runs", json=approval(project, enriched, resume_run_id=v2))
+    assert resumed.status_code == 200, resumed.text
+    studio.runs.wait(v2)
+    done = client.get(f"/api/v1/projects/{project}/runs/{v2}").json()
+    assert done["verdict"] == "BUILD_CERTIFIED", done["message"]
+    assert [r["name"] for r in done["extension"]["reused_units"]] == ["check_quota"]
+    assert [key for mode, key in transport.seen if mode == "COMPILE"] == ["check_quota", "take"]
+    assert client.get(f"/api/v1/projects/{project}/runs/{v2}/audit").status_code == 200
     studio.close()
