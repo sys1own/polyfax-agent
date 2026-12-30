@@ -149,9 +149,9 @@ intermediate value: how a body computes is its own.
 ONE ANSWER. Outputs are compared exactly, so "spec" leaves no choice open. Where a result holds two or more things
 of one kind (the ends of an interval, a list of hits), say which comes first (smaller x, then smaller y). Where a
 unit returns text it formats, give the exact layout, and for JSON the order of its keys.
-SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it. A
-list that reaches a unit as JSON text cannot be written past a dozen items in a test case, so never give it a larger
-maximum than that.
+SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it (a
+length field of fixed width). Invent none otherwise, above all for a list that reaches a unit inside a string: no
+test case can write enough items to reach it.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
