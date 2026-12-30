@@ -6,7 +6,7 @@ import json
 
 import pytest
 from support import QUOTA_PYTHON, ScriptedTransport, body, case, run_build, user_text
-from test_card_trust import DISPUTED, QUOTA, Reviewer, quota_truth
+from test_card_trust import DISPUTED, QUOTA, Reviewer, err, quota_truth
 from test_planner_airgap import CORE, planner_replies, raw_cases, service
 
 from polyfax_agent.control.deepseek_provider import Provider
@@ -171,6 +171,61 @@ def test_the_card_says_where_a_body_written_from_the_contract_went_wrong(tmp_pat
     card = _planner(tmp_path, Reviewer(quota_truth, planner=planner_replies())).draft(QUOTA)
     assert "check_quota-2" in " ".join(card.checks["notes"])
     assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"], "a warning, not a decision"
+
+
+# ---- a contract a body cannot follow is reworded --------------------------------------------------------------
+
+CLEARER = CORE["spec"] + " An allowed request leaves limit - used - amount."
+BOUNDARY_WRONG = QUOTA_PYTHON.replace("total > input.limit", "total >= input.limit")
+
+
+def _reworded(tmp_path, compiled, reviewer=quota_truth, spec=CLEARER):
+    contract = {**planner_replies()["CONTRACT"], "units": [{**CORE, "language": "python"}]}
+    transport = Reviewer(reviewer, compile={"check_quota": compiled}, planner={
+        **planner_replies(), "CONTRACT": contract, "CLARIFY": {"units": [{"name": "check_quota", "spec": spec}]}})
+    planner = _planner(tmp_path, transport)
+    card = planner.draft(QUOTA)
+    return transport, card, planner.design(card.plan_session_id)
+
+
+def test_a_spec_that_a_body_could_not_follow_is_reworded_and_proven(tmp_path):
+    assert BOUNDARY_WRONG != QUOTA_PYTHON
+    transport, card, design = _reworded(tmp_path, [body(BOUNDARY_WRONG), body(BOUNDARY_WRONG), body(QUOTA_PYTHON)])
+    assert design.units[0].spec == CLEARER
+    modes = [mode for mode, _ in transport.seen]
+    at = modes.index("CLARIFY")
+    assert modes[at + 1:at + 3] == ["REVIEW", "COMPILE"], "read again blind, then written again"
+    asked = user_text(transport.payloads[at])
+    assert '"confirmed":' in asked and '"got":' in asked
+    assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"]
+    notes = " ".join(card.checks["notes"])
+    assert "Reworded the spec of check_quota" in notes and "did not give the confirmed answer" not in notes
+
+
+@pytest.mark.parametrize("why", ["still cannot follow it", "the reading now disagrees"])
+def test_a_rewording_that_settles_nothing_is_dropped(tmp_path, why):
+    if why == "still cannot follow it":
+        transport, card, design = _reworded(tmp_path, body(BOUNDARY_WRONG))
+    else:
+        def reader(unit, value):
+            moved = any("leaves limit" in user_text(p) for p in transport_seen)
+            return err("E_AMOUNT") if moved else quota_truth(unit, value)
+
+        transport_seen: list = []
+        contract = {**planner_replies()["CONTRACT"], "units": [{**CORE, "language": "python"}]}
+        transport = Reviewer(reader, compile={"check_quota": [body(BOUNDARY_WRONG), body(BOUNDARY_WRONG),
+                                                              body(QUOTA_PYTHON)]},
+                             planner={**planner_replies(), "CONTRACT": contract,
+                                      "CLARIFY": {"units": [{"name": "check_quota", "spec": CLEARER}]}})
+        transport_seen = transport.payloads
+        planner = _planner(tmp_path, transport)
+        card = planner.draft(QUOTA)
+        design = planner.design(card.plan_session_id)
+    assert design.units[0].spec == CORE["spec"]
+    assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"]
+    notes = " ".join(card.checks["notes"])
+    assert "did not give the confirmed answer" in notes and "Reworded" not in notes
+    assert [mode for mode, _ in transport.seen].count("CLARIFY") == 1
 
 
 def test_a_draft_is_rehearsed_from_its_own_contract(tmp_path):

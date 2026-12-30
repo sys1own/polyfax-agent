@@ -56,6 +56,7 @@ class Rehearsal:
     scores: dict[str, tuple[int, int, int]] = field(default_factory=dict)  # unit -> (faults, unnoticed, told apart)
     skipped: list[str] = field(default_factory=list)
     unmet: dict[str, list[str]] = field(default_factory=dict)  # unit -> confirmed cases its body still got wrong
+    got: dict[str, str] = field(default_factory=dict)  # for each of those cases, what that body returned
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -224,6 +225,8 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
             return code
         if attempt == 1:
             found.unmet[name] = [case["case_id"] for case, _ in wrong]
+            found.got.update({case["case_id"]: json.dumps(reply, separators=(",", ":"))[:300]
+                              for case, reply in wrong})
         else:
             shown = "\n".join(describe(case, reply, unit=unit) for case, reply in wrong[:4])[:1500]
             code = _write(synthesizer, runner, ws, root, name, shown, code.body)
@@ -232,12 +235,20 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
 
 
 def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str] = frozenset(),
-             notify: Callable[[str], None] | None = None, seconds: float = SECONDS) -> Rehearsal:
+             only: frozenset[str] | None = None, notify: Callable[[str], None] | None = None,
+             seconds: float = SECONDS) -> Rehearsal:
     """Candidate cases for the model-written units of an audited design, none of which contradicts a case named in
-    `confirmed`. A unit that cannot be written so is left as it is; nothing here can refuse the design."""
+    `confirmed`. A unit that cannot be written so is left as it is; nothing here can refuse the design. `only` limits
+    the rehearsal to those units and the ones they call."""
     found = Rehearsal()
     ws = workspace_from_design(design)
     wanted = [name for name, unit in ws.units.items() if unit.lane == "LLM_BLU_NARROW"]
+    if only is not None:
+        asked = set(only)
+        for name in reversed([n for wave in kahn_waves(ws) for n in wave]):
+            if name in asked:
+                asked.update(ws.units[name].callees)
+        wanted = [name for name in wanted if name in asked]
     if not wanted:
         return found
     specs = {u.name: u for u in design.units}

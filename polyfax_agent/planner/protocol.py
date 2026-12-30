@@ -213,6 +213,16 @@ drafting slip (bounds of alternative cases written as one precondition), give th
 list that is correct, and state every case and its numbers in "spec". If the request itself demands them all of the
 same input, leave that unit out.
 
+== MODE: CLARIFY ==
+A programmer who was given only this contract wrote the units listed in "UNCLEAR". For each input listed there that
+code returned "got" where the confirmed answer is "confirmed", even after being shown the difference. Find where the
+"spec" lets two answers follow and rewrite it so that exactly one does: the one "REQUEST" asks for, which is the
+confirmed one unless the request says otherwise. Reply:
+{"units": [{"name": name, "spec": "<the whole spec, complete on its own>"}]}
+Change only the unclear sentences and keep every other rule, number and error code. State the rule in general terms:
+never name a listed input as a special case. Reply {"units": []} when the spec is already exact and the code was
+simply wrong.
+
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}

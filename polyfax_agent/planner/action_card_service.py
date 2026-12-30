@@ -6,6 +6,7 @@ Approval binds to exact digests. Any edit or chat turn voids them until the five
 from __future__ import annotations
 
 import ast
+import copy
 import functools
 import json
 import os
@@ -85,7 +86,7 @@ from polyfax_agent.planner.card_checks import (
 )
 from polyfax_agent.planner.language_preflight import require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
-from polyfax_agent.planner.rehearsal import rehearse
+from polyfax_agent.planner.rehearsal import Rehearsal, rehearse
 from polyfax_agent.planner.request_parts import required_languages
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
 from polyfax_agent.schemas.blueprint import ExtensionLineage
@@ -135,7 +136,8 @@ _SOURCES = frozenset(get_args(Provenance))
 _ROLE_OF_MODE = {"CASES": "planner_cases", "ENRICH": "planner_cases", "RECONCILE": "planner_reconcile"}
 # Stages that work on one drawn design. Each opens with the same request and contract, byte for byte, and names itself
 # only afterwards, so the provider's cache carries the contract from one stage to the next.
-_ON_THE_CONTRACT = frozenset({"CASES", "REVIEW", "RECONCILE", "ENRICH"})
+_ON_THE_CONTRACT = frozenset({"CASES", "CLARIFY", "REVIEW", "RECONCILE", "ENRICH"})
+_REHEARSAL_FAILURES = (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError)
 _DELTA = ("Reply with only the new cases that fix the problems above, as few as fix every one of them, for the units "
           "in UNITS. Do not repeat an existing case. A list of data in an input holds at most 4 items.")
 _SHAPE_SYSTEM = "You correct the shape of a JSON document. You never change what it says."
@@ -764,6 +766,19 @@ def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dic
             kept.append({**case, "kind": fix["kind"], "expect_jcs": fix["expect_jcs"],
                          "authority": "HUMAN_SUPPLIED"})
     return kept
+
+
+def _confirmed_in(review: dict[str, Any], case: OracleCase) -> bool:
+    """Whether a second reading answered this case as it stands and agreed."""
+    disputed = {(d["unit"], d["input_jcs"]) for d in review.get("disputes", [])}
+    return case_mark(case.model_dump(mode="json")) in set(review.get("checked", [])) \
+        and (case.unit, case.input_jcs) not in disputed
+
+
+def _confirmed_ids(design: BuildSpec, review: dict[str, Any]) -> frozenset[str]:
+    """The cases a rehearsal body is held to: those a person supplied, and those a second reading agreed with."""
+    return frozenset(c.case_id for c in design.cases
+                     if c.authority != "SPEC_DERIVED_PRE_IMPL" or _confirmed_in(review, c))
 
 
 def _written_by_planner(design: BuildSpec, names: set[str] | None = None) -> list[str]:
@@ -1667,18 +1682,15 @@ class PlannerService:
             return design, outcome
         review = payload["review"]
 
-        def confirmed_in(found: dict[str, Any], case: OracleCase) -> bool:
-            return case_mark(case.model_dump(mode="json")) in set(found.get("checked", [])) \
-                and (case.unit, case.input_jcs) not in {(d["unit"], d["input_jcs"]) for d in found.get("disputes", [])}
-
-        sure = frozenset(c.case_id for c in design.cases
-                         if c.authority != "SPEC_DERIVED_PRE_IMPL" or confirmed_in(review, c))
         try:
-            found = rehearse(design, self._provider(payload), confirmed=sure,
+            found = rehearse(design, self._provider(payload), confirmed=_confirmed_ids(design, review),
                              notify=lambda text: self._say(payload, text))
-        except (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError) as exc:
+        except _REHEARSAL_FAILURES as exc:
             self._say(payload, f"Rehearsal skipped: {exc}")
             return design, outcome
+        if found.unmet:
+            design, outcome = self._clarify_contract(payload, design, outcome, readings, found)
+            review = payload["review"]
         # The builder writes from the same contract, so the approver is told where a body written from it went wrong.
         for unit, identifiers in found.unmet.items():
             note = (f"A rehearsal wrote {unit} from the contract alone, and it did not give the confirmed answer for "
@@ -1708,7 +1720,7 @@ class PlannerService:
             unsettled = {(c.unit, c.input_jcs) for c in doubted}
             review["disputes"] = [*review.get("disputes", []),
                                   *(d for d in again["disputes"] if (d["unit"], d["input_jcs"]) in unsettled)]
-            kept = [c for c in candidates if c.case_id in compact or confirmed_in(again, c)]
+            kept = [c for c in candidates if c.case_id in compact or _confirmed_in(again, c)]
             kept = [c.model_copy(update={"expect_jcs": compact.get(c.case_id, c.expect_jcs)}) for c in kept]
             if kept:
                 trial = design.model_copy(update={"cases": (*design.cases, *kept)})
@@ -1734,6 +1746,86 @@ class PlannerService:
             if case is not None and case.expect_jcs == item["expect_jcs"] and case.authority == "SPEC_DERIVED_PRE_IMPL":
                 disputed[case.case_id] = (case, item)
         return self._settle_by_rehearsal(payload, design, outcome, disputed, found.answers)
+
+    def _clarify_contract(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                          readings: list[tuple[list[str], dict[str, str]]], found: Rehearsal
+                          ) -> tuple[BuildSpec, AuditOutcome]:
+        """A body written from the contract could not give a confirmed answer, so have the contract reworded, once.
+
+        Only specs change. The new wording is kept only when it shows that it is clearer: the audit passes, a blind
+        re-reading of those units' cases leaves no more of them disputed than before, and a body written from it gives
+        every confirmed answer. Otherwise everything stays as it was. What is kept is folded into `found`."""
+        specs = {u.name: u.spec for u in design.units}
+        by_id = {c.case_id: c for c in design.cases}
+        unclear = [{"unit": name, "input": json.loads(by_id[i].input_jcs),
+                    "confirmed": json.loads(by_id[i].expect_jcs), "got": found.got.get(i, "")}
+                   for name, identifiers in found.unmet.items() for i in identifiers[:4]]
+        named = ", ".join(found.unmet)
+        self._say(payload, f"Rehearsal: asking for the contract of {named} to be made clearer.")
+        before = copy.deepcopy({key: payload.get(key, []) for key in ("review", "repair_notes")})
+        try:
+            reply = self._call(payload, "CLARIFY", {
+                "REQUEST": payload["request"], **self._on_contract(design), "UNCLEAR": canonical_jcs(unclear)})
+            rewritten = {specs[name]: spec.strip() for entry in reply.get("units") or [] if isinstance(entry, dict)
+                         for name, spec in [(str(entry.get("name")), entry.get("spec"))]
+                         if name in found.unmet and isinstance(spec, str) and spec.strip() not in ("", specs[name])}
+            if not rewritten:
+                return design, outcome
+            # Units that shared the old words, as one behaviour in two languages does, share the new ones.
+            trial = BuildSpec.model_validate({**design.model_dump(mode="json"), "units": [
+                {**u.model_dump(mode="json"), "spec": rewritten.get(u.spec, u.spec)} for u in design.units]})
+            changed = [u.name for u in trial.units if u.spec != specs[u.name] and not u.emitter_kind]
+            checked = self._audit(payload, trial)
+            if not checked.passed:
+                return design, outcome
+            trial, checked, disputed_before, disputed_after = self._read_again(payload, trial, checked, readings,
+                                                                               changed)
+            again = rehearse(trial, self._provider(payload), only=frozenset(changed),
+                             confirmed=_confirmed_ids(trial, payload["review"]),
+                             notify=lambda text: self._say(payload, text))
+            if disputed_after > disputed_before or set(changed) & (set(again.unmet) | set(again.skipped)):
+                payload.update(before)
+                self._say(payload, f"Rehearsal: rewording {named} did not settle it, so the contract is as it was.")
+                return design, outcome
+        except _REHEARSAL_FAILURES as exc:
+            payload.update(before)
+            self._say(payload, f"Rehearsal: the contract could not be reworded: {exc}")
+            return design, outcome
+        redone = {c.case_id for c in trial.cases if c.unit in changed}
+        found.answers = {**{i: a for i, a in found.answers.items() if i not in redone}, **again.answers}
+        found.cases = [*(c for c in found.cases if c["unit"] not in changed),
+                       *(c for c in again.cases if c["unit"] in changed)]
+        found.unmet = {name: cases for name, cases in found.unmet.items() if name not in changed}
+        note = (f"Reworded the spec of {', '.join(changed)}: a body written from the earlier wording could not give a "
+                "confirmed answer, and one written from the new wording does. Read the spec before you approve.")
+        payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+        self._say(payload, note)
+        return trial, checked
+
+    def _read_again(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                    readings: list[tuple[list[str], dict[str, str]]], units: list[str]
+                    ) -> tuple[BuildSpec, AuditOutcome, int, int]:
+        """A second reading, and a repair round, of the cases of `units`, whose specs changed. Returns the design, its
+        audit, and how many of those cases were disputed before and are now."""
+        review = payload["review"]
+        cases = [c.model_dump(mode="json") for c in design.cases
+                 if c.unit in units and c.case_id in set(payload.get("planned", []))]
+        impossible = payload.get("witnesses", {})
+        stale = {case_mark(c.model_dump(mode="json")) for c in design.cases if c.unit in units}
+        earlier = [d for d in review.get("disputes", []) if d["unit"] in units]
+        others = [d for d in review.get("disputes", []) if d["unit"] not in units]
+        jobs = [self._review_job(payload, design, names, questions, list_parts=False)
+                for names, questions in self._review_chunks(payload, design, units, cases, impossible)]
+        replies = self._fan_out(payload, jobs)  # a reading that fails leaves the new wording unproven
+        read = review_results(design, cases, impossible, replies, payload["request"])
+        review["checked"] = [*(m for m in review.get("checked", []) if m not in stale), *read["checked"]]
+        review["disputes"], review["respaced"] = read["disputes"], read.get("respaced", [])
+        fresh = [(sorted({c["unit"] for c in cases}), job[1]) for job in jobs]
+        design, outcome = self._reconcile(payload, design, outcome,
+                                          [*fresh, *(r for r in readings if not set(r[0]) & set(units))])
+        left = review["disputes"]
+        review["disputes"] = [*others, *left]
+        return design, outcome, len(earlier), len(left)
 
     # ---- the second reading -----------------------------------------------------------------------------
 
