@@ -9,15 +9,21 @@ import shutil
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
-from polyfax_agent.docs_writer.audit import audit_run
+from polyfax_agent.docs_writer.audit import BILLING_SLICE, audit_run
+from polyfax_agent.docs_writer.dossier import CONTRACT_FILES, SUMMARY
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.storage.manifest import MANIFEST_NAME, verify_manifest
 from polyfax_agent.storage.sealing import Tag, seal_file
 from polyfax_agent.storage.toolpaths import search_path
 from polyfax_agent.verify_core import leak_scanner
+
+# The sealed files that Polyfax itself writes as JSON. Workspace and baseline files are source and scanned as text.
+_JSON_DOCUMENTS = frozenset({MANIFEST_NAME, BILLING_SLICE, SUMMARY, *CONTRACT_FILES})
 
 
 class NotCertified(PolyfaxError):
@@ -42,6 +48,44 @@ def _scan(texts: dict[str, str]) -> None:
     leak_scanner.require_clean(leak_scanner.scan_files(texts))
 
 
+def _decode(text: str) -> object:
+    return json.loads(text, object_pairs_hook=list)  # an object is its (key, value) pairs, repeated keys included
+
+
+def _strings(node: object, open_jcs: bool) -> Iterator[str]:
+    """Every key and string value of a decoded document. A `*_jcs` value is JSON text, so its own strings stand
+    for it. Inside it, a key of that name is the user's data and is not opened again."""
+    pending = [(node, False)]
+    while pending:
+        node, is_jcs = pending.pop()
+        if isinstance(node, tuple):
+            key, value = node
+            pending += [(key, False), (value, open_jcs and key.endswith("_jcs"))]
+        elif isinstance(node, list):
+            pending += [(item, is_jcs) for item in node]
+        elif isinstance(node, str):
+            if is_jcs:
+                try:
+                    yield from _strings(_decode(node), open_jcs=False)
+                    continue
+                except (ValueError, RecursionError):
+                    pass  # not JSON: scan it as it stands
+            yield node
+
+
+def _scan_document(name: str, text: str) -> list[leak_scanner.Finding]:
+    """A UNC path is judged on the strings a JSON document holds, not on their escaped spelling: there the two
+    escapes `\\n\\n` look like one, and a real path has too many backslashes to match. Every other pattern runs
+    on both."""
+    raw = leak_scanner.scan_text(text, name)
+    try:
+        strings = list(_strings(_decode(text), open_jcs=True))
+    except (ValueError, RecursionError):
+        return raw
+    decoded = [replace(f, line=1) for value in strings for f in leak_scanner.scan_text(value, name)]
+    return list(dict.fromkeys([f for f in raw if f.kind != "unc_path"] + decoded))
+
+
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[bytes]:
     if not shutil.which("git", path=search_path()):
         raise PreflightError("git is required for patch export")
@@ -58,7 +102,11 @@ def export_archive(run_dir: Path, out: Path) -> dict[str, str]:
     run_dir, out = Path(run_dir), Path(out)
     _require_certified(run_dir)
     entries = {name: run_dir / name for name in (MANIFEST_NAME, *verify_manifest(run_dir)["sealed_files"])}
-    _scan({name: path.read_bytes().decode("utf-8", "replace") for name, path in entries.items()})
+    findings: list[leak_scanner.Finding] = []
+    for name, path in sorted(entries.items()):
+        text = path.read_bytes().decode("utf-8", "replace")
+        findings += _scan_document(name, text) if name in _JSON_DOCUMENTS else leak_scanner.scan_text(text, name)
+    leak_scanner.require_clean(findings)
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name in sorted(entries):
