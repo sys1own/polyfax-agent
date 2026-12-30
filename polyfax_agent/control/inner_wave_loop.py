@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
-from polyfax_agent.control.deepseek_provider import TRUNCATION_RETRY_TOKENS, Provider, estimate_tokens
+from polyfax_agent.control.deepseek_provider import (
+    RECOVERY_TEMPERATURE,
+    TRUNCATION_RETRY_TOKENS,
+    Provider,
+    estimate_tokens,
+)
 from polyfax_agent.emitters.model import Unit
 from polyfax_agent.overlay.workspace import UnitCode
 
@@ -111,12 +116,19 @@ class Synthesizer:
         self.refusal = ""  # why the last body was not taken, when the host can say
 
     def _send(self, role: str, user: str, label: str, max_tokens: int = 4096) -> dict[str, Any] | None:
-        def ask(text: str, ceiling: int) -> dict[str, Any] | None:
+        def ask(text: str, ceiling: int, temperature: float = 0.0) -> dict[str, Any] | None:
             return self.provider.call(role, self.compiler.prefix, text, label=label, max_tokens=ceiling,
-                                      prefix_digest=self.compiler.prefix_digest)
+                                      prefix_digest=self.compiler.prefix_digest, temperature=temperature)
 
         reply = ask(user, max_tokens)
-        if reply is not None or role not in _BODY_ROLES or self.provider.calls[-1].diagnostic != "TRUNCATED_JSON":
+        diagnostic = "" if reply is not None else self.provider.calls[-1].diagnostic
+        if role in _BODY_ROLES and diagnostic == "DEGENERATE_LOOP":  # more room would only loop longer
+            why = "DEGENERATE_LOOP: the reply repeated itself and was stopped; asking again at temperature 0.2"
+            log.warning("%s: %s", label, why)
+            if self.notify:
+                self.notify(label, why)
+            return ask(user, max_tokens, RECOVERY_TEMPERATURE)
+        if role not in _BODY_ROLES or diagnostic != "TRUNCATED_JSON":
             return reply
         used = self.provider.calls[-1].max_tokens
         ceiling = self.provider.governor.affordable_output(
@@ -193,10 +205,10 @@ class Synthesizer:
         """Role 4: blind to every implementation, its inputs are judged only by the host. A reply that is cut off
         or malformed keeps its complete inputs; with none, it is asked for once more, small."""
         header = f"MODE: FALSIFY\nTARGET uid={unit.uid} name={unit.name}"
-        for details, penalty in (({}, 0.0), ({"LIMITS": COMPACT_CRITIC}, 0.15)):
+        for details, temperature in (({}, 0.0), ({"LIMITS": COMPACT_CRITIC}, RECOVERY_TEMPERATURE)):
             reply = self.provider.call(
                 "role4_dual_critic", self.compiler.prefix, self.compiler.task(header, details),
-                label=f"falsify:{unit.name}", prefix_digest=self.compiler.prefix_digest, frequency_penalty=penalty)
+                label=f"falsify:{unit.name}", prefix_digest=self.compiler.prefix_digest, temperature=temperature)
             inputs = reply.get("inputs") if reply else salvage_inputs(self.provider.unparsed_reply)
             if isinstance(inputs, list) and inputs:
                 return inputs[:12]

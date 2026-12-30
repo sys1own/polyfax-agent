@@ -138,6 +138,13 @@
     renderStream();
   }
   const report = (error) => note(`${error.code || "Error"}: ${error.message}`);
+  const chatErrors = () => ((state.view && state.view.chat) || []).filter((entry) => entry.role === "error");
+  // The server writes a planning failure into the chat. A note saying it again would show the same error twice.
+  async function reportPlanning(error, before) {
+    await refresh().catch(() => {});
+    const added = chatErrors().slice(before);
+    if (!added.some((entry) => error.message.startsWith(entry.text))) report(error);
+  }
 
   // ---- projects rail -------------------------------------------------------------------------------------
 
@@ -1283,9 +1290,10 @@
     $("log-box").open = true;
     renderDeck();
     renderActiveProject();
+    const errorsBefore = chatErrors().length;
     try {
       await planned(projectUrl("/enrich-oracles"), { run_id: runId });
-    } catch (error) { report(error); }
+    } catch (error) { await reportPlanning(error, errorsBefore); }
     stopPlanTimer(Date.now() / 1000);
     state.planning = false;
     await refresh().catch(report);
@@ -1543,6 +1551,7 @@
     const grow = state.grow;
     state.planning = true;
     $("send").disabled = true;
+    let errorsBefore = 0;
     try {
       if (state.creating) await state.creating;
       if (state.projectId && !state.view) await refresh();
@@ -1558,12 +1567,13 @@
       renderDeck();
       renderActiveProject();
       if (!state.source || state.source.readyState === EventSource.CLOSED) openStream(id);
+      errorsBefore = chatErrors().length;
       const current = card();
       const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE", "REFUSED"].includes(current.card.card_state);
       renderStream();
       await planned(`/api/v1/plan/${direct ? "direct" : "chat"}`, { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null, extend_run_id: head ? head.run_id : null });
     } catch (error) {
-      report(error);
+      await reportPlanning(error, errorsBefore);
       fillComposer(text);
     } finally {
       stopPlanTimer(Date.now() / 1000);

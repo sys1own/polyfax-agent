@@ -147,7 +147,10 @@ def test_too_few_rejections_are_repaired_by_adding_not_redrawing(tmp_path, retur
 
 
 def test_the_case_and_contract_instructions_bound_lists_and_sums():
-    assert "A list in a case input holds at most 6 elements" in PLANNER_PROTOCOL
+    # Twelve, not fewer: a command line of eight coordinates is nine `argv` items.
+    assert "A list of data in a case input holds at most\n12 elements written out" in PLANNER_PROTOCOL
+    assert "An argument list is exactly as long as the command line it tests" in PLANNER_PROTOCOL
+    assert "NEVER SEARCH BY TRIAL" in PLANNER_PROTOCOL
     assert "6 to 8 high-signal cases" in PLANNER_PROTOCOL
     assert "length * largest absolute value <= 9007199254740991" in PLANNER_PROTOCOL
     assert "keep it at most 5" in PLANNER_PROTOCOL, "a count limit with an error code must be testable"

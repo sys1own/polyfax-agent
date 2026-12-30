@@ -15,9 +15,11 @@ from typing import Any, Protocol
 import httpx
 
 from polyfax_agent.control import credentials
+from polyfax_agent.control.degeneration import EXPLAINED, DegenerationGuard
 from polyfax_agent.control.json_recovery import JsonRecoveryError, decode_json_4tier
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing
 from polyfax_agent.schemas.errors import BudgetExhausted, CallCancelled, PreflightError, ProviderError
+from polyfax_agent.verify_core.leak_scanner import scan_text
 
 FLASH = "deepseek-flash"
 PRO = "deepseek-v4-pro"
@@ -32,6 +34,15 @@ PLANNER_MODEL_ENV = "POLYFAX_PLANNER_MODEL"
 CASES_MODEL_ENV = "POLYFAX_CASES_MODEL"
 # A reply cut off at its output ceiling is asked for once more, with this much room if the budget covers it.
 TRUNCATION_RETRY_TOKENS = 8192
+# The fast model at temperature 0 can fall into writing one thing over and over. DeepSeek ignores the two repetition
+# penalties, so what breaks a loop is a little temperature and, failing that, thought.
+RECOVERY_TEMPERATURE = 0.2
+CASES_RETRY_TOKENS = 4096
+# Thought comes out of the same ceiling as the reply: at 4096 a hard case spent all of it thinking and wrote nothing.
+CASES_REASONING_TOKENS = 8192
+CASES_REASONING_FLOOR = 4096
+# The provider's name for why a reply ended, plus ours for a reply the host stopped.
+LOOPED = "degenerate_loop"
 PREFIX_TOKENS = 16  # the output ceiling of a call made only to fill the prefix cache
 # A reasoning planner spends output tokens on thought before it writes, so it gets far more room. It is given
 # less when the budget left cannot reserve that much, but never less than the floor: below it the call is refused.
@@ -53,6 +64,9 @@ TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. R
                   "object and be compact: keep every unit and requirement, keep text short and case inputs small, "
                   "and give only the distinct cases "
                   "required, never a series that only steps one number.")
+RECOVERY_NOTE = ("\nThe previous reply did not finish: it ran to its limit or repeated itself and was stopped. Do not "
+                 "search by trial. Write each case once, on one line, write no long list of data out (use a $repeat "
+                 "marker), and name any error that no input can cause in \"unreachable_errors\".")
 # Every request is streamed, so the idle limit is between chunks, not for the whole reply. DeepSeek's keep-alive
 # comments reset it while a request is queued, hence the separate limit on one whole attempt.
 CONNECT_TIMEOUT_SECONDS = 15.0
@@ -111,6 +125,7 @@ class Completion:
     completion_tokens: int
     finish_reason: str = "stop"
     reasoning_tokens: int = 0  # part of completion_tokens
+    loop: str = ""  # why the host stopped the reply: a key of degeneration.EXPLAINED
 
 
 class Transport(Protocol):
@@ -142,11 +157,13 @@ class DeepSeekTransport:
 
     supports_cancel = True
     supports_progress = True
+    supports_guard = True  # a reply that loops is stopped while it streams
     supports_prefix_cache = True  # a request that ends at shared context is served back to the calls that follow
 
     def complete(self, payload: dict[str, Any], cancel_event: threading.Event | None = None,
                  progress: Callable[[str], None] | None = None,
-                 counters: dict[str, int] | None = None) -> Completion:
+                 counters: dict[str, int] | None = None,
+                 guard: Callable[[], DegenerationGuard] | None = None) -> Completion:
         """A streamed call, so a cancel closes the connection mid-generation and silence is noticed. Timeouts,
         disconnects, unreadable replies, 429 and 5xx are tried `ATTEMPTS` times; then it is a ProviderError."""
         cancel = cancel_event or threading.Event()
@@ -163,7 +180,8 @@ class DeepSeekTransport:
             try:
                 with self._client.stream("POST", "/chat/completions", json=streamed) as response:
                     if response.status_code == 200:
-                        done = _streamed_completion(response, cancel, deadline, progress, counters)
+                        done = _streamed_completion(response, cancel, deadline, progress, counters,
+                                                    guard() if guard else None)
                         if done is not None:
                             return done
                         problem = "incomplete stream" if time.monotonic() < deadline else \
@@ -190,7 +208,8 @@ def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
 
 def _streamed_completion(response: httpx.Response, cancel_event: threading.Event, deadline: float,
                          progress: Callable[[str], None] | None = None,
-                         counters: dict[str, int] | None = None) -> Completion | None:
+                         counters: dict[str, int] | None = None,
+                         guard: DegenerationGuard | None = None) -> Completion | None:
     """Assemble server-sent chunks. None when the stream ended, or ran past `deadline`, before the reply and its
     usage arrived.
 
@@ -198,6 +217,7 @@ def _streamed_completion(response: httpx.Response, cancel_event: threading.Event
     shown, and only tells the caller which of the two is under way."""
     parts: list[str] = []
     usage, finish = None, ""
+    thought_chars = 0
     for line in response.iter_lines():
         _raise_if_cancelled(cancel_event)
         if time.monotonic() > deadline:
@@ -214,6 +234,14 @@ def _streamed_completion(response: httpx.Response, cancel_event: threading.Event
             content = delta.get("content") or ""
             reasoning = delta.get("reasoning_content") or ""
             parts.append(content)
+            thought_chars += len(reasoning)
+            if guard and content and guard.feed(content):
+                # Leaving closes the connection, which stops the generation. No usage arrives after that, so the
+                # output is counted here; the caller counts the prompt.
+                text = "".join(parts)
+                thought = math.ceil(thought_chars / 3.5)
+                spent = max(len(parts), estimate_tokens(text)) + thought
+                return Completion(text, 0, 0, spent, LOOPED, thought, guard.reason)
             if counters is not None:
                 if reasoning:
                     counters["reasoning_chars"] = counters.get("reasoning_chars", 0) + len(reasoning)
@@ -242,8 +270,19 @@ class CallRecord:
     prefix_digest: str = ""
     finish_reason: str = "stop"
     max_tokens: int = 0
-    diagnostic: str = ""  # TRUNCATED_JSON: cut off at max_tokens, so it did not decode
+    diagnostic: str = ""  # TRUNCATED_JSON: cut off at max_tokens. DEGENERATE_LOOP: stopped while looping
     reasoning_tokens: int = 0
+    detail: str = ""  # for a loop, what kind and how the reply ended
+
+
+def _safe_tail(text: str) -> str:
+    """The end of a looping reply, for the log. A tail that looks like it holds a secret is not kept."""
+    tail = credentials.redact(text[-120:])
+    return "[withheld: it matched a secret or path pattern]" if scan_text(tail) else tail
+
+
+def _loop_detail(done: Completion) -> str:
+    return f"{done.loop or 'loop'}: {EXPLAINED.get(done.loop, 'the reply looped')}; ended {_safe_tail(done.text)!r}"
 
 
 class Provider:
@@ -274,12 +313,14 @@ class Provider:
             return self.cases
         return ROLE_MODEL[role]
 
-    def _complete(self, payload: dict[str, Any], label: str = "") -> Completion:
+    def _complete(self, payload: dict[str, Any], label: str = "",
+                  guard: Callable[[], DegenerationGuard] | None = None) -> Completion:
         """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
         cancel = self.cancel_event
         emit_heartbeats = self.pulse is not None or self.observer is not None
+        guarded = {"guard": guard} if guard and getattr(self.transport, "supports_guard", False) else {}
         if cancel is None and not emit_heartbeats and self.on_retry is None:
-            return self.transport.complete(payload)
+            return self.transport.complete(payload, **guarded)
         outcome: list[tuple[bool, Any]] = []
         finished = threading.Event()
         stage = ["reasoning" if payload["model"] == PRO else "writing"]
@@ -289,11 +330,11 @@ class Provider:
             try:
                 if getattr(self.transport, "supports_progress", False):
                     done = self.transport.complete(payload, cancel, progress=lambda now: stage.__setitem__(0, now),
-                                                   counters=counters)
+                                                   counters=counters, **guarded)
                 elif cancel is not None and getattr(self.transport, "supports_cancel", False):
-                    done = self.transport.complete(payload, cancel)
+                    done = self.transport.complete(payload, cancel, **guarded)
                 else:
-                    done = self.transport.complete(payload)
+                    done = self.transport.complete(payload, **guarded)
                 outcome.append((True, done))
             except BaseException as exc:  # handed to the calling thread
                 outcome.append((False, exc))
@@ -338,7 +379,8 @@ class Provider:
         return value
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
-             prefix_digest: str = "", frequency_penalty: float = 0.0, shared: str = "") -> dict[str, Any] | None:
+             prefix_digest: str = "", temperature: float = 0.0, reasoning: bool = False,
+             shared: str = "") -> dict[str, Any] | None:
         """One JSON call. Returns None when the reply does not decode (costed, no credit).
 
         `shared` is context that several calls hold in common. It goes as a message of its own, ahead of `user`:
@@ -356,6 +398,11 @@ class Provider:
             wanted = max(max_tokens, PLANNER_PRO_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, wanted)
             max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it
+        elif reasoning and model != PRO:
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = "low"
+            room = self.governor.affordable_output(role, model, estimated, max_tokens)
+            max_tokens = room if room >= CASES_REASONING_FLOOR else max_tokens  # reserve() then refuses it
         elif role == "planner_reconcile":
             payload["thinking"] = {"type": "enabled"}
             payload["reasoning_effort"] = "low"
@@ -366,30 +413,37 @@ class Provider:
             payload["reasoning_effort"] = "low"
         else:
             payload["thinking"] = {"type": "disabled"}
-            payload["temperature"] = 0.0
-            if frequency_penalty > 0.0:
-                payload["frequency_penalty"] = frequency_penalty
+            payload["temperature"] = temperature
         payload["max_tokens"] = max_tokens
         _raise_if_cancelled(self.cancel_event)
         hold = self.governor.reserve(role, model, estimated, max_tokens)
         try:
             self._observe("reserve", role=role, model=model, label=label, hold_usd=hold.usd)
             self._observe("start", role=role, model=model, label=label)
-            done = self._complete(payload, label)
+            guard = None if model == PRO else \
+                (lambda: DegenerationGuard(cases=role == "planner_cases"))
+            done = self._complete(payload, label, guard)
         except BaseException:
             self.governor.release(hold)
             self._observe("release", role=role, model=model, label=label, hold_usd=hold.usd)
             raise
-        usd = self.governor.settle(hold, done.prompt_tokens, done.cached_tokens, done.completion_tokens)
+        # A stopped stream reports no usage: the prompt is then charged as estimated, with nothing cached.
+        looped = done.finish_reason == LOOPED
+        prompt_tokens = done.prompt_tokens or (estimated if looped else 0)
+        usd = self.governor.settle(hold, prompt_tokens, done.cached_tokens, done.completion_tokens)
         try:
             value = decode_json_4tier(done.text)[0]
         except JsonRecoveryError:
             value = None
         self._unparsed = "" if value is not None else done.text
-        cut_off = value is None and done.finish_reason == "length"
-        self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
+        diagnostic = "" if value is not None else \
+            {"length": "TRUNCATED_JSON", LOOPED: "DEGENERATE_LOOP"}.get(done.finish_reason, "")
+        detail = _loop_detail(done) if looped else ""
+        if detail:
+            log.warning("%s stopped after about %d output tokens: %s", label or role, done.completion_tokens, detail)
+        self.calls.append(CallRecord(role, model, prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, value is not None, label, prefix_digest, done.finish_reason, max_tokens,
-                                     "TRUNCATED_JSON" if cut_off else "", done.reasoning_tokens))
+                                     diagnostic, done.reasoning_tokens, detail))
         self._observe("done", **asdict(self.calls[-1]))
         return value
 
@@ -437,20 +491,28 @@ class Provider:
         return self._unparsed
 
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
-                  max_tokens: int = 4096, shared: str = "") -> dict[str, Any] | None:
-        """A reply that decodes, within at most one plain retry and at most one retry at a larger ceiling.
+                  max_tokens: int = 4096, shared: str = "", salvage: Any = None, about: str = "",
+                  single: bool = True) -> dict[str, Any] | None:
+        """A reply that decodes, within a bounded number of further tries.
 
-        None when the reply still does not decode. A reply that stays cut off, or a budget that cannot cover a
-        larger one, raises TRUNCATED_JSON instead of repeating a call that must fail the same way."""
-        prompt, ceiling, reworded, raised, penalty = user, max_tokens, False, False, 0.0
+        None when a complete reply still does not decode. A reply that stays cut off or looping, or a budget that
+        cannot cover a further try, raises TRUNCATED_JSON instead of repeating a call that must fail the same way.
+        For cases drafted by the fast model, `salvage` turns the whole part of an unfinished reply into one when
+        that is enough, and `single` says the call covers one unit, which may then be given room to think."""
+        ladder = role == "planner_cases" and self.model(role) != PRO
+        prompt, ceiling, reworded, raised, temperature = user, max_tokens, False, False, 0.0
         while True:
-            value = self.call(role, system, prompt, label=label, max_tokens=ceiling, frequency_penalty=penalty,
+            value = self.call(role, system, prompt, label=label, max_tokens=ceiling, temperature=temperature,
                               shared=shared)
             if value is not None:
                 return value
-            if self.calls[-1].diagnostic == "TRUNCATED_JSON":
-                used = self.calls[-1].max_tokens
-                cut = f"TRUNCATED_JSON: the {label or role} reply was cut off at {used} output tokens"
+            diagnostic = self.calls[-1].diagnostic
+            if diagnostic and ladder:
+                return self._climb(role, system, user, label=label, max_tokens=max_tokens, shared=shared,
+                                   salvage=salvage, about=about, single=single)
+            if diagnostic:
+                used, looped = self.calls[-1].max_tokens, diagnostic == "DEGENERATE_LOOP"
+                cut = f"TRUNCATED_JSON: the {label or role} reply {self._ending(self.calls[-1])}"
                 if raised:
                     raise ProviderError(f"{cut}, even when asked to be compact; ask for fewer or smaller units")
                 prompt = user + TRUNCATED_NOTE
@@ -458,14 +520,14 @@ class Provider:
                     else TRUNCATION_RETRY_TOKENS
                 ceiling = self.governor.affordable_output(
                     role, self.model(role), estimate_tokens(system + shared + prompt) + 64, larger)
-                if ceiling <= used:
+                if ceiling <= used and not looped:
                     raise ProviderError(f"{cut}, and the {self.governor.plane} budget left cannot cover a longer "
                                         "reply; ask for fewer or smaller units")
                 raised = True
-                self._retrying(label, f"the reply was cut off at {used} output tokens; asking again for a compact one "
+                self._retrying(label, f"the reply {self._ending(self.calls[-1])}; asking again for a compact one "
                                       f"with room for {ceiling}")
                 if self.model(role) != PRO:
-                    penalty = 0.15
+                    temperature = RECOVERY_TEMPERATURE
             elif reworded or raised:
                 return None
             else:
@@ -475,6 +537,63 @@ class Provider:
                         return fixed
                 self._retrying(label, "the reply was not one complete JSON object; asking again")
                 prompt, reworded = user + UNPARSED_NOTE, True
+
+    @staticmethod
+    def _ending(record: CallRecord) -> str:
+        if record.diagnostic == "DEGENERATE_LOOP":
+            return f"was stopped after about {record.completion_tokens} output tokens " \
+                   f"({record.detail.partition('; ended')[0].partition(': ')[2]})"
+        if record.diagnostic == "TRUNCATED_JSON":
+            return f"was cut off at {record.max_tokens} output tokens"
+        return "was not one complete JSON object"
+
+    def _climb(self, role: str, system: str, user: str, *, label: str, max_tokens: int, shared: str,
+               salvage: Any, about: str, single: bool) -> dict[str, Any]:
+        """What follows a case reply that ran to its ceiling or looped: keep what arrived whole if that is enough,
+        then try once with a little temperature, then, for one unit, once with thought."""
+        name = f"{label or role}{f' for {about}' if about else ''}"
+        tried = [f"the first try {self._ending(self.calls[-1])}"]
+
+        def kept() -> dict[str, Any] | None:
+            enough = salvage(self._unparsed) if salvage else None
+            if enough is not None:
+                self._retrying(label, f"{tried[-1]}; the {len(enough['cases'])} complete case(s) that arrived are "
+                                      "enough, so nothing more is bought")
+            return enough
+
+        enough = kept()
+        if enough is not None:
+            return enough
+        self._retrying(label, f"{tried[-1]}; asking again at temperature {RECOVERY_TEMPERATURE}")
+        value = self.call(role, system, user + RECOVERY_NOTE, label=label, shared=shared,
+                          max_tokens=max(max_tokens, CASES_RETRY_TOKENS), temperature=RECOVERY_TEMPERATURE)
+        if value is not None:
+            return value
+        tried.append(f"the retry at temperature {RECOVERY_TEMPERATURE} {self._ending(self.calls[-1])}")
+        enough = kept()
+        if enough is not None:
+            return enough
+        if single:
+            prompt = user + RECOVERY_NOTE
+            room = self.governor.affordable_output(role, self.model(role), estimate_tokens(system + shared + prompt)
+                                                   + 64, CASES_REASONING_TOKENS)
+            if room < CASES_REASONING_FLOOR:
+                tried.append(f"the {self.governor.plane} budget left cannot cover a try with reasoning")
+            else:
+                self._retrying(label, f"{tried[-1]}; asking once more for this unit alone, with reasoning")
+                value = self.call(role, system, prompt, label=label, shared=shared, max_tokens=room, reasoning=True)
+                if value is not None:
+                    return value
+                tried.append(f"the try with reasoning {self._ending(self.calls[-1])}")
+                enough = kept()
+                if enough is not None:
+                    return enough
+            partial = salvage.partial() if salvage else None
+            if partial is not None:  # the audit names what is still missing, which beats losing the whole draft
+                self._retrying(label, f"{tried[-1]}; keeping the {len(partial['cases'])} complete case(s) that arrived")
+                return partial
+        raise ProviderError(f"TRUNCATED_JSON: {name} gave no usable reply: {'; '.join(tried)}. Ask for fewer or "
+                            "smaller units, or try again")
 
     def _retrying(self, label: str, reason: str) -> None:
         log.warning("%s retry: %s", label, reason)

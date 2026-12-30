@@ -215,6 +215,35 @@ def unraised_request(errors: set[tuple[str, str]]) -> str:
         "returns it." for unit, code in sorted(errors))
 
 
+def unreachable_reports(design: BuildSpec, batch: list[str], reply: dict[str, Any]) -> dict[str, str]:
+    """{"unit/E_CODE": reason} for each declared error that the case writer says no input of `batch` can cause.
+
+    A report naming a unit that was not asked, or a code its signature does not declare, is ignored."""
+    named = reply.get("unreachable_errors")
+    if not isinstance(named, list):
+        return {}
+    declared = {u.name: set(_errors(u)) for u in design.units if u.name in batch}
+    only = batch[0] if len(batch) == 1 else ""
+    found: dict[str, str] = {}
+    for item in named:
+        entry = item if isinstance(item, dict) else {"error": item}
+        unit, code = str(entry.get("unit") or only), str(entry.get("error", ""))
+        if code in declared.get(unit, ()):
+            found[f"{unit}/{code}"] = " ".join(str(entry.get("reason", "")).split())[:240]
+    return found
+
+
+def unreachable_request(errors: set[tuple[str, str]], reasons: dict[str, str]) -> str:
+    """What the contract drafter is told when the case writer reports a declared error that cannot be caused."""
+    return "\n".join(
+        f"unit {unit}: the case writer reports that no input can return {code}"
+        + (f" ({reasons[f'{unit}/{code}']})" if reasons.get(f"{unit}/{code}") else "")
+        + f". Check this against the spec and the preconditions. If it is right, remove {code} from the signature and "
+        "the spec, or change the bound so that an input of the declared types can cause it (a test list may hold up "
+        f"to 70000 items); a code the request itself names must stay and become reachable. If it is wrong, state in "
+        f"the spec exactly which input returns {code}." for unit, code in sorted(errors))
+
+
 def with_removals_stated(design: BuildSpec, asked: set[tuple[str, str]]) -> BuildSpec:
     """An error taken out of a contract changes what the program does, so it is listed for the approver."""
     listed = {a.statement for a in design.assumptions}

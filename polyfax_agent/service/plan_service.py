@@ -121,7 +121,9 @@ class PlanService:
                     f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
                     f"cached, {record['completion_tokens']} completion tokens "
                     f"({record['reasoning_tokens']} reasoning), {record['usd']:.6f} USD")
-            if record.get("diagnostic"):
+            if record.get("diagnostic") == "DEGENERATE_LOOP":
+                text += f". DEGENERATE_LOOP: stopped early, {record['detail'].partition('; ended')[0]}"
+            elif record.get("diagnostic"):
                 text += f". {record['diagnostic']}: cut off at the {record['max_tokens']} token output ceiling"
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})
             if phase == "done":
@@ -363,7 +365,7 @@ class PlanService:
                 self._publish_budget(project_id, session_id or "plan")
                 self.broker.publish(project_id, session_id or "plan", "plan_failed",
                                     {"text": f"Planning stopped: {exc}"[:600]})
-                self._say(project_id, "error", session_id or "", {"text": str(exc)[:600]})
+                self._say(project_id, "error", session_id or "", {"text": str(exc)[:900]})
                 raise
             view = self.view(project_id, card)
             self.store.update(project_id, session_id=card.plan_session_id)
@@ -556,7 +558,7 @@ class PlanService:
                 card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors)
             except Exception as exc:
                 self.broker.publish(project_id, session, "plan_failed", {"text": f"Enrichment stopped: {exc}"[:600]})
-                self._say(project_id, "error", session, {"text": str(exc)[:600]})
+                self._say(project_id, "error", session, {"text": str(exc)[:900]})
                 raise
             added = sum(preview.get("added", 0) for preview in card.oracle_preview.values())
             result = self.view(project_id, card)

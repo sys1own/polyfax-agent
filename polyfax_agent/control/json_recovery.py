@@ -82,3 +82,24 @@ def decode_json_4tier(text: str) -> tuple[dict[str, Any], int]:
             return value, tier
         problem = ValueError("top level is not an object")
     raise JsonRecoveryError(f"unrecoverable JSON: {problem}")
+
+
+def salvage_items(text: str, key: str) -> list[dict[str, Any]]:
+    """The complete objects at the start of the list under `key` in a reply that never finished. Reading stops at the
+    first one that is not whole, so nothing is guessed or closed for the writer."""
+    found = re.search(rf'"{re.escape(key)}"\s*:\s*\[', text)
+    if not found:
+        return []
+    decoder = json.JSONDecoder(parse_constant=_no_constants)
+    items: list[dict[str, Any]] = []
+    at = found.end()
+    while True:
+        while at < len(text) and text[at] in " \t\r\n,":
+            at += 1
+        try:
+            value, at = decoder.raw_decode(text, at)
+        except ValueError:
+            return items
+        if not isinstance(value, dict):
+            return items
+        items.append(value)

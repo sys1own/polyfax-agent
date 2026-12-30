@@ -6,6 +6,7 @@ Approval binds to exact digests. Any edit or chat turn voids them until the five
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import os
 import re
@@ -53,6 +54,7 @@ from polyfax_agent.control.deepseek_provider import (
 from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
+from polyfax_agent.control.json_recovery import salvage_items
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.governance.lineage import ParentRun, load_parent
 from polyfax_agent.planner import workspace_context as context
@@ -72,6 +74,8 @@ from polyfax_agent.planner.card_checks import (
     short_of_cases,
     unraised_errors,
     unraised_request,
+    unreachable_reports,
+    unreachable_request,
     with_constants_stated,
     with_rejections_stated,
     with_removals_stated,
@@ -110,6 +114,9 @@ _UNAPPROVED = "0" * 64
 # Independent second readings are batched in small chunks sharing the byte-identical REQUEST+DESIGN prefix,
 # keeping every REVIEW call well inside the planner input cap while preserving provider KV-cache reuse.
 _REVIEW_BATCH_CASES = 10
+CASE_TOKENS = 4096
+DELTA_CASE_TOKENS = 2048  # a repair is a few cases of one unit
+SALVAGE_PER_UNIT = 12  # the most the case writer is asked for; past it a reply that looped adds only copies
 _LANGUAGE_ALIASES = {"c++": "cpp20", "c++20": "cpp20", "cpp": "cpp20", "py": "python", "python3": "python",
                      "golang": "go", "ts": "typescript", "js": "javascript", "node": "javascript", "rs": "rust"}
 _CATEGORIES = frozenset(get_args(AssumptionDesign.model_fields["category"].annotation))
@@ -118,8 +125,8 @@ _ROLE_OF_MODE = {"CASES": "planner_cases", "ENRICH": "planner_cases", "RECONCILE
 # Stages that work on one drawn design. Each opens with the same request and contract, byte for byte, and names itself
 # only afterwards, so the provider's cache carries the contract from one stage to the next.
 _ON_THE_CONTRACT = frozenset({"CASES", "REVIEW", "RECONCILE", "ENRICH"})
-_DELTA = ("Reply with only the one or two new cases that fix the problems above, for the units in UNITS. Do not repeat "
-          "an existing case. A list in an input holds at most 4 items.")
+_DELTA = ("Reply with only the new cases that fix the problems above, as few as fix every one of them, for the units "
+          "in UNITS. Do not repeat an existing case. A list of data in an input holds at most 4 items.")
 _SHAPE_SYSTEM = "You correct the shape of a JSON document. You never change what it says."
 _PRE_CASE_CONTRACT_CODES = frozenset({
     "WIRE_RANGE_OVERFLOW_UNHANDLED", "UNBOUND_SPEC_PREDICATE", "TAUTOLOGICAL_ASSERTION",
@@ -302,6 +309,21 @@ def _inline_aliases(types: Any) -> Any:
             for name, fields in types.items() if name not in aliases}
 
 
+def _declare_forwarded(units: list[dict[str, Any]]) -> None:
+    """Generated glue hands its callee's errors straight on, so it declares them whether the planner did or not."""
+    named = {u.get("name"): u for u in units}
+    for unit in units:
+        callees = unit.get("callees") or []
+        if unit.get("emitter_kind") != "FFI_PYO3_CBINDGEN_GLUE" or len(callees) != 1 \
+                or not isinstance(unit.get("signature"), str):
+            continue
+        head, _, own = unit["signature"].partition("!")
+        theirs = str((named.get(callees[0]) or {}).get("signature") or "").partition("!")[2]
+        codes = dict.fromkeys(c.strip() for c in f"{own}|{theirs}".split("|") if c.strip())
+        if codes:
+            unit["signature"] = f"{head.rstrip()} ! {'|'.join(codes)}"
+
+
 def design_from_reply(reply: dict[str, Any], mode: str, request_title: str) -> BuildSpec:
     """Normalise a planner reply into the closed design schema. Unknown keys are dropped, types enforced."""
     try:
@@ -336,6 +358,7 @@ def _design_from(reply: dict[str, Any], mode: str, request_title: str) -> BuildS
                 unit[key], notes = checkable(str(unit.get("name")), unit[key], success)
                 unchecked += notes
         units.append(unit)
+    _declare_forwarded(units)
     wires = []
     for raw in reply.get("wire_contracts") or []:
         wire = _source(pick(raw, ("contract_id", "producer_lang", "consumer_lang", "source")))
@@ -462,6 +485,33 @@ def add_cases(kept: list[dict[str, Any]], more: list[dict[str, Any]],
     return kept + added
 
 
+class _Salvage:
+    """The whole cases of case replies that never finished, held for the units of one call.
+
+    Only complete, well-formed cases are kept, each input once. Calling it with such a reply returns a stand-in reply
+    when what has arrived passes `enough`, so nothing further has to be bought."""
+
+    def __init__(self, batch: list[str], enough: Callable[[list[dict[str, Any]]], bool]):
+        self.batch, self.enough = set(batch), enough
+        self.cases: list[dict[str, Any]] = []
+        self._seen: set[tuple[str, str]] = set()
+
+    def __call__(self, text: str) -> dict[str, Any] | None:
+        for raw in salvage_items(text, "cases"):
+            unit = raw.get("unit")
+            if not isinstance(unit, str) or unit not in self.batch \
+                    or sum(c["unit"] == unit for c in self.cases) >= SALVAGE_PER_UNIT:
+                continue
+            usable = cases_from_reply({"cases": [raw]}, {unit})
+            if usable and (key := _case_key(usable[0])) not in self._seen:
+                self._seen.add(key)
+                self.cases.append(raw)
+        return self.partial() if self.cases and self.enough(self.cases) else None
+
+    def partial(self) -> dict[str, Any] | None:
+        return {"cases": list(self.cases)} if self.cases else None
+
+
 def _listed(cases: list[dict[str, Any]], names: list[str]) -> str:
     return "\n".join(f"{c['unit']} {c['kind']} input={c['input_jcs']} expect={c['expect_jcs']}"
                      for c in cases if c["unit"] in names)
@@ -471,7 +521,8 @@ def _listed(cases: list[dict[str, Any]], names: list[str]) -> str:
 _SURVIVOR_HINTS = {
     "BOUNDARY_RELATIONAL": "a comparison could change between strict and inclusive: exact equality is untested",
     "RELATIONAL": "a comparison could be reversed",
-    "ARITHMETIC_SIGN": "an arithmetic step could change",
+    "ARITHMETIC_SIGN": "an arithmetic step could change: zero hides it, so give every input number a value other "
+                       "than 0 in some case, records inside lists included",
     "BOOLEAN_NEGATION": "a condition could change between and, or",
     "RETURN_VALUE": "a returned value could change: a zero, one or limit result is never asserted",
     "CONTRACT_GUARD_DROP": "a guard could be switched off: nothing exercises what it catches",
@@ -899,6 +950,8 @@ class PlannerService:
         design: BuildSpec | None = None
         outcome: AuditOutcome | None = None
         contract_notes = case_notes = previous = ""
+        routed: set[tuple[str, str]] = set()
+        payload["unreachable"] = {}
         drawn: list[dict] = []  # the cases written for this extension
         thin: list[str] = []
         payload["pruned_notes"] = []
@@ -968,14 +1021,14 @@ class PlannerService:
                 return BuildSpec.model_validate({**contract.model_dump(mode="json"),
                                                  "cases": _corrected(payload.get("corrections", []), cases)})
 
-            design = assembled(drawn)
+            design = with_removals_stated(assembled(drawn), routed)
             outcome = self._audit(payload, design)
             if not outcome.passed and not outcome.infeasible:
                 pruned, notes = _prune_invalid_extra_cases(design, outcome, kept, drawn)
                 if notes:
                     drawn = pruned
                     payload["pruned_notes"] += notes
-                    design = assembled(drawn)
+                    design = with_removals_stated(assembled(drawn), routed)
                     outcome = self._audit(payload, design)
             if outcome.passed or outcome.infeasible or last:
                 break
@@ -988,6 +1041,10 @@ class PlannerService:
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
             thin = short_of_cases(design, outcome.findings)
+            reported = {(n, code) for n, code in self._reported(payload, outcome) if n in targets} - routed
+            if reported:
+                routed |= reported
+                contract_notes = f"{contract_notes}\n{unreachable_request(reported, payload['unreachable'])}".strip()
             for name in without_rejection(design, [(f.code, f.message) for f in outcome.findings]):
                 if name in targets:
                     contract_notes = f"{contract_notes}\n{rejection_request(name)}".strip()
@@ -1036,7 +1093,7 @@ class PlannerService:
                                      label="plan:review:prefix")
 
     def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str],
-              stop: threading.Event | None = None) -> dict[str, Any]:
+              stop: threading.Event | None = None, **how: Any) -> dict[str, Any]:
         if self.provider_for is None:
             raise PreflightError("planning from prose needs a model provider")
         provider: Provider = self._provider(payload)
@@ -1049,7 +1106,7 @@ class PlannerService:
         role = _ROLE_OF_MODE.get(mode, "planner")
         shared = prefix + head if head else ""
         reply = provider.call_json(role, PLANNER_PROTOCOL, task if head else prefix + task, shared=shared,
-                                   label=f"plan:{mode.lower()}")
+                                   label=f"plan:{mode.lower()}", **how)
         if reply is None:
             raise ProviderError("the planner did not return JSON")
         return reply
@@ -1063,14 +1120,14 @@ class PlannerService:
         provider.on_retry = lambda label, reason: self._say(payload, f"{label} retry: {reason}")
         return provider
 
-    def _width(self, payload: dict[str, Any], jobs: list[tuple[str, dict[str, str]]]) -> int:
+    def _width(self, payload: dict[str, Any], jobs: list[tuple]) -> int:
         """How many of these calls may run at once. Each reserves its worst case before it is sent, so no more
         than the day's allowance covers together: otherwise they go one at a time, as each is settled."""
         if len(jobs) < 2 or self.provider_for is None:
             return 1
         governor = self.provider_for(payload["session_id"]).governor
         prompt = max(estimate_tokens(PLANNER_PROTOCOL + self._prefix(payload) + "".join(sections.values()))
-                     for _, sections in jobs)
+                     for _, sections, *_ in jobs)
         role = _ROLE_OF_MODE.get(jobs[0][0], "planner")
         if role == "planner_reconcile":
             model, ceiling = ROLE_MODEL[role], RECONCILE_TOKENS
@@ -1081,15 +1138,16 @@ class PlannerService:
         fits = int(governor.available("planner") / worst) if worst else MAX_PARALLEL_CALLS
         return max(1, min(MAX_PARALLEL_CALLS, len(jobs), fits))
 
-    def _fan_out(self, payload: dict[str, Any], jobs: list[tuple[str, dict[str, str]]],
+    def _fan_out(self, payload: dict[str, Any], jobs: list[tuple],
                  tolerate: bool = False) -> list[Any]:
         """Independent calls, replies in the order of `jobs`. With `tolerate`, a call that fails leaves its error
         in its place instead of losing the replies already paid for."""
         stop = threading.Event()
 
-        def one(job: tuple[str, dict[str, str]]) -> Any:
+        def one(job: tuple) -> Any:
+            mode, sections, *how = job
             try:
-                return self._call(payload, *job, stop=stop)
+                return self._call(payload, mode, sections, stop=stop, **(how[0] if how else {}))
             except (ProviderError, BudgetExhausted, PreflightError) as exc:
                 if not tolerate:
                     raise
@@ -1100,7 +1158,7 @@ class PlannerService:
         # The batches share a long prefix that did not exist until now. Sent together they would all miss the
         # provider's cache, so the first goes alone and the rest reuse what it wrote.
         if len(jobs) > 1:
-            self._warm(payload, *jobs[0])
+            self._warm(payload, *jobs[0][:2])
             first = one(jobs[0])
             rest = jobs[1:]
             width = self._width(payload, rest)
@@ -1145,30 +1203,58 @@ class PlannerService:
             self._say(payload, note)
             payload["pruned_notes"] = [*payload.get("pruned_notes", []), note]
 
+    def _enough(self, payload: dict[str, Any], design: BuildSpec, existing: list[dict[str, Any]], names: list[str],
+                found: list[dict[str, Any]]) -> bool:
+        """Whether these cases, with the ones already held, leave the audit nothing to ask about `names`."""
+        drawn = cases_from_reply({"cases": found}, set(names))
+        try:
+            trial = BuildSpec.model_validate({**design.model_dump(mode="json"),
+                                              "cases": add_cases(existing, drawn)})
+        except ValidationError:
+            return False
+        findings = self._audit(payload, trial).findings
+        labels = tuple(label for n in names for label in (f"{n}:", f"{n}/", f"unit {n} "))
+        # A design the earlier stages refuse never reaches the case checks, so their silence would prove nothing.
+        return not any(f.stage == 1 or (f.stage == 4 and f.message.startswith(labels)) for f in findings)
+
     def _cases(self, payload: dict[str, Any], design: BuildSpec, names: list[str], notes: str,
                existing: list[dict[str, Any]] | None = None, *, delta: bool = False) -> list[dict]:
-        batches = [names[start:start + 2] for start in range(0, len(names), 2)]
+        # A repair goes one unit to a call: each reply is small, and a unit that fails takes no other down with it.
+        size = 1 if delta else 2
+        batches = [names[start:start + size] for start in range(0, len(names), size)]
 
-        def job_for(batch: list[str]) -> tuple[str, dict[str, str]]:
+        def job_for(batch: list[str]) -> tuple[str, dict[str, str], dict[str, Any]]:
+            def enough(found: list[dict[str, Any]]) -> bool:
+                return self._enough(payload, design, existing or [], batch, found)
+
             return ("CASES", {
                 "REQUEST": payload["request"], **self._on_contract(design),
                 "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing or [], batch),
                 "PROBLEMS WITH THE PREVIOUS CASES": notes, "DELTA": _DELTA if delta else "",
-            })
+            }, {"max_tokens": DELTA_CASE_TOKENS if delta else CASE_TOKENS, "about": ", ".join(batch),
+                "single": len(batch) == 1, "salvage": _Salvage(batch, enough)})
 
-        try:
-            replies = self._fan_out(payload, [job_for(batch) for batch in batches])
-        except ProviderError as exc:
-            if "TRUNCATED_JSON" not in str(exc) or all(len(b) == 1 for b in batches):
-                raise
-            # Split multi-unit batches down to 1 unit per call so each JSON reply stays compact.
+        done: list[tuple[list[str], dict[str, Any]]] = []
+        alone: list[list[str]] = []
+        replies = self._fan_out(payload, [job_for(batch) for batch in batches], tolerate=True)
+        for batch, reply in zip(batches, replies, strict=True):
+            if not isinstance(reply, Exception):
+                done.append((batch, reply))
+            elif len(batch) > 1 and "TRUNCATED_JSON" in str(reply):
+                alone += [[n] for n in batch]  # the replies of the other calls are kept
+            else:
+                raise reply
+        if alone:
             self._say(payload, "plan:cases retry: a reply was cut off; drawing one unit per call.")
-            batches = [[n] for n in names]
-            replies = self._fan_out(payload, [job_for(batch) for batch in batches])
+            done += zip(alone, self._fan_out(payload, [job_for(batch) for batch in alone]), strict=True)
         cases: list[dict[str, Any]] = []
         refused: list[str] = []
-        for batch, reply in zip(batches, replies, strict=True):
+        for batch, reply in done:
             cases += cases_from_reply(reply, set(batch), len(cases), refused)
+            reports = unreachable_reports(design, batch, reply)
+            if reports:
+                payload["unreachable"] = {**payload.get("unreachable", {}), **reports}
+                self._say(payload, f"The case writer reports no input can cause: {', '.join(sorted(reports))}.")
         self._leave_out(payload, refused)
         return cases
 
@@ -1246,7 +1332,10 @@ class PlannerService:
         stuck: set[tuple[str, str, str]] = set()  # and at the one before it too, though cases were asked for
         unraised: set[tuple[str, str]] = set()  # declared errors no case returned at the last audit
         removable: set[tuple[str, str]] = set()  # and that the contract drafter has been asked about
+        routed: set[tuple[str, str]] = set()  # reported unreachable by the case writer, and sent to the contract
+        extended = False
         payload["pruned_notes"] = []
+        payload["unreachable"] = {}
         rejected = ""  # a reply that never became a design: what there is to correct
         mended = False
         round_number, spare = 0, MAX_SHAPE_REPAIRS
@@ -1378,6 +1467,15 @@ class PlannerService:
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
             thin = short_of_cases(design, outcome.findings)
+            # Reported by the case writer and confirmed open by the audit: the contract drafter hears it at once.
+            reported = self._reported(payload, outcome) - routed if mode == "GREENFIELD" else set()
+            if reported:
+                routed |= reported
+                removable |= reported
+                persisting = persisting - reported
+                contract_notes = f"{contract_notes}\n{unreachable_request(reported, payload['unreachable'])}".strip()
+                if round_number == MAX_DRAFT_ROUNDS and not extended:  # the change still needs a round to be drawn
+                    extended, round_number = True, round_number - 1
             if mode == "GREENFIELD" and persisting:  # drawing the cases again did not do it: the contract may be why
                 removable |= persisting
                 contract_notes = f"{contract_notes}\n{unraised_request(persisting)}".strip()
@@ -1395,7 +1493,9 @@ class PlannerService:
             return disputed
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
-        return self._state_constants(payload, mode, design, outcome or audit(design, request, drafted=True), stuck)
+        design, outcome = self._state_constants(payload, mode, design,
+                                                outcome or audit(design, request, drafted=True), stuck)
+        return self._top_up(payload, mode, design, outcome)
 
     @staticmethod
     def _before_cases(design: BuildSpec, request: str, early: AuditOutcome, *, include_parts: bool,
@@ -1424,6 +1524,38 @@ class PlannerService:
                     lines.append(f"{wire.contract_id} differs at: {'; '.join(differs)[:600]}")
         unmet = contract_problems(readable, request) if include_parts and design.mode == "GREENFIELD" else []
         return "\n".join(lines), [(drafted(key), drafted(message)) for key, message in unmet]
+
+    @staticmethod
+    def _reported(payload: dict[str, Any], outcome: AuditOutcome) -> set[tuple[str, str]]:
+        """(unit, code) the case writer reported unreachable and for which the audit still has no case."""
+        said = {tuple(key.split("/", 1)) for key in payload.get("unreachable", {})}
+        return said & unraised_errors([(f.code, f.message) for f in outcome.findings])
+
+    def _top_up(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome
+                ) -> tuple[BuildSpec, AuditOutcome]:
+        """When the rounds are used up and all that is left is coverage, one more call to the case writer for each
+        short unit. No case is altered, the contract stands, and a new case is taken only if the audit accepts it."""
+        units = short_of_cases(design, outcome.findings)
+        if mode != "GREENFIELD" or outcome.infeasible or not units \
+                or not all(is_case_shortfall(f.code, f.message) for f in outcome.findings):
+            return design, outcome
+        data = design.model_dump(mode="json")
+        existing = data["cases"]
+        notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings)[:4000]
+        self._say(payload, f"Only coverage is missing; drafting further case(s) for {', '.join(units)}.")
+        try:
+            drawn = self._cases(payload, design, units, notes, existing, delta=True)
+        except (ProviderError, BudgetExhausted, PreflightError):
+            return design, outcome  # the card offers the same step later
+        kept = list(existing)
+        for case in add_cases(existing, _corrected(payload.get("corrections", []), drawn),
+                              payload.get("retired_ids", []))[len(existing):]:
+            trial = BuildSpec.model_validate({**data, "cases": [*kept, case]})
+            label = f"{case['unit']}/{case['case_id']}:"
+            if not any(f.message.startswith(label) for f in self._audit(payload, trial).findings):
+                kept.append(case)
+        topped = BuildSpec.model_validate({**data, "cases": kept})
+        return topped, self._audit(payload, topped)
 
     def _state_constants(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome,
                          stuck: set[tuple[str, str, str]]) -> tuple[BuildSpec, AuditOutcome]:
@@ -2136,16 +2268,25 @@ class PlannerService:
         enriched, outcome = design, self._audit(payload, design)
         payload.update(entry_flow="ORACLE_ENRICHMENT", parent=blueprint_digest, enriches_run=run_id,
                        added_case_ids=[])
+        lost: dict[str, str] = {}  # a unit no case could be drafted for does not cost the others theirs
         for _ in range(MAX_DRAFT_ROUNDS):
             replies: list[dict[str, Any]] = []
-            for start in range(0, len(targets), 2):
-                batch = targets[start:start + 2]
-                reply = self._call(payload, "ENRICH", {
-                    "REQUEST": payload["request"], **self._on_contract(design),
-                    "UNITS": ", ".join(batch), "EXISTING CASES": _listed(cases, batch),
-                    "SURVIVING CHANGES": "\n".join(f"{n}:\n{survivor_summary(survivors[n])}"
-                                                   for n in batch if n in survivors),
-                    "PROBLEMS TO FIX": notes})
+            for batch in ([name] for name in targets if name not in lost):
+                # Whole cases out of a reply that never finished count, if one of them is new and fits the contract.
+                salvage = _Salvage(batch, functools.partial(self._adds, data, list(cases), payload["request"]))
+                try:
+                    reply = self._call(payload, "ENRICH", {
+                        "REQUEST": payload["request"], **self._on_contract(design),
+                        "UNITS": ", ".join(batch), "EXISTING CASES": _listed(cases, batch),
+                        "SURVIVING CHANGES": "\n".join(f"{n}:\n{survivor_summary(survivors[n])}"
+                                                       for n in batch if n in survivors),
+                        "PROBLEMS TO FIX": notes}, about=batch[0], salvage=salvage)
+                except ProviderError as exc:
+                    if not str(exc).startswith("TRUNCATED_JSON"):
+                        raise
+                    lost[batch[0]] = str(exc)
+                    self._say(payload, f"No case could be drafted for {batch[0]}; going on without it.")
+                    continue
                 refused: list[str] = []
                 replies += cases_from_reply(reply, set(batch), len(replies), refused)
                 self._leave_out(payload, refused)
@@ -2160,12 +2301,19 @@ class PlannerService:
             notes = "\n".join([*rejected, *(f"{f.code}: {f.message}" for f in outcome.findings),
                                *(f"unit {n} has no new case yet" for n in weak if n not in added)])[:4000]
         added = {c["unit"] for c in cases[len(existing):]}
+        if lost and not added:  # nothing to show for it, so say why
+            raise ProviderError(next(iter(lost.values())))
         payload["added_case_ids"] = [c["case_id"] for c in cases[len(existing):]]
         for name in weak:
             if name not in added:
                 outcome.fail(4, "ENRICHMENT_EMPTY", f"unit {name}: the planner added no usable case")
         readings = self._second_reading(payload, enriched, outcome, payload["added_case_ids"])
         return self._settle(payload, *self._reconcile(payload, enriched, outcome, readings))
+
+    def _adds(self, data: dict[str, Any], cases: list[dict], request: str, found: list[dict[str, Any]]) -> bool:
+        """Whether replies still to be read hold a case that the pack does not, and that fits the contract."""
+        replies = cases_from_reply({"cases": found}, {u["name"] for u in data["units"]})
+        return bool(self._sound(data, cases, add_cases(cases, replies)[len(cases):], request)[0])
 
     @staticmethod
     def _sound(data: dict[str, Any], cases: list[dict], candidates: list[dict], request: str
