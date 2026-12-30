@@ -88,7 +88,8 @@ named in any unit signature or field type MUST exist in "types" (never leave a d
 Every entry of "types" is a record of fields. An enum, a list or a scalar is never a type of its own: write it on
 the field that holds it.
 Declare an error code only when some input that fits the declared types and the preconditions can cause it, so that
-a case can show it: a value typed enum:.. or bool can never be invalid. A unit that must refuse an unknown status or
+a case can show it: a value typed enum:.. or bool can never be invalid, and an integer outside the wire range cannot
+be sent, so no error can be raised for one (to refuse large values, name a smaller bound). A unit that must refuse an unknown status or
 kind takes it as int or string.
 RESERVED NAMES. The builder refuses a field or unit name that is a keyword or built-in of any target language. Never
 use one of these as either; pick a longer name instead (packet_byte, record_type, default_value):
@@ -144,6 +145,9 @@ the computation its "spec" describes fits, counting each factor (for a cross pro
 multiplied by a coordinate again, |v| <= 1000000000), and record the bound in "assumptions". Never write a formula
 that can exceed 128 bits on an input the unit accepts: no body can follow it. Declare an overflow error only for a
 result that a bounded input can really push out of the wire range.
+SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it. A
+list that reaches a unit as JSON text cannot be written past a dozen items in a test case, so never give it a larger
+maximum than that.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -154,6 +158,8 @@ writes and another side reads is one quantity: name it after the field, not afte
 snake_case quantity name without dots, never input.x or output.x. State
 requirements that look contradictory exactly as given: a solver decides, not you. Record stated schemas of a
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
+When the request asks for postconditions, invariants or conservation laws, each model-written unit states at least one
+as a predicate in its "postconditions"; they are properties of a unit, never a unit of their own.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
 min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
 A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every
