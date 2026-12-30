@@ -31,7 +31,10 @@
   const state = {
     capabilities: null, projects: [], projectId: null, view: null, compose: "chat", link: "Auto",
     trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
-    slashIndex: 0, clock: null, startedAt: null, endedAt: null, telemetry: {}, hud: {}, loading: 0,
+    slashIndex: 0, clock: null,
+    timer: { phase: "idle", planStart: null, planEnd: null, buildStart: null, buildEnd: null },
+    renaming: false, scrollActive: false,
+    telemetry: {}, hud: {}, loading: 0,
     budgetProject: null, cardEditEpoch: 0, acceptedChecks: new Set(),
     plannerBudget: { spent: null, reserved: 0, cap: null },
     lastId: 0, lastHeard: 0, retries: 0, retryTimer: null, poll: null, polling: false, misses: 0,
@@ -148,6 +151,7 @@
     const list = $("projects-list");
     list.textContent = "";
     if (!shown.length) list.append(el("li", "empty", state.projects.length ? "Nothing matches." : "No projects yet. Type below to start one."));
+    let activeNode = null;
     for (const p of shown) {
       const open = button("project-open", null, () => pickProject(p.project_id).catch(report));
       open.append(el("span", "project-name", p.name), el("span", "project-meta", badge(p.group, GROUP_BADGE[p.group]), el("span", "mono", `@project:${shortTag(p.project_id)}`)));
@@ -155,7 +159,13 @@
       const trash = button("project-trash", "\u00D7", () => trashProject(p.project_id).catch(report));
       trash.title = "Move to trash";
       trash.setAttribute("aria-label", `Move ${p.name} to trash`);
-      list.append(el("li", p.project_id === state.projectId ? "project active" : "project", open, trash));
+      const item = el("li", p.project_id === state.projectId ? "project active" : "project", open, trash);
+      if (p.project_id === state.projectId) activeNode = item;
+      list.append(item);
+    }
+    if (state.scrollActive && activeNode) {
+      state.scrollActive = false;
+      activeNode.scrollIntoView({ block: "nearest" });
     }
   }
 
@@ -239,14 +249,41 @@
     note(`${unsent} It is back in the composer: send it to act on this project.`);
   }
 
+  function provisionalTitleFromPrompt(text) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim().replace(/^["'`]+|["'`]+$/g, "");
+    if (!clean) return "";
+    if (clean.length <= 60) return clean;
+    const cut = clean.slice(0, 60);
+    const space = cut.lastIndexOf(" ");
+    return (space > 24 ? cut.slice(0, space) : cut).replace(/[,;:\s]+$/, "");
+  }
+
+  function shouldCreateNewProjectForPrompt(view, mode) {
+    if (!state.projectId || !view) return true;
+    const r = view.run;
+    if (r) {
+      // Only stay in the project when actively paused on a mid-build EscalationWitness (0x27).
+      if (r.certificate_tag === 0x27 && !r.active) return false;
+      return true;
+    }
+    const c = view.card && view.card.card;
+    if (c) {
+      if (["LOCKED_DISPATCHED", "INFEASIBLE", "REFUSED"].includes(c.card_state)) return true;
+      return false;
+    }
+    return false;
+  }
+
   // One project at a time: a file dropped or a message sent while one is being made joins it.
-  function newProject(parent) {
+  function newProject(parent, options = {}) {
     if (state.creating) return state.creating;
     state.creating = (async () => {
-      const created = await api("/api/v1/projects", { method: "POST", body: { name: "", parent_id: parent || null } });
+      const body = { name: options.name || "", parent_id: parent || null };
+      if (options.provisionalName !== undefined) body.provisional_name = Boolean(options.provisionalName);
+      const created = await api("/api/v1/projects", { method: "POST", body });
       await loadProjects();
       await selectProject(created.project_id);
-      $("prompt").focus();
+      if (!options.keepFocus) $("prompt").focus();
       return created.project_id;
     })().finally(() => { state.creating = null; });
     return state.creating;
@@ -290,7 +327,32 @@
     state.source = null;
   }
 
+  function startPlanTimer(ts) {
+    state.timer.phase = "plan";
+    state.timer.planStart = ts || Date.now() / 1000;
+    state.timer.planEnd = null;
+  }
+
+  function stopPlanTimer(ts) {
+    if (state.timer.phase === "plan" && state.timer.planStart && !state.timer.planEnd) {
+      state.timer.planEnd = ts || Date.now() / 1000;
+    }
+  }
+
+  function startBuildTimer(ts) {
+    state.timer.phase = "build";
+    state.timer.buildStart = ts || Date.now() / 1000;
+    state.timer.buildEnd = null;
+  }
+
+  function stopBuildTimer(ts) {
+    if (state.timer.phase === "build" && state.timer.buildStart && !state.timer.buildEnd) {
+      state.timer.buildEnd = ts || Date.now() / 1000;
+    }
+  }
+
   function resetDeck() {
+    if (state.clock) { clearInterval(state.clock); state.clock = null; }
     state.lastId = 0;
     state.retries = 0;
     state.misses = 0;
@@ -302,8 +364,7 @@
     state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
     state.telemetry = {};
     state.plannerBudget = { spent: null, reserved: 0, cap: null };
-    state.startedAt = null;
-    state.endedAt = null;
+    state.timer = { phase: "idle", planStart: null, planEnd: null, buildStart: null, buildEnd: null };
     $("log").textContent = "";
     $("log-count").textContent = "0 entries";
   }
@@ -313,6 +374,7 @@
     state.projectId = null;
     state.view = null;
     state.notes = [];
+    state.renaming = false;
     history.replaceState(null, "", location.pathname);
     resetDeck();
     renderAll();
@@ -323,6 +385,8 @@
     state.projectId = id;
     state.notes = [];
     state.openFolds = new Set();
+    state.renaming = false;
+    state.scrollActive = true;
     Vault.clearError();
     resetDeck();
     history.replaceState(null, "", `#${id}`);
@@ -356,14 +420,107 @@
     const total = (r.waves && r.waves.length) || 0;
     if (total) state.hud.total = total;
     if (r.completed_waves && r.completed_waves.length > state.hud.waves) state.hud.waves = r.completed_waves.length;
-    if (!r.active) {
+    if (r.active) {
+      if (state.timer.phase !== "build" || !state.timer.buildStart) {
+        startBuildTimer(r.started_at || Date.now() / 1000);
+      }
+    } else {
       if (r.sealed && r.exit_code === 0) { state.hud.stages = 6; state.hud.gatesOk = true; }
       if (state.telemetry.spent_usd === undefined) state.telemetry.spent_usd = r.spent_usd;
     }
   }
 
+  function activeProjectStatus() {
+    const p = state.view && state.view.project;
+    if (!p) return ["", ""];
+    if (state.planning) return ["PLANNING", "live"];
+    const r = run();
+    if (r) {
+      if (r.active) return ["BUILDING", "live"];
+      return [r.group || p.group || "DRAFT", GROUP_BADGE[r.group || p.group] || ""];
+    }
+    const c = card() && card().card;
+    if (c) {
+      const flags = (c.checks && c.checks.flags) || [];
+      if (c.card_state === "READY_FOR_APPROVAL" && flags.length) return ["NEEDS DECISIONS", "warn"];
+      if (c.card_state === "READY_FOR_APPROVAL") return ["READY", "ok"];
+      if (c.card_state === "AWAITING_ASSUMPTIONS_APPROVAL") return ["AWAITING APPROVAL", "warn"];
+      if (c.card_state === "NEEDS_CLARIFICATION") return ["AWAITING ANSWER", "warn"];
+      if (c.card_state === "INFEASIBLE") return ["INFEASIBLE", "proof"];
+      if (c.card_state === "REFUSED") return ["REFUSED", "bad"];
+    }
+    return [p.group || "DRAFT", GROUP_BADGE[p.group] || ""];
+  }
+
+  function renderActiveProject() {
+    const nameNode = $("active-project-name");
+    const inputNode = $("active-project-input");
+    const idNode = $("active-project-id");
+    const statusNode = $("active-project-status");
+    const parentNode = $("active-project-parent");
+    const renameBtn = $("active-project-rename");
+    const p = state.view && state.view.project;
+    if (!p) {
+      nameNode.textContent = "No project open";
+      nameNode.hidden = false;
+      inputNode.hidden = true;
+      idNode.hidden = true;
+      statusNode.hidden = true;
+      parentNode.hidden = true;
+      renameBtn.hidden = true;
+      return;
+    }
+    nameNode.textContent = p.name;
+    nameNode.title = p.name;
+    nameNode.hidden = state.renaming;
+    inputNode.hidden = !state.renaming;
+    idNode.textContent = p.project_id;
+    idNode.title = `@project:${p.project_id}`;
+    idNode.hidden = false;
+    const [label, kind] = activeProjectStatus();
+    statusNode.textContent = label;
+    statusNode.className = `badge ${kind}`;
+    statusNode.hidden = !label;
+    if (p.parent_id) {
+      parentNode.textContent = `Follow-up of: ${p.parent_name || shortTag(p.parent_id)}`;
+      parentNode.title = `Open parent project @project:${p.parent_id}`;
+      parentNode.dataset.parentId = p.parent_id;
+      parentNode.hidden = false;
+    } else {
+      parentNode.hidden = true;
+      delete parentNode.dataset.parentId;
+    }
+    renameBtn.hidden = state.renaming;
+  }
+
+  function startRename() {
+    if (!state.view || !state.view.project) return;
+    state.renaming = true;
+    renderActiveProject();
+    const input = $("active-project-input");
+    input.value = state.view.project.name;
+    input.focus();
+    input.select();
+  }
+
+  async function finishRename(commit) {
+    if (!state.renaming) return;
+    const input = $("active-project-input");
+    const next = input.value.trim();
+    state.renaming = false;
+    if (commit && state.projectId && next && state.view && next !== state.view.project.name) {
+      try {
+        const updated = await api(projectUrl(""), { method: "PATCH", body: { name: next } });
+        if (state.view && state.view.project) state.view.project.name = updated.name;
+        await loadProjects();
+      } catch (error) { report(error); }
+    }
+    renderActiveProject();
+  }
+
   function renderAll() {
     renderProjects();
+    renderActiveProject();
     renderContext();
     renderStream();
     renderDeck();
@@ -481,7 +638,7 @@
   async function settle(id) {
     await refresh();
     if (state.projectId !== id) return;
-    if (run() && !run().active && state.startedAt && !state.endedAt) state.endedAt = Date.now() / 1000;
+    if (run() && !run().active) stopBuildTimer(Date.now() / 1000);
     renderDeck();
     openStream(id);
     await loadProjects();
@@ -538,8 +695,7 @@
     const age = Date.now() / 1000 - event.ts;
     if (event.type === "run_initiated") {
       $("log-box").open = true;
-      state.startedAt = event.ts;
-      state.endedAt = null;
+      startBuildTimer(event.ts);
       state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
       state.telemetry = { ...event.data.telemetry };
       if (!live && age < 20) refresh().catch(report);
@@ -552,8 +708,16 @@
     if (event.type === "gates") { hud.stages = event.data.stages_passed || 0; hud.gatesOk = event.data.ok; }
     if (event.type === "wave_commit" || event.type === "wave_restored") hud.waves = Math.max(hud.waves, event.data.wave + 1);
     if (event.type === "progress") { hud.delta = event.data.delta; if (event.data.p_impossible !== undefined) hud.belief = event.data.p_impossible; }
-    if (["run_finished", "run_failed"].includes(event.type)) state.endedAt = event.ts;
-    if (event.type === "plan_initiated") $("log-box").open = true;
+    if (["run_finished", "run_failed"].includes(event.type)) stopBuildTimer(event.ts);
+    if (event.type === "plan_initiated") {
+      $("log-box").open = true;
+      if (state.planning) {
+        if (!state.timer.planStart) startPlanTimer(event.ts);
+      } else if (state.timer.phase !== "build") {
+        startPlanTimer(event.ts);
+      }
+    }
+    if (["card_ready", "plan_failed"].includes(event.type)) stopPlanTimer(event.ts);
     // Planning is over: give the card the room. A running build keeps the log open.
     if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
     Inspector.live(event);
@@ -562,6 +726,7 @@
     // The end of the run on screen is acted on however late it arrives, or whatever the browser's clock says.
     if (["run_finished", "run_failed"].includes(event.type) && (age < 60 || (live && r.active))) { refresh().then(loadProjects).catch(report); }
     renderDeck();
+    renderActiveProject();
     renderSpend();
   }
 
@@ -616,9 +781,23 @@
   }
 
   function tick() {
-    if (!state.startedAt) { $("hud-clock").textContent = "00:00"; return; }
-    const end = state.endedAt || (busy() ? Date.now() / 1000 : state.startedAt);
-    $("hud-clock").textContent = F.clock(end - state.startedAt);
+    const node = $("hud-clock");
+    const timer = state.timer;
+    if (timer.phase === "plan" && timer.planStart) {
+      const end = timer.planEnd || (state.planning ? Date.now() / 1000 : timer.planStart);
+      node.dataset.phase = "plan";
+      node.textContent = `Plan ${F.clock(end - timer.planStart)}`;
+      return;
+    }
+    if (timer.phase === "build" && timer.buildStart) {
+      const activeBuild = Boolean(run() && run().active);
+      const end = timer.buildEnd || (activeBuild ? Date.now() / 1000 : timer.buildStart);
+      node.dataset.phase = "build";
+      node.textContent = `Build ${F.clock(end - timer.buildStart)}`;
+      return;
+    }
+    node.dataset.phase = "idle";
+    node.textContent = "Idle 00:00";
   }
 
   function renderSpend() {
@@ -706,13 +885,16 @@
   async function draftingCases(url, body) {
     if (state.planning) return;
     state.planning = true;
+    startPlanTimer(Date.now() / 1000);
     $("log-box").open = true;
     renderDeck();
+    renderActiveProject();
     const approve = document.querySelector("#approve-run");
     if (approve) approve.disabled = true;
     try {
       await planned(url, body);
     } catch (error) { report(error); }
+    stopPlanTimer(Date.now() / 1000);
     state.planning = false;
     await refresh().catch(report);
   }
@@ -942,6 +1124,7 @@
       };
       $("log-box").open = true;
       await api("/api/v1/runs", { method: "POST", body });
+      startBuildTimer(Date.now() / 1000);
       await refresh();
       await loadProjects();
     } catch (error) { report(error); node.disabled = false; }
@@ -950,6 +1133,7 @@
   async function resumeRun() {
     try {
       await api("/api/v1/runs", { method: "POST", body: { project_id: state.projectId, resume_run_id: run().run_id, budget_cap_usd: Number($("budget").value) } });
+      startBuildTimer(Date.now() / 1000);
       await refresh();
       await loadProjects();
     } catch (error) { report(error); }
@@ -959,11 +1143,14 @@
     if (state.planning) return;
     node.disabled = true;
     state.planning = true;
+    startPlanTimer(Date.now() / 1000);
     $("log-box").open = true;
     renderDeck();
+    renderActiveProject();
     try {
       await planned(projectUrl("/enrich-oracles"), { run_id: runId });
     } catch (error) { report(error); }
+    stopPlanTimer(Date.now() / 1000);
     state.planning = false;
     await refresh().catch(report);
   }
@@ -979,10 +1166,13 @@
       if (!answer.value.trim()) return;
       send.disabled = true;
       state.planning = true;
+      startPlanTimer(Date.now() / 1000);
       renderDeck();
+      renderActiveProject();
       try {
         await planned(`/api/v1/plan/${state.view.project.session_id}/escalation`, { project_id: state.projectId, run_id: r.run_id, answer: answer.value });
       } catch (error) { report(error); }
+      stopPlanTimer(Date.now() / 1000);
       state.planning = false;
       await refresh().catch(report);
     });
@@ -1170,23 +1360,30 @@
     if (text.startsWith("/")) return command(text);
     const direct = state.compose === "direct";
     state.planning = true;
-    state.startedAt = Date.now() / 1000;
-    state.endedAt = null;
-    state.pending = text;
     $("send").disabled = true;
-    $("log-box").open = true;
-    renderDeck();
     try {
-      const id = await ensureProject();
+      if (state.creating) await state.creating;
+      if (state.projectId && !state.view) await refresh();
+      if (shouldCreateNewProjectForPrompt(state.view, state.compose)) {
+        const parentId = state.projectId || null;
+        await newProject(parentId, { name: provisionalTitleFromPrompt(text), provisionalName: true, keepFocus: true });
+      }
+      const id = state.projectId;
+      startPlanTimer(Date.now() / 1000);
+      state.pending = text;
+      $("log-box").open = true;
+      renderDeck();
+      renderActiveProject();
       if (!state.source || state.source.readyState === EventSource.CLOSED) openStream(id);
       const current = card();
-      const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE"].includes(current.card.card_state);
+      const reusable = current && !["LOCKED_DISPATCHED", "INFEASIBLE", "REFUSED"].includes(current.card.card_state);
       renderStream();
       await planned(`/api/v1/plan/${direct ? "direct" : "chat"}`, { project_id: id, message: text, session_id: reusable ? current.card.plan_session_id : null });
     } catch (error) {
       report(error);
       fillComposer(text);
     } finally {
+      stopPlanTimer(Date.now() / 1000);
       state.planning = false;
       state.pending = null;
       $("send").disabled = false;
@@ -1364,6 +1561,18 @@
     $("toolchain-pill").addEventListener("click", () => openTab("audit"));
     $("audit-pill").addEventListener("click", () => openTab("audit"));
     $("new-project").addEventListener("click", () => newProject().catch(report));
+    $("active-new-project").addEventListener("click", () => newProject().catch(report));
+    $("active-project-rename").addEventListener("click", startRename);
+    $("active-project-name").addEventListener("dblclick", startRename);
+    $("active-project-input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); finishRename(true).catch(report); }
+      else if (event.key === "Escape") { event.preventDefault(); finishRename(false).catch(report); }
+    });
+    $("active-project-input").addEventListener("blur", () => { finishRename(true).catch(report); });
+    $("active-project-parent").addEventListener("click", () => {
+      const parentId = $("active-project-parent").dataset.parentId;
+      if (parentId) selectProject(parentId).catch(report);
+    });
     $("undo-trash").addEventListener("click", () => undoTrash().catch(report));
     $("project-search").addEventListener("input", renderProjects);
     $("verdict-filter").addEventListener("change", renderProjects);

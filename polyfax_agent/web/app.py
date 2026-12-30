@@ -82,6 +82,7 @@ class _Body(BaseModel):
 class ProjectBody(_Body):
     name: str = ""
     parent_id: str | None = None
+    provisional_name: bool | None = None
 
 
 class RepoBody(_Body):
@@ -314,7 +315,7 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.post("/api/v1/projects")
     def create_project(body: ProjectBody):
-        return studio.store.create(body.name, body.parent_id)
+        return studio.store.create(body.name, body.parent_id, provisional_name=body.provisional_name)
 
     @app.get("/api/v1/projects/{project_id}")
     def project(project_id: str):
@@ -322,7 +323,8 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.patch("/api/v1/projects/{project_id}")
     def rename(project_id: str, body: ProjectBody):
-        return studio.store.update(project_id, name=body.name.strip()[:120] or "Untitled project")
+        return studio.store.update(project_id, name=body.name.strip()[:120] or "Untitled project",
+                                   provisional_name=False)
 
     @app.delete("/api/v1/projects/{project_id}")
     def trash(project_id: str):

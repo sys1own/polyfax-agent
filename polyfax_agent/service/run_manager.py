@@ -93,6 +93,7 @@ class _Active:
         # Set, under `lock`, just before the terminal event: from then on the run counts as inactive.
         self.finished = threading.Event()
         self.lock = threading.Lock()
+        self.started_at = time.time()
         self.last_at, self.last_text = time.monotonic(), INITIATION
 
 
@@ -112,6 +113,10 @@ class RunManager:
 
     def is_active(self, run_id: str) -> bool:
         return self._running(run_id) is not None
+
+    def active_started_at(self, run_id: str) -> float | None:
+        active = self._running(run_id)
+        return active.started_at if active else None
 
     def active_run(self, project_id: str) -> str | None:
         return next((a.run_id for a in list(self._active.values())

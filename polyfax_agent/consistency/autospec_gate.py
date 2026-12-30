@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
@@ -527,7 +528,8 @@ def with_plain_names(design: BuildSpec) -> tuple[BuildSpec, dict[str, str]]:
     return BuildSpec.model_validate(data), {new: old for old, new in {**fields, **types, **units}.items()}
 
 
-def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False) -> AuditOutcome:
+def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False,
+          block_a_check: Callable[[BuildSpec, dict[str, str]], tuple[int, int]] | None = None) -> AuditOutcome:
     """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
     is already locked is re-audited by the builder on the terms it was approved on.
 
@@ -562,6 +564,15 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
                 outcome.fail(1, "SCOPE_CAP_EXCEEDED", f"{path}: {count} units (cap {BLUS_PER_MODULE})")
         if not design.test_files:
             outcome.fail(4, "VACUOUS_ORACLE", "a brownfield change needs at least one acceptance test file")
+
+    if block_a_check is not None and design.units and not outcome.contradictions:
+        uids = {u.name: unit_uid(u.name, u.language, u.signature) for u in design.units}
+        used_tokens, limit_tokens = block_a_check(design, uids)
+        if used_tokens > limit_tokens:
+            outcome.fail(
+                1, "CONTRACT_TOO_LARGE_FOR_BLOCK_A",
+                f"the locked contract needs about {used_tokens} Block A tokens (limit {limit_tokens}); "
+                "compact verbose unit specs or split the request into smaller builds")
 
     if workspace is not None or (not greenfield and design.units and not cycle):
         _precondition_contradictions(design, workspace, request, drafted, outcome)

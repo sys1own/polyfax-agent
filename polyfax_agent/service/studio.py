@@ -122,6 +122,8 @@ class Studio:
         elif view["exit_code"] is None:
             view.update(group="INTERRUPTED", verdict="INTERRUPTED", resumable=True)
         view["active"] = active
+        if active:
+            view["started_at"] = self.runs.active_started_at(run_id)
         view["last_event_id"] = self.broker.latest(project_id)
         return view
 

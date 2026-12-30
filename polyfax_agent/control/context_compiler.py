@@ -15,7 +15,7 @@ from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.storage.sealing import Tag, seal_bytes
 
-BLOCK_A_MAX, BLOCK_B_MAX, BLOCK_C_MAX, TOTAL_MAX, K_MAX = 5200, 2600, 1800, 9600, 6
+BLOCK_A_MAX, BLOCK_B_MAX, BLOCK_C_MAX, TOTAL_MAX, K_MAX = 6800, 2600, 1800, 11200, 6
 
 
 def _compact(value: Any) -> str:
@@ -62,16 +62,29 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
     return _compact(payload)
 
 
+def block_a_text(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
+                 approved_resolutions: tuple[dict[str, str], ...] = ()) -> str:
+    contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions)
+    if repo_context:
+        contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
+    return POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
+
+
+def block_a_token_count(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
+                        approved_resolutions: tuple[dict[str, str], ...] = ()) -> int:
+    """Exact Block A token estimate used both in Stage-1 pre-lock audit and Builder Cycle 0."""
+    return estimate_tokens(block_a_text(
+        design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions))
+
+
 class SoftwareEpochContextCompiler:
     def __init__(self, design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
                  approved_resolutions: tuple[dict[str, str], ...] = ()):
-        contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions)
-        if repo_context:
-            contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
-        self.block_a = POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
-        if estimate_tokens(self.block_a) > BLOCK_A_MAX:
+        self.block_a = block_a_text(design, uids, repo_context=repo_context, approved_resolutions=approved_resolutions)
+        tokens = estimate_tokens(self.block_a)
+        if tokens > BLOCK_A_MAX:
             raise PreflightError(
-                f"the locked contract needs about {estimate_tokens(self.block_a)} tokens (limit {BLOCK_A_MAX}); "
+                f"the locked contract needs about {tokens} tokens (limit {BLOCK_A_MAX}); "
                 "split the request into smaller builds")
         self.epoch = 0
         self.block_b = ""

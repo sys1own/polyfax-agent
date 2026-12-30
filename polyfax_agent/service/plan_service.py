@@ -323,6 +323,9 @@ class PlanService:
                 refine = previous.card_state not in ("LOCKED_DISPATCHED", "INFEASIBLE") \
                     and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct
             reference, used = self.vault(project_id).references()
+            parent_summary, other_summaries = self.store.workspace_project_summaries(
+                project_id, meta.get("parent_id"))
+            workspace_projects = workspace_context.pack_workspace_projects(parent_summary, other_summaries)
             self._say(project_id, "user", session_id or "", {
                 "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
                 "vault": used["vault_repos"], "direct": direct})
@@ -334,13 +337,15 @@ class PlanService:
                     "text": "Checking which languages this host can build (first request only).", "phase": "audit"})
             try:
                 if refine:
-                    card = planner.clarify(session_id, message, reference=reference, reference_report=used)
+                    card = planner.clarify(session_id, message, reference=reference, reference_report=used,
+                                           workspace_projects=workspace_projects)
                 else:
                     repo = meta.get("repo")
                     card = planner.draft(
                         message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER",
                         files=self._uploads(project_id), repo=Path(repo) if repo else None,
-                        reference=reference, reference_report=used)
+                        reference=reference, reference_report=used,
+                        workspace_projects=workspace_projects)
             except Exception as exc:
                 self._publish_budget(project_id, session_id or "plan")
                 self.broker.publish(project_id, session_id or "plan", "plan_failed",
@@ -349,8 +354,9 @@ class PlanService:
                 raise
             view = self.view(project_id, card)
             self.store.update(project_id, session_id=card.plan_session_id)
-            if meta["name"] == "Untitled project":
-                self.store.update(project_id, name=card.architecture_summary["title"][:120] or message[:60])
+            if meta["name"] == "Untitled project" or meta.get("provisional_name"):
+                upgraded = (card.architecture_summary.get("title") or "").strip()[:120] or message[:60]
+                self.store.update(project_id, name=upgraded, provisional_name=False)
             self._say(project_id, "planner", card.plan_session_id, {
                 "text": self._reply(view), "chips": list(card.clarification_chips)[:3]
                 if card.card_state == "NEEDS_CLARIFICATION" else []})

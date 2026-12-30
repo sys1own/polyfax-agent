@@ -129,13 +129,17 @@ class ProjectStore:
             self._write(self.path(project_id), meta)
             return meta
 
-    def create(self, name: str = "", parent_id: str | None = None) -> dict[str, Any]:
+    def create(self, name: str = "", parent_id: str | None = None, *,
+               provisional_name: bool | None = None) -> dict[str, Any]:
         if parent_id:
             self.path(parent_id)
         project_id = "p_" + uuid.uuid4().hex[:10]
         directory = self.root / project_id
         directory.mkdir()
-        meta = {"project_id": project_id, "name": (name or "").strip()[:120] or "Untitled project",
+        clean_name = (name or "").strip()[:120]
+        is_provisional = (not clean_name) if provisional_name is None else bool(provisional_name)
+        meta = {"project_id": project_id, "name": clean_name or "Untitled project",
+                "provisional_name": is_provisional,
                 "created": time.time(), "updated": time.time(), "parent_id": parent_id, "repo": None,
                 "budget_cap_usd": None, "session_id": None, "runs": []}
         self._write(directory, meta)
@@ -146,6 +150,14 @@ class ProjectStore:
             runs = [r for r in self.meta(project_id)["runs"] if r != run_id] + [run_id]
             self.update(project_id, runs=runs)
 
+    def _parent_name(self, parent_id: str | None) -> str | None:
+        if not parent_id:
+            return None
+        try:
+            return str(self.meta(parent_id).get("name") or "") or None
+        except (ServiceError, OSError, ValueError):
+            return None
+
     def listing(self) -> list[dict[str, Any]]:
         found = []
         for directory in self.root.iterdir():
@@ -155,11 +167,13 @@ class ProjectStore:
 
     def card(self, project_id: str) -> dict[str, Any]:
         meta = self.meta(project_id)
+        parent_name = self._parent_name(meta.get("parent_id"))
         run_id = meta["runs"][-1] if meta["runs"] else None
         problem = self.seal_problem(project_id, run_id) if run_id else None
         if problem:
             stale = _stale_core(problem)
-            return {**meta, "latest_run": run_id, "group": "STALE CORE" if stale else "SECURITY HALT",
+            return {**meta, "parent_name": parent_name, "latest_run": run_id,
+                    "group": "STALE CORE" if stale else "SECURITY HALT",
                     "tampered": not stale, "audit_ok": False}
         record = self._certificate(project_id, run_id) if run_id else None
         group = verdict_group(record["exit_code"], record["verdict"], record["certificate_tag"]) if record \
@@ -175,8 +189,85 @@ class ProjectStore:
             group = {"REFUSED": "REFUSED", "NEEDS_CLARIFICATION": "AWAITING ANSWER"}.get(
                 state, "AWAITING APPROVAL" if state else "DRAFT")
         weak = resume_guard.resume_refusal(self.project(project_id).run_dir(run_id), record) if record else None
-        return {**meta, "latest_run": run_id, "group": group, "tampered": False,
+        return {**meta, "parent_name": parent_name, "latest_run": run_id, "group": group, "tampered": False,
                 **({"resumable": False} if weak else {})}
+
+    def workspace_project_summaries(self, exclude_project_id: str,
+                                    parent_id: str | None = None
+                                    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        """Read-only structured summaries of non-trashed, non-tampered projects for Plane 1 reference context.
+
+        Never reads raw chat transcripts; excludes trashed, tampered, and stale-core projects."""
+        parent_summary: dict[str, Any] | None = None
+        others: list[dict[str, Any]] = []
+        for entry in self.listing():
+            pid = entry["project_id"]
+            if pid == exclude_project_id:
+                continue
+            if entry.get("tampered") or entry.get("group") in ("SECURITY HALT", "STALE CORE"):
+                continue
+            run_id = entry.get("latest_run")
+            design: dict[str, Any] = {}
+            verdict = entry.get("group", "DRAFT")
+            tcb_tier: str | None = None
+            message = ""
+            if run_id:
+                if self.seal_problem(pid, run_id):
+                    continue
+                run_dir = self.project(pid).run_dir(run_id)
+                if (run_dir / "design.json").is_file():
+                    try:
+                        design = service.read_json(run_dir / "design.json")
+                    except (OSError, ValueError):
+                        design = {}
+                record = self._certificate(pid, run_id)
+                if record:
+                    verdict = str(record.get("verdict") or verdict)
+                    certs = record.get("certificates") or []
+                    if record.get("certificate_tag") == 0x0C and certs:
+                        tcb_tier = certs[0].get("tcb_tier")
+                if (run_dir / "run_summary.json").is_file():
+                    try:
+                        summary_doc = service.read_json(run_dir / "run_summary.json")
+                        message = str(summary_doc.get("message") or "")[:180]
+                    except (OSError, ValueError):
+                        pass
+            elif entry.get("session_id"):
+                try:
+                    stored = self.project(pid).planner_db().load_session(entry["session_id"])
+                    if stored and isinstance(stored[1], dict) and isinstance(stored[1].get("design"), dict):
+                        design = stored[1]["design"]
+                except (OSError, ValueError, KeyError):
+                    design = {}
+            raw_units = design.get("units") if isinstance(design.get("units"), list) else []
+            units = [
+                {
+                    "name": str(u.get("name", "")),
+                    "language": str(u.get("language", "")),
+                    "signature": str(u.get("signature", ""))[:160],
+                    "emitter_kind": str(u.get("emitter_kind", "")),
+                    "spec": str(u.get("spec", ""))[:220],
+                }
+                for u in raw_units if isinstance(u, dict) and u.get("name")
+            ]
+            languages = sorted({u["language"] for u in units if u["language"]})
+            item = {
+                "project_id": pid,
+                "name": str(entry.get("name") or "Untitled project"),
+                "group": str(entry.get("group") or "DRAFT"),
+                "verdict": verdict,
+                "tcb_tier": tcb_tier,
+                "languages": languages,
+                "summary": str(design.get("summary") or "")[:200],
+                "types": design.get("types") if isinstance(design.get("types"), dict) else {},
+                "units": units,
+                "message": message,
+            }
+            if parent_id and pid == parent_id:
+                parent_summary = item
+            else:
+                others.append(item)
+        return parent_summary, others
 
     def trash(self, project_id: str) -> None:
         with self._lock:
