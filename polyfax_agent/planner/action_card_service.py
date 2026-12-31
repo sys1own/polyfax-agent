@@ -57,12 +57,14 @@ from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
 from polyfax_agent.control.json_recovery import salvage_items
+from polyfax_agent.emitters.model import parse_signature
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.governance.lineage import ParentRun, load_parent
 from polyfax_agent.planner import workspace_context as context
 from polyfax_agent.planner.card_checks import (
     DISPUTED,
     NO_OUTPUT,
+    cannot_return,
     card_flags,
     case_mark,
     constant_gaps,
@@ -131,6 +133,7 @@ _REVIEW_BATCH_CASES = 10
 CASE_TOKENS = 4096
 DELTA_CASE_TOKENS = 2048  # a repair is a few cases of one unit
 TOP_UP_PASSES = 2  # coverage calls after the last round, while each one adds something
+_REHEARSAL_CHECKS = 6  # per unit: a body wrong on more than this is likelier at fault than the cases
 SALVAGE_PER_UNIT = 12  # the most the case writer is asked for; past it a reply that looped adds only copies
 _LANGUAGE_ALIASES = {"c++": "cpp20", "c++20": "cpp20", "cpp": "cpp20", "py": "python", "python3": "python",
                      "golang": "go", "ts": "typescript", "js": "javascript", "node": "javascript", "rs": "rust"}
@@ -1958,7 +1961,7 @@ class PlannerService:
                 units = list(dict.fromkeys(c["unit"] for c in batch))
                 jobs.append(self._rereading(payload, grown, units, review_questions(grown, units, batch, {}),
                                             readings))
-            replies = [r for r in self._fan_out(payload, jobs, tolerate=True) if isinstance(r, dict)]
+            replies = [r for r in self._readings(payload, grown, jobs, tolerate=True) if isinstance(r, dict)]
             again = review_results(grown, asked, {}, replies, payload["request"])
             compact = {item["case_id"]: item["compact_jcs"] for item in again["respaced"]}
             review["checked"] = [*review.get("checked", []), *again["checked"]]
@@ -1990,6 +1993,14 @@ class PlannerService:
             case = by_input.get((item["unit"], item["input_jcs"]))
             if case is not None and case.expect_jcs == item["expect_jcs"] and case.authority == "SPEC_DERIVED_PRE_IMPL":
                 disputed[case.case_id] = (case, item)
+        by_id = {c.case_id: c for c in design.cases}
+        payload["review"]["rehearsed"] = [
+            {"unit": case.unit, "input_jcs": case.input_jcs, "expect_jcs": case.expect_jcs,
+             "other_jcs": found.instead[identifier]}
+            for identifiers in found.unmet.values() for identifier in identifiers[:_REHEARSAL_CHECKS]
+            if identifier in found.instead and (case := by_id.get(identifier)) is not None
+            and case.authority == "SPEC_DERIVED_PRE_IMPL"
+            and not same_answer(found.instead[identifier], case.expect_jcs)]
         return self._settle_by_rehearsal(payload, design, outcome, disputed, found.answers)
 
     def _clarify_contract(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
@@ -2061,7 +2072,7 @@ class PlannerService:
         others = [d for d in review.get("disputes", []) if d["unit"] not in units]
         jobs = [self._review_job(payload, design, names, questions, list_parts=False)
                 for names, questions in self._review_chunks(payload, design, units, cases, impossible)]
-        replies = self._fan_out(payload, jobs)  # a reading that fails leaves the new wording unproven
+        replies = self._readings(payload, design, jobs)  # a reading that fails leaves the new wording unproven
         read = review_results(design, cases, impossible, replies, payload["request"])
         review["checked"] = [*(m for m in review.get("checked", []) if m not in stale), *read["checked"]]
         review["disputes"], review["respaced"] = read["disputes"], read.get("respaced", [])
@@ -2073,6 +2084,49 @@ class PlannerService:
         return design, outcome, len(earlier), len(left)
 
     # ---- the second reading -----------------------------------------------------------------------------
+
+    def _readings(self, payload: dict[str, Any], design: BuildSpec, jobs: list[tuple],
+                  tolerate: bool = False) -> list[Any]:
+        """The replies of second-reading calls. An answer its unit cannot return, an error the signature does not
+        declare, is asked for once more, still without any expected value or earlier answer. One that comes back the
+        same way stands, and its case goes to the approver."""
+        results = self._fan_out(payload, jobs, tolerate=tolerate)
+        units = {u.name: u for u in design.units}
+        of_case = {c.case_id: units[c.unit] for c in design.cases if c.unit in units}
+        wrong: list[tuple[int, set[str]]] = []
+        for number, result in enumerate(results):
+            if not isinstance(result, dict):
+                continue
+            ids = {str(a.get("id")) for a in result.get("answers") or [] if isinstance(a, dict)
+                   and cannot_return(of_case.get(str(a.get("id"))), a.get("expect"))}
+            if ids:
+                wrong.append((number, ids))
+        if not wrong:
+            return results
+        again = []
+        for number, ids in wrong:
+            sections = jobs[number][1]
+            asked = json.loads(sections.get("READ AGAIN") or sections["INPUTS"])
+            questions = [q for q in asked if q["id"] in ids]
+            names = list(dict.fromkeys(q["unit"] for q in questions))
+            allowed = []
+            for name in names:
+                codes = parse_signature(units[name].signature)[3]
+                allowed.append(f"{name} returns no error but {', '.join(codes)}." if codes else
+                               f'{name} declares no error: answer {{"ok": ..}}.')
+            mode, fields = self._review_job(payload, design, names, questions, list_parts=False)
+            again.append((mode, {**fields, "CANNOT RETURN": "\n".join(allowed)}))
+        self._say(payload, f"The second reading answered {sum(len(ids) for _, ids in wrong)} input(s) with an error "
+                           "the unit cannot return; asking again.")
+        for (number, ids), reply in zip(wrong, self._fan_out(payload, again, tolerate=True), strict=True):
+            if not isinstance(reply, dict):
+                continue
+            fresh = {str(a.get("id")): a for a in reply.get("answers") or []
+                     if isinstance(a, dict) and "expect" in a}
+            results[number] = {**results[number], "answers": [
+                fresh.get(str(a.get("id")), a) if isinstance(a, dict) and str(a.get("id")) in ids else a
+                for a in results[number]["answers"]]}
+        return results
 
     def _second_reading(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
                         planned: list[str]) -> list[tuple[list[str], dict[str, str]]]:
@@ -2103,7 +2157,7 @@ class PlannerService:
         if self.notify:
             self.notify(payload["session_id"], f"Reading {len(cases)} locked case(s) a second time, without their "
                                                "expected values.")
-        results = self._fan_out(payload, jobs, tolerate=True)
+        results = self._readings(payload, design, jobs, tolerate=True)
         replies = [r for r in results if isinstance(r, dict)]
         if not replies:
             payload["review"] = {"status": str(results[0])[:200]}
@@ -2226,7 +2280,7 @@ class PlannerService:
         trial = _with_cases(design, repairs)
         cases = [c.model_dump(mode="json") for c in trial.cases if c.case_id in repairs]
         units = list(dict.fromkeys(c["unit"] for c in cases))
-        replies = self._fan_out(payload, [self._rereading(
+        replies = self._readings(payload, trial, [self._rereading(
             payload, trial, units, review_questions(trial, units, cases, {}), readings or [])], tolerate=True)
         reread = review_results(trial, cases, {}, [r for r in replies if isinstance(r, dict)], request)
         compacted = {item["case_id"]: item["compact_jcs"] for item in reread["respaced"]}
@@ -2288,7 +2342,7 @@ class PlannerService:
                 for number, (units, questions) in enumerate(chunks)]
         self._say(payload, f"Reading {len(cases)} locked case(s) that have had no second reading, without their "
                            "expected values.")
-        results = self._fan_out(payload, jobs, tolerate=True)
+        results = self._readings(payload, design, jobs, tolerate=True)
         replies = [r for r in results if isinstance(r, dict)]
         if not replies:
             self._say(payload, f"The second reading could not be made: {results[0]}")
@@ -2688,7 +2742,7 @@ class PlannerService:
         units = list(dict.fromkeys(c["unit"] for c in candidates))
         jobs = [self._review_job(payload, trial, names, questions, list_parts=False)
                 for names, questions in self._review_chunks(payload, trial, units, candidates, {})]
-        replies = [r for r in self._fan_out(payload, jobs, tolerate=True) if isinstance(r, dict)]
+        replies = [r for r in self._readings(payload, trial, jobs, tolerate=True) if isinstance(r, dict)]
         read = review_results(trial, candidates, {}, replies, payload["request"])
         compacted = {item["case_id"]: item["compact_jcs"] for item in read["respaced"]}
         candidates = [{**c, "expect_jcs": compacted.get(c["case_id"], c["expect_jcs"])} for c in candidates]

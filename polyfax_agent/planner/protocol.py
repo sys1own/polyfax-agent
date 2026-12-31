@@ -322,6 +322,9 @@ An input may hold a repeat marker ({"$repeat": v, "count": n}, {"$repeat_str": s
 {"$repeat_join": s, "sep": d, "count": n}): it stands for the n copies, and "counts" gives their exact length. A
 $repeat written as an item of a list adds its copies to that list: [1, {"$repeat": 7, "count": 2}] is [1, 7, 7].
 Your "expect" may use the same markers; never write a long list or string out.
+"expect" is something that unit can return: "err" only with a code its signature lists after "!". A unit whose
+signature lists none always answers {"ok": ..}, and a refusal it reports is written in that output. "CANNOT RETURN",
+when given, names what an answer to these entries may not be: work each one out again from the spec.
 "kind" is "nok" for an error or a refusal carried in a status or flag field. Where the spec does not settle the
 result, write "expect": null instead of choosing one. Answer every entry.
 When "READ AGAIN" is given, those inputs have changed since "INPUTS": answer only its entries, each worked out

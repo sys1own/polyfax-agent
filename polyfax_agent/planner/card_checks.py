@@ -90,6 +90,18 @@ def _errors(unit: UnitDesign) -> tuple[str, ...]:
         return ()
 
 
+def cannot_return(unit: UnitDesign | None, expect: Any) -> bool:
+    """Whether `expect` is an error that `unit` does not declare, so that no implementation of it could give it. A
+    signature that cannot be read says nothing either way."""
+    if unit is None or not (isinstance(expect, dict) and set(expect) == {"err"}):
+        return False
+    try:
+        errors = parse_signature(unit.signature)[3]
+    except PreflightError:
+        return False
+    return str(expect["err"]) not in errors
+
+
 _REFUSAL_FIELD = re.compile(
     r"(?i)(^|_)(err|error|errors|status|code|valid|ok|allowed|reject|reason|flag|warning|message)($|_)")
 _REFUSAL_SPEC = re.compile(
@@ -547,6 +559,9 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
         message = (f"{case['case_id']}: input {case['input_jcs'][:300]}{f' ({sizes})' if sizes else ''} is locked as "
                    f"{case['expect_jcs'][:300]}; a second reading of the contract {second}.")
         answer = {} if undecided else json.loads(other)
+        unusable = cannot_return(designs.get(item["unit"]), answer)
+        if unusable:
+            message = (message[:-1] + f", which {item['unit']} cannot return: its signature declares no such error.")
         if "ok" in answer:
             try:
                 broken = [p for p in designs[item["unit"]].postconditions
@@ -556,7 +571,22 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
             if broken:
                 message += f" That second answer breaks the postcondition {broken[0]}."
         flag(DISPUTED, item["unit"], message, case["input_jcs"], case["expect_jcs"], other,
-             case_id=case["case_id"], other_expect="" if undecided else other, other_kind=item["other_kind"])
+             case_id=case["case_id"], other_expect="" if undecided or unusable else other,
+             other_kind="" if unusable else item["other_kind"])
+
+    # A case the second reading agreed with, and that a body written from the contract still answers differently.
+    for item in review.get("rehearsed", []):
+        case = by_input.get((item["unit"], item["input_jcs"]))
+        if case is None or case["expect_jcs"] != item["expect_jcs"]:
+            continue
+        other = item["other_jcs"]
+        sizes = marked_sizes(json.loads(case["input_jcs"]))
+        message = (f"{case['case_id']}: input {case['input_jcs'][:300]}{f' ({sizes})' if sizes else ''} is locked as "
+                   f"{case['expect_jcs'][:300]}; a rehearsal body written from the contract alone returns "
+                   f"{other[:300]}, even after being shown the locked value.")
+        flag(DISPUTED, item["unit"], message, "rehearsal", case["input_jcs"], case["expect_jcs"], other,
+             case_id=case["case_id"], other_expect=other,
+             other_kind="nok" if "err" in json.loads(other) else "")
 
     for label, quote in missing_parts(request, design):
         flag(MISSING, "", f'The request says "{quote}", and no unit is {label}.', label)
