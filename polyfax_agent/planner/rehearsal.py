@@ -57,6 +57,7 @@ class Rehearsal:
     skipped: list[str] = field(default_factory=list)
     unmet: dict[str, list[str]] = field(default_factory=dict)  # unit -> confirmed cases its body still got wrong
     got: dict[str, str] = field(default_factory=dict)  # for each of those cases, what that body returned
+    instead: dict[str, str] = field(default_factory=dict)  # and, where a case could hold it, as an expected value
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -227,6 +228,8 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
             found.unmet[name] = [case["case_id"] for case, _ in wrong]
             found.got.update({case["case_id"]: json.dumps(reply, separators=(",", ":"))[:300]
                               for case, reply in wrong})
+            found.instead.update({case["case_id"]: answer for case, reply in wrong
+                                  if (answer := _answer(reply, spec, unit, case["input"])) is not None})
         else:
             shown = "\n".join(describe(case, reply, unit=unit) for case, reply in wrong[:4])[:1500]
             code = _write(synthesizer, runner, ws, root, name, shown, code.body)
