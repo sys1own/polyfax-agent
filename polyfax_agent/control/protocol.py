@@ -46,6 +46,11 @@ threads, global mutable state, reflection, dynamic evaluation or unsafe blocks. 
 sorted key order whenever order can reach the output. Never hard-code example values: implement the rule.
 Do not abort or panic on any input that satisfies the preconditions; report failures with the declared error
 codes only.
+The unit returns quickly for every such input, however large its numbers are: never loop once per unit of time or
+up to a value taken from the input. Bound every loop by the size of the input, or leave it as soon as a pass
+changes nothing, so that a mistake shows as a wrong answer and never as a run without end.
+Where the specification describes the work as stepping through time or counting up to a number, do not do that:
+compute the same answer from the points where something changes, such as the starts and ends of intervals.
 WIRE INVARIANTS (CRITICAL — ALL LANGUAGES):
 Every int crossing an input or output MUST lie within [-9007199254740991, 9007199254740991] (+/- (2^53 - 1),
 provided in scope as WIRE_INT_MIN and WIRE_INT_MAX), and every float output MUST be finite (never NaN,

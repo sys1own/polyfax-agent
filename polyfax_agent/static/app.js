@@ -758,10 +758,19 @@
     const item = el("li", logClass(event), el("time", "", new Date(event.ts * 1000).toTimeString().slice(0, 8)), el("span", "", event.data.text || event.type));
     item.dataset.key = `${event.run_id}:${event.event_id}`;
     // One row per active call's heartbeat, kept up to date without clobbering start/audit/finish lines.
-    const last = list.lastElementChild;
+    let last = list.lastElementChild;
     const beatKey = `${event.run_id}:${event.data.label || ""}`;
     if (event.type === "heartbeat") item.dataset.beat = beatKey;
-    if (event.type === "heartbeat" && last && last.dataset.beat === beatKey) last.replaceWith(item);
+    // A check that reports again (a mutation audit counting up) keeps one row too, and ends the "Still working" line.
+    const stageKey = event.type === "stage" ? `${event.run_id}:${event.data.stage}:${event.data.wave}` : "";
+    if (stageKey) item.dataset.stage = stageKey;
+    if (stageKey && last && last.dataset.beat && last.previousElementSibling?.dataset.stage === stageKey) {
+      last.remove();
+      state.events -= 1;
+      last = list.lastElementChild;
+    }
+    if ((event.type === "heartbeat" && last && last.dataset.beat === beatKey)
+        || (stageKey && last && last.dataset.stage === stageKey)) last.replaceWith(item);
     else {
       list.append(item);
       state.events += 1;

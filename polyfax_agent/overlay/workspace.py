@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -140,9 +141,32 @@ class BuildResult:
 _DIAGNOSTIC = re.compile(r"^(?:error(?:\[E\d+\])?:|.*?(?:: error\b|error TS\d+)|Traceback |SyntaxError:)", re.M)
 
 
+# A rustc or g++ line that only draws under the source: `   |     ------ expected `X``. No line number before the bar.
+_UNDERLINE = re.compile(r"^\s*\|[\s|_/\\]*[-^~+](?:[\s|_/\\^~+-]*(?<=\s)|[|_/\\^~+-]*$)(?P<label>.*)$")
+_BARE_GUTTER = re.compile(r"^\s*\|[\s|_/\\]*$")
+
+
+def condense(output: str) -> str:
+    """Compiler output without the drawing: underline and empty gutter lines go, and what they said stays. A long
+    signature otherwise fills a bounded excerpt with dashes before it reaches `expected .., found ..` and `help:`."""
+    kept = []
+    for line in output.split("\n"):
+        if _BARE_GUTTER.match(line):
+            continue
+        drawn = _UNDERLINE.match(line)
+        if drawn:
+            label = drawn.group("label").strip()
+            if not label:
+                continue
+            line = f"   | {label}"
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def diagnostic_span(output: str, limit: int) -> str:
     """The part of a build log a repair needs: from the first error, with the notes that follow it (where a
     value was first assigned, what was expected), not whatever happens to be at the end."""
+    output = condense(output)
     found = _DIAGNOSTIC.search(output)
     return output[found.start():][:limit] if found else output[-limit:]
 
@@ -168,6 +192,13 @@ def wire_reply(line: bytes) -> tuple[int, dict] | None:
     return number, {"schema_violation": bad} if bad else reply
 
 
+# One batch of inputs through a built unit. A build has its own, much longer limit.
+RUN_SECONDS = 3.0
+MAX_HANGS = 3  # per call: a unit that has hung this often is not given the remaining inputs
+RUN_OUTPUT_BYTES = 2 * 1024 * 1024
+NOT_RUN = {"crash": "not run: the unit had already hung, or the time for this check was spent", "not_run": True}
+
+
 class Runner:
     """Builds and runs a workspace inside the sandbox with a shared incremental cargo target."""
 
@@ -179,9 +210,10 @@ class Runner:
         return {"CARGO_TARGET_DIR": str(self.cargo_target)}
 
     def launch(self, argv: list[str], root: Path, *, stdin: str | None = None,
-             timeout: float | None = None) -> SandboxResult:
+               timeout: float | None = None, output_limit: int | None = None) -> SandboxResult:
         return self.sandbox.run(argv, root, stdin=stdin, env=self._env(), timeout=timeout,
-                                writable=(self.cargo_target,) if self.cargo_target.exists() else ())
+                                writable=(self.cargo_target,) if self.cargo_target.exists() else (),
+                                output_limit=output_limit)
 
     def build(self, ws: Workspace, root: Path, languages: tuple[str, ...] | None = None) -> BuildResult:
         (root / "bin").mkdir(exist_ok=True)
@@ -208,24 +240,80 @@ class Runner:
                 shutil.copy(built, root / installed)
         return BuildResult(True)
 
+    def unviable_bodies(self, ws: Workspace, root: Path, unit: Unit, codes: list[UnitCode]) -> set[int] | None:
+        """Which of `codes`, taken as the body of `unit`, do not type-check: found by one compiler run over all of
+        them side by side in `root`. None where each has to be built on its own."""
+        if unit.language != "typescript" or unit.lane == "DETERMINISTIC_EMITTER" or not shutil.which("tsc"):
+            return None
+        relative, _ = unit_source(ws, unit, None)
+        stem, suffix = relative.rsplit(".", 1)
+        copies = [f"{stem}__m{number}.{suffix}" for number in range(len(codes))]
+        for path, code in zip(copies, codes, strict=True):
+            write_text(root, path, unit_source(ws, unit, code)[1])
+        marker = re.compile(re.escape(stem.rsplit("/", 1)[-1]) + rf"__m(\d+)\.{suffix}\(\d+,\d+\): error")
+        bad: set[int] = set()
+        try:
+            # A syntax error hides the type errors of every other file, so what failed leaves and the rest go again.
+            for _ in range(4):
+                result = self.launch(BACKENDS[unit.language].build_commands(ws)[0], root, timeout=120)
+                if result.ok:
+                    return bad
+                found = {int(n) for n in marker.findall(result.stdout + result.stderr)} - bad
+                if result.timed_out or not found:
+                    return None
+                bad |= found
+                for number in found:
+                    (root / copies[number]).unlink(missing_ok=True)
+            return None
+        finally:
+            for path in copies:
+                (root / path).unlink(missing_ok=True)
+
     def run_cases(self, ws: Workspace, root: Path, cases: list[dict[str, Any]],
-                  timeout: float = 30.0, *, retry: bool = True) -> list[dict[str, Any]]:
+                  timeout: float = RUN_SECONDS, *, retry: bool = True, max_hangs: int = MAX_HANGS,
+                  deadline: float | None = None) -> list[dict[str, Any]]:
         """One reply per case, in order. A dead or hung process yields `crash`, `sentinel` or `timeout`.
-        A case that got no reply in its batch is run again alone, unless `retry` is off: then it stays a `crash`."""
+
+        A unit answers a batch in order, so the first input without a reply is the one it died or hung on: that one
+        is run again alone, and the batch goes on with those after it. After `max_hangs` hangs, or past `deadline`,
+        the remaining cases are marked `not_run` without being paid for. With `retry` off there is one batch, and
+        whatever it did not answer stays a `crash`."""
         replies: list[dict[str, Any] | None] = [None] * len(cases)
         for language in ws.languages:
-            indices = [i for i, c in enumerate(cases) if ws.units[c["unit"]].language == language]
-            if not indices:
-                continue
-            batch = self._batch(language, root, [(i, cases[i]) for i in indices], timeout)
-            for i in indices:
-                replies[i] = batch.get(i) or (self._batch(language, root, [(i, cases[i])], timeout).get(
-                    i, {"crash": "no reply"}) if retry else {"crash": "no reply"})
+            pending = [i for i, c in enumerate(cases) if ws.units[c["unit"]].language == language]
+            hangs = 0
+            while pending:
+                if hangs >= max_hangs or (deadline is not None and time.monotonic() > deadline):
+                    for i in pending:
+                        replies[i] = dict(NOT_RUN)
+                    break
+                batch, hung = self._batch(language, root, [(i, cases[i]) for i in pending], timeout)
+                rest = [i for i in pending if i not in batch]
+                for i in pending:
+                    replies[i] = batch.get(i)
+                if not rest:
+                    break
+                if not retry:
+                    for i in rest:
+                        replies[i] = {"crash": "no reply"}
+                    break
+                culprit = rest[0]
+                if hung and len(rest) == len(pending):  # it had the whole limit to itself: no second run is needed
+                    alone = {"timeout": True}
+                else:
+                    alone = self._batch(language, root, [(culprit, cases[culprit])], timeout)[0].get(
+                        culprit, {"crash": "no reply"})
+                replies[culprit] = alone
+                hangs += "timeout" in alone
+                pending = rest[1:]
         return [r if r is not None else {"crash": "no backend"} for r in replies]
 
-    def _batch(self, language: str, root: Path, items: list[tuple[int, dict]], timeout: float) -> dict[int, dict]:
+    def _batch(self, language: str, root: Path, items: list[tuple[int, dict]],
+               timeout: float) -> tuple[dict[int, dict], bool]:
+        """The replies by case number, and whether the process ran out of time."""
         stdin = "".join(json.dumps({"id": i, "unit": c["unit"], "input": c["input"]}) + "\n" for i, c in items)
-        result = self.launch(BACKENDS[language].run_argv(), root, stdin=stdin, timeout=timeout)
+        result = self.launch(BACKENDS[language].run_argv(), root, stdin=stdin, timeout=timeout,
+                             output_limit=RUN_OUTPUT_BYTES)
         replies: dict[int, dict] = {}
         for line in result.raw_stdout.split(b"\n"):  # NDJSON: a JSON string may hold U+2028 or U+0085 raw
             parsed = wire_reply(line)
@@ -236,6 +324,8 @@ class Runner:
                 replies[items[0][0]] = {"sentinel": True}
             elif result.timed_out:
                 replies[items[0][0]] = {"timeout": True}
+            elif result.flooded:
+                replies[items[0][0]] = {"crash": "output limit exceeded"}
             else:
                 replies[items[0][0]] = {"crash": (result.stderr or "process died")[-400:]}
-        return replies
+        return replies, result.timed_out

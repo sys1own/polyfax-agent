@@ -35,6 +35,8 @@ def describe(event: dict[str, Any]) -> str:
         elif event.get("wave") is not None:
             detail = f" wave {event['wave']}: {', '.join(event.get('units', []))}"
         return f"Mode: {_NAMES.get(event['mode'], event['mode'])}{detail}"
+    if kind == "stage":
+        return event["text"]
     if kind == "gate":
         return "Five-stage specification audit " + ("passed" if event["passed"] else "reported findings")
     if kind == "plan":
@@ -46,7 +48,7 @@ def describe(event: dict[str, Any]) -> str:
     if kind == "gates":
         if event.get("ok"):
             return f"Wave {event['wave']}: all overlay gates passed"
-        return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:700]}"
+        return f"Wave {event['wave']}: gate failed - {event.get('detail', '')[:1000]}"
     if kind == "wave_commit":
         return f"Wave {event['wave']} committed: {', '.join(event['units'])} (root {event['wave_root'][:12]})"
     if kind == "wave_recheck":

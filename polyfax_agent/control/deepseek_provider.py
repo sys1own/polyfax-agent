@@ -447,11 +447,12 @@ class Provider:
         self._observe("done", **asdict(self.calls[-1]))
         return value
 
-    def warm(self, role: str, system: str, shared: str, *, label: str) -> None:
+    def warm(self, role: str, system: str, shared: str, *, label: str) -> bool:
         """Send the context that the next calls of `role` share, so that the first of them already finds it in the
-        provider's cache. The reply is not wanted; a failure only means those calls pay full price."""
+        provider's cache. The reply is not wanted; a failure only means those calls pay full price. True when
+        the context was sent, so that those calls need not wait for one another."""
         if not getattr(self.transport, "supports_prefix_cache", False):
-            return
+            return False
         model = self.model(role)
         payload: dict[str, Any] = {
             "model": model, "response_format": {"type": "json_object"}, "max_tokens": PREFIX_TOKENS,
@@ -468,14 +469,14 @@ class Provider:
         try:
             hold = self.governor.reserve(role, model, estimated, PREFIX_TOKENS)
         except BudgetExhausted:
-            return
+            return False
         try:
             self._observe("start", role=role, model=model, label=label)
             done = self._complete(payload, label)
         except ProviderError as exc:
             self.governor.release(hold)
             log.warning("%s failed: %s", label, exc)
-            return
+            return False
         except BaseException:
             self.governor.release(hold)
             raise
@@ -484,6 +485,7 @@ class Provider:
                                      usd, True, label, "", done.finish_reason, PREFIX_TOKENS, "",
                                      done.reasoning_tokens))
         self._observe("done", **asdict(self.calls[-1]))
+        return True
 
     @property
     def unparsed_reply(self) -> str:

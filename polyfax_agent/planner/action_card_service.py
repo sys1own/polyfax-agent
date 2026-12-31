@@ -1201,14 +1201,14 @@ class PlannerService:
     def _asked(cls, mode: str, sections: dict[str, str]) -> str:
         return "".join(cls._parts(mode, sections))
 
-    def _warm(self, payload: dict[str, Any], mode: str, sections: dict[str, str]) -> None:
+    def _warm(self, payload: dict[str, Any], mode: str, sections: dict[str, str]) -> bool:
         """Before a set of readings: no earlier call of that model has seen the contract, so the first reading would
         pay for all of it, and so would those sent right behind it."""
         head, _ = self._parts(mode, sections)
         if mode != "REVIEW" or not head or self.provider_for is None:
-            return
-        self._provider(payload).warm("planner", PLANNER_PROTOCOL, self._prefix(payload) + head,
-                                     label="plan:review:prefix")
+            return False
+        return self._provider(payload).warm("planner", PLANNER_PROTOCOL, self._prefix(payload) + head,
+                                            label="plan:review:prefix")
 
     def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str],
               stop: threading.Event | None = None, **how: Any) -> dict[str, Any]:
@@ -1274,17 +1274,18 @@ class PlannerService:
         if not jobs:
             return []
         # The batches share a long prefix that did not exist until now. Sent together they would all miss the
-        # provider's cache, so the first goes alone and the rest reuse what it wrote.
+        # provider's cache, so something writes it first: a warm-up call, after which every batch can run at once,
+        # or else the first batch alone. A warm-up pays for itself only when batches then run side by side.
         if len(jobs) > 1:
-            self._warm(payload, *jobs[0][:2])
-            first = one(jobs[0])
-            rest = jobs[1:]
-            width = self._width(payload, rest)
+            ahead: list[Any] = []
+            if not (self._width(payload, jobs) > 1 and self._warm(payload, *jobs[0][:2])):
+                ahead, jobs = [one(jobs[0])], jobs[1:]
+            width = self._width(payload, jobs)
             if width < 2:
-                return [first, *(one(job) for job in rest)]
+                return [*ahead, *(one(job) for job in jobs)]
             with ThreadPoolExecutor(width, thread_name_prefix="polyfax-planner") as pool:
                 try:
-                    return [first, *pool.map(one, rest)]
+                    return [*ahead, *pool.map(one, jobs)]
                 except KeyboardInterrupt:
                     stop.set()
                     raise

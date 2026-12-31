@@ -177,6 +177,16 @@ class BuilderOrchestrator:
         if self.hook:
             self.hook(event)
 
+    def stage(self, text: str, **data: Any) -> None:
+        """What is being checked now. The log and the "Still working" line read it."""
+        self.emit("stage", text=text, **data)
+
+    def _cancelled(self) -> bool:
+        """Stop, not Pause: it ends the build, test or mutant run in flight."""
+        cancel = self.provider.cancel_event if self.provider else None
+        return (cancel is not None and cancel.is_set()) \
+            or (self.halt_requested is not None and self.halt_requested() == "stop")
+
     def mode(self, mode: Mode, **data: Any) -> None:
         self.emit("mode", mode=mode.value, **data)
 
@@ -266,7 +276,7 @@ class BuilderOrchestrator:
         self._write("oracle_pack.json", self.locked.oracle_pack.model_dump(mode="json"))
         self._write("assumptions.json", self.locked.assumptions.model_dump(mode="json"))
         scratch = Path(tempfile.mkdtemp(prefix="polyfax_run_"))
-        sandbox = Sandbox(scratch / "sandbox")
+        sandbox = Sandbox(scratch / "sandbox", cancelled=self._cancelled)
         try:
             self._recall(sealed_before)
             self._checkpoint("RUNNING")
@@ -424,7 +434,8 @@ class BuilderOrchestrator:
         ws = workspace_from_design(self.design)
         cases = oracle_cases(self.design)
         harness = Harness(ws, self.design, runner, scratch / "overlay", cases,
-                          policy=self.locked.oracle_pack.mutation_policy, max_mutants=self.config.max_mutants)
+                          policy=self.locked.oracle_pack.mutation_policy, max_mutants=self.config.max_mutants,
+                          notify=self.stage)
         kept = {**self.pinned, **self._restorable()}
         committed = [n for n in self._committed_names() if n in kept or ws.units[n].lane == "DETERMINISTIC_EMITTER"]
         waves = harness.waves()
@@ -831,6 +842,7 @@ class BuilderOrchestrator:
                 inputs = synthesizer.falsify(unit)
             except BudgetExhausted:
                 skipped = "budget"
+            self.stage(f"Dual audit: probing {name} with very large integers...", stage=f"near_max:{name}")
             found = list(harness.near_max_violations(name))
             if found:
                 self.emit("near_max_probe", unit=name, confirmed=len(found))
@@ -838,9 +850,7 @@ class BuilderOrchestrator:
                 self.emit("dual_skipped", unit=name, reason=skipped)
             else:
                 self.critic_inputs += inputs
-                execute = lambda cases: harness.runner.run_cases(ws, harness.current, cases)  # noqa: E731
-                confirmed = dual_falsifier.replay(ws, unit, inputs, execute, "LLM_DUAL_CRITIC", spec.preconditions,
-                                                  spec.postconditions)
+                confirmed = harness.falsify(name, inputs, "LLM_DUAL_CRITIC")
                 self.dual_checked.add(name)
                 self.emit("dual", unit=name, proposed=len(inputs), confirmed=len(confirmed))
                 found = [*confirmed, *found]
@@ -1037,6 +1047,7 @@ class BuilderOrchestrator:
                     self._bug_certificate(Failure(failing_stage, None, (name,), detail, failure), [name]), 0x21)
 
     def _certify(self, harness: Harness, ws, cases: list[dict[str, Any]]) -> None:
+        self.stage(f"Certifying: running all {len(cases)} locked cases on the final tree...", stage="certify")
         replies = harness.runner.run_cases(ws, harness.current, cases)
         passed = sum(case_passes(r, c["expect"]) for r, c in zip(replies, cases, strict=True))
         hidden = list(self.config.hidden_cases)
@@ -1053,11 +1064,9 @@ class BuilderOrchestrator:
                                                              harness.code[name].imports),
                                self._dependencies(harness, name))
             for name, unit in ws.units.items() if name in harness.code)
-        execute = lambda batch: harness.runner.run_cases(ws, harness.current, batch)  # noqa: E731
         surviving = sum(
-            len(dual_falsifier.replay(
-                ws, unit, [json.loads(w.input_jcs) for w in self._witness_pool() if w.unit_uid == unit.uid],
-                execute, "HOST_FUZZER", harness.specs[name].preconditions, harness.specs[name].postconditions))
+            len(harness.falsify(
+                name, [json.loads(w.input_jcs) for w in self._witness_pool() if w.unit_uid == unit.uid]))
             for name, unit in ws.units.items())
         units = []
         for name, unit in ws.units.items():

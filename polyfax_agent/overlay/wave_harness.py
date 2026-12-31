@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from polyfax_agent.consistency.autospec_gate import handles_wire_overflow
 from polyfax_agent.emitters.model import WIRE_INT_MAX, Unit, Workspace, drop_nulls
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.workspace import (
+    RUN_SECONDS,
     Runner,
     UnitCode,
     clone_tree,
@@ -30,12 +33,56 @@ from polyfax_agent.overlay.workspace import (
 from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
 from polyfax_agent.schemas.control_contracts import DualFalsifierWitness
 from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.errors import ToolchainFault
 from polyfax_agent.storage.sealing import Tag, canonical_jcs, seal_bytes, seal_jcs
 from polyfax_agent.verify_core import ast_guard, dq_router, dual_falsifier, leak_scanner, mutation_audit, predicates
 from polyfax_agent.verify_core.compare import values_equal
 from polyfax_agent.verify_core.gates import UnitEvidence
 
 _DEAD = ("crash", "sentinel", "timeout")
+MUTANT_SECONDS = 2.5  # one batch against a faulty copy: one that loops for ever is found out at once
+MUTATION_SECONDS = 120.0  # the whole mutation audit of one unit
+FUZZ_SECONDS = 45.0  # the host fuzzer on one unit
+PROGRESS_MUTANTS, PROGRESS_SECONDS = 4, 5.0
+# Too large to loop up to in time, and far from any overflow: what a nested integer is set to by the last probes.
+LARGE_VALUE, LARGE_PROBES = 10**9, 60
+TIMEOUT_GUIDANCE = (f" TIMEOUT: the unit did not answer within {RUN_SECONDS:g}s. Every input its contract admits must "
+                    "be answered quickly, however large its numbers are: never loop once per unit of time or up to a "
+                    "value taken from the input; go from one event to the next, and stop with a result or a declared "
+                    "error when nothing can change any more.")
+
+
+class _Hang(Exception):
+    """The unit under test did not answer one input in time."""
+
+    def __init__(self, value: Any):
+        super().__init__("the unit hung")
+        self.value = value
+
+
+def _int_paths(value: Any, at: tuple[str | None, ...] = ()) -> set[tuple[str | None, ...]]:
+    """Where the integers of an input are; None stands for every element of a list."""
+    if isinstance(value, dict):
+        return {path for key, item in value.items() for path in _int_paths(item, (*at, key))}
+    if isinstance(value, list):
+        return {path for item in value for path in _int_paths(item, (*at, None))}
+    return {at} if type(value) is int else set()
+
+
+def _with_large(value: Any, path: tuple[str | None, ...]) -> Any:
+    if not path:
+        return LARGE_VALUE if type(value) is int else value
+    step, rest = path[0], path[1:]
+    if step is None:
+        return [_with_large(item, rest) for item in value] if isinstance(value, list) else value
+    if isinstance(value, dict) and step in value:
+        return {**value, step: _with_large(value[step], rest)}
+    return value
+
+
+def _out_of_time(what: str, name: str) -> ToolchainFault:
+    return ToolchainFault(f"{what} of {name} did not finish within its time limit on this machine",
+                          "WALL_CLOCK_EXCEEDED", (what, name))
 
 
 @dataclass
@@ -110,12 +157,13 @@ def failure_line(outcome: WaveOutcome) -> str:
     if outcome.failure.stage == "STAGE_4" and outcome.refuted:
         more = len(outcome.refuted) - 1
         return case_line(outcome.refuted[0]) + (f" (and {more} more case(s))" if more else "")
-    found = re.match(r"(?s)counterexample input=(.*?) observed=(.*?) violates=(.*)", outcome.failure.slice)
+    found = re.match(r"(?s)counterexample input=(.*?) observed=(.*?) violates=(\S*.*)", outcome.failure.slice)
     if found:
         value, observed, rest = found.groups()
         return (f"unit {', '.join(outcome.failure.unit_names)}: input {value[:200]} observed {observed[:200]} "
                 f"violates {rest[:160]}")
-    return outcome.failure.slice[:300]
+    # A compiler error needs its `expected .., found ..` and `help:` lines, which follow the first 300 characters.
+    return outcome.failure.slice[:900 if outcome.failure.stage == "STAGE_3" else 300]
 
 
 def _wire_violation_guidance(observed: str, unit: Unit | None = None) -> str:
@@ -153,6 +201,8 @@ def refutation(witness: DualFalsifierWitness, postconditions: tuple[str, ...], *
         text += f", which requires: {postconditions[int(index)]}"
     elif witness.violated_id == "SCHEMA_VIOLATION" or "schema_violation" in witness.observed_jcs:
         text += _wire_violation_guidance(witness.observed_jcs, unit)
+    elif witness.violated_id == "TIMEOUT":
+        text += TIMEOUT_GUIDANCE
     return text
 
 
@@ -164,6 +214,8 @@ def describe(case: dict[str, Any], reply: dict[str, Any], *, unit: Unit | None =
         f'"{key}": {compact(value, 200)}' for key, value in record.items()) + "}"
     if "schema_violation" in reply:
         text += _wire_violation_guidance(str(reply["schema_violation"]), unit)
+    if "timeout" in reply:
+        text += TIMEOUT_GUIDANCE
     return text
 
 
@@ -172,8 +224,10 @@ class Harness:
 
     def __init__(self, ws: Workspace, design: BuildSpec, runner: Runner, workdir: Path,
                  cases: list[dict[str, Any]], *, policy: MutationAdequacyPolicy | None = None,
-                 extra_imports: tuple[str, ...] = (), max_mutants: int | None = None):
+                 extra_imports: tuple[str, ...] = (), max_mutants: int | None = None,
+                 notify: Callable[..., None] | None = None):
         self.ws, self.design, self.runner, self.cases = ws, design, runner, cases
+        self.notify = notify
         self.policy = policy or MutationAdequacyPolicy()
         if max_mutants:
             self.policy = self.policy.model_copy(update={"max_mutants_per_unit": max_mutants})
@@ -210,6 +264,37 @@ class Harness:
     def cases_for(self, names: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
         wanted = set(names)
         return [c for c in self.cases if c["unit"] in wanted]
+
+    def _stage(self, names: list[str] | tuple[str, ...], stage: str, said: str) -> None:
+        """Say what is being checked now, so that minutes of verification are never silent."""
+        if self.notify:
+            wave = next((i for i, wave in enumerate(self.waves()) if set(names) & set(wave)), 0)
+            self.notify(f"Wave {wave}: {said}", stage=stage, wave=wave)
+
+    def falsify(self, name: str, inputs: list[Any], source: str = "HOST_FUZZER", *, root: Path | None = None,
+                deadline: float | None = None) -> list[DualFalsifierWitness]:
+        """`dual_falsifier.replay` against a built tree. The first input the unit hangs on is its counterexample,
+        and no further input is paid for."""
+        unit, spec = self.ws.units[name], self.specs[name]
+
+        def execute(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            replies = self.runner.run_cases(self.ws, root or self.current, cases, max_hangs=1, deadline=deadline)
+            for case, reply in zip(cases, replies, strict=True):
+                if "timeout" in reply:
+                    raise _Hang(case["input"])
+            if any("not_run" in reply for reply in replies):
+                raise _out_of_time("host_fuzzer", name)
+            return replies
+
+        try:
+            return dual_falsifier.replay(self.ws, unit, inputs, execute, source, spec.preconditions,
+                                         spec.postconditions)
+        except _Hang as hang:
+            return [self._hung(name, hang.value, source)]
+
+    def _hung(self, name: str, value: Any, source: str = "HOST_FUZZER") -> DualFalsifierWitness:
+        return DualFalsifierWitness(unit_uid=self.ws.units[name].uid, source=source, input_jcs=canonical_jcs(value),
+                                    observed_jcs=canonical_jcs({"timeout": True}), violated_id="TIMEOUT")
 
     # ---- ladder ----------------------------------------------------------------------------------------
 
@@ -264,6 +349,7 @@ class Harness:
         outcome.stages_passed = 2
 
         # Stage 3: unified native build.
+        self._stage(names, "compile", f"compiling unified workspace ({', '.join(ws.languages)})...")
         built = self.runner.build(ws, self.staging)
         if not built.ok:
             blamed = tuple(n for n in names if unit_source(ws, ws.units[n], codes.get(n))[0].split("/")[-1]
@@ -274,12 +360,13 @@ class Harness:
 
         # Stage 4: wave-local locked cases.
         local = self.cases_for(names)
+        self._stage(names, "cases", f"running {len(local)} locked cases...")
         replies = self.runner.run_cases(ws, self.staging, local)
         wrong = []
         for case, reply in zip(local, replies, strict=True):
             post = self.specs[case["unit"]].postconditions
             bad_post = "ok" in reply and not all(predicates.evaluate(p, case["input"], reply["ok"]) for p in post)
-            if not case_passes(reply, case["expect"]) or bad_post:
+            if "not_run" not in reply and (not case_passes(reply, case["expect"]) or bad_post):
                 wrong.append((case, reply))
         if wrong:
             outcome.refuted = tuple({"unit": c["unit"], "case_id": c.get("case_id", ""), "input": c["input"],
@@ -299,7 +386,13 @@ class Harness:
             if shortcut:
                 return self._fail(outcome, "STAGE_4", (name,), f"hard-coded fixture values: {shortcut}",
                                   counterexample=f"lookup table over {shortcut}")
-            report = self._mutation(name, codes[name])
+            try:
+                report = self._mutation(name, codes[name])
+            except _Hang as hang:  # the candidate itself, on an input its contract admits
+                witness = self._hung(name, hang.value)
+                outcome.witnesses = (witness,)
+                text = refutation(witness, self.specs[name].postconditions, unit=unit)
+                return self._fail(outcome, "STAGE_4", (name,), text[:1200], counterexample=text[:1200])
             outcome.mutation[name] = report
             if not report.adequate:
                 weak.append((name, report))
@@ -315,24 +408,23 @@ class Harness:
         # Stage 5: cumulative integration, witness pool, host fuzzer.
         earlier = self.cases_for(self.committed)
         for case, reply in zip(earlier, self.runner.run_cases(ws, self.staging, earlier), strict=True):
-            if not case_passes(reply, case["expect"]):
+            if "not_run" not in reply and not case_passes(reply, case["expect"]):
                 detail = describe(case, reply, unit=ws.units[case["unit"]])
                 return self._fail(outcome, "STAGE_5", (case["unit"],), "integration regression: " + detail,
                                   counterexample=detail,
                                   interface_parity=0.0 if "schema_violation" in reply else 1.0)
-        execute = lambda cases: self.runner.run_cases(ws, self.staging, cases)  # noqa: E731
         found: list[DualFalsifierWitness] = []
         fuzzed: set[str] = set()
         for name in names:
             unit, spec = ws.units[name], self.specs[name]
+            self._stage(names, f"fuzz:{name}", f"host fuzzer on {name}...")
+            deadline = time.monotonic() + FUZZ_SECONDS
             replay = [json.loads(w.input_jcs) for w in pool if w.unit_uid == unit.uid]
-            found += dual_falsifier.replay(ws, unit, replay, execute, "HOST_FUZZER", spec.preconditions,
-                                           spec.postconditions)
-            if dual_falsifier.admitted(ws, unit, dual_falsifier.fuzz_inputs(ws, unit, fuzz_seeds, 30),
-                                       spec.preconditions):
+            found += self.falsify(name, replay, root=self.staging, deadline=deadline)
+            inputs = dual_falsifier.fuzz_inputs(ws, unit, fuzz_seeds, 30)
+            if dual_falsifier.admitted(ws, unit, inputs, spec.preconditions):
                 fuzzed.add(name)
-                found += dual_falsifier.fuzz(ws, unit, execute, fuzz_seeds, 30, spec.preconditions,
-                                             spec.postconditions)
+                found += self.falsify(name, inputs, root=self.staging, deadline=deadline)
         if found:
             first = min(found, key=lambda w: len(w.input_jcs))
             outcome.witnesses = tuple(found[:4])
@@ -396,34 +488,45 @@ class Harness:
                   *dual_falsifier.boundary_probes(self.ws.schema(unit.in_type), seeds, [])]
         usable = dual_falsifier.admitted(self.ws, unit, inputs, spec.preconditions)
         distinct = list({json.dumps(value): value for value in usable}.values())  # one run per spelling
+        # A hang is an answer here, so every input is run: one left out would look like a disagreement.
         return dual_falsifier.split_answers(
-            names, distinct, lambda cases: self.runner.run_cases(self.ws, self.current, cases))
+            names, distinct,
+            lambda cases: self.runner.run_cases(self.ws, self.current, cases, max_hangs=len(cases)))
 
     def near_max_violations(self, name: str) -> list[DualFalsifierWitness]:
         """Host probes at the top of the safe integer range: a crash, a timeout, a false postcondition or an
         undeclared error there is a defect. A declared code used for the wrong reason cannot be seen from outside."""
         unit, spec = self.ws.units[name], self.specs[name]
-        found = dual_falsifier.replay(
-            self.ws, unit, self._near_max_inputs(name),
-            lambda cases: self.runner.run_cases(self.ws, self.current, cases), "HOST_FUZZER", spec.preconditions,
-            spec.postconditions)
+        found = self.falsify(name, self._near_max_inputs(name))
         # A result beyond the wire range is the contract's fault unless it declares a code for that.
         return [w for w in found if handles_wire_overflow(unit, spec)
                 or w.violated_id not in ("SCHEMA_VIOLATION", "OUTPUT_SCHEMA")]
 
+    def _large_inputs(self, name: str) -> list[Any]:
+        """Each integer inside a list or a record of a locked case made large, one place at a time: a unit that steps
+        once per unit of time answers small cases at once and never comes back from these."""
+        probes: dict[str, Any] = {}
+        for case in self.cases_for((name,)):
+            if "ok" in case["expect"]:
+                for path in sorted(_int_paths(case["input"]), key=repr):
+                    if len(path) > 1:  # top-level fields are probed at the top of the safe range below
+                        value = _with_large(case["input"], path)
+                        probes.setdefault(canonical_jcs(value), value)
+        return list(probes.values())[:LARGE_PROBES]
+
     def _near_max_inputs(self, name: str) -> list[Any]:
         """Each pair of integer fields at the top of the safe range, the rest as in a locked case: an intermediate
-        that overflows, or a clamp applied too late, only shows there."""
+        that overflows, or a clamp applied too late, only shows there. Nested integers are made large instead."""
         fields = [f for f, ref in self.ws.fields(self.ws.units[name].in_type) if ref.kind == "int"]
         cases = self.cases_for((name,))
         if not fields or not cases:
-            return []
+            return self._large_inputs(name)
         base = next((c["input"] for c in cases if "ok" in c["expect"]), cases[0]["input"])
         probes = []
         for first in fields:
             for second in [f for f in fields if f != first] or [first]:
                 probes += [{**base, first: WIRE_INT_MAX, second: other} for other in (1, WIRE_INT_MAX)]
-        return probes[:40]
+        return probes[:40] + self._large_inputs(name)
 
     def commit(self, outcome: WaveOutcome, codes: dict[str, UnitCode]) -> str:
         """Atomically promote the verified staging tree."""
@@ -482,26 +585,60 @@ class Harness:
             self.ws.schema(unit.in_type), [c["input"] for c in cases], constants)
             if all(predicates.evaluate(p, v) for p in spec.preconditions)]
 
+        unevaluated: list[str] = []
+
         def evaluate(mutants: list[mutation_audit.Mutant]) -> list[str]:
-            expected = self.runner.run_cases(self.ws, self.staging, probes)
+            began = time.monotonic()
+            deadline = began + MUTATION_SECONDS
+            said, at = 0, began
+
+            def progress(done: int) -> None:
+                nonlocal said, at
+                now = time.monotonic()
+                if done in (0, len(mutants)) or done - said >= PROGRESS_MUTANTS or now - at >= PROGRESS_SECONDS:
+                    said, at = done, now
+                    self._stage((name,), f"mutation:{name}",
+                                f"mutation audit on {name} ({done}/{len(mutants)} mutants, {now - began:.0f}s)...")
+
+            progress(0)
+            expected = self.runner.run_cases(self.ws, self.staging, probes, max_hangs=1, deadline=deadline)
+            for probe, reply in zip(probes, expected, strict=True):
+                if "timeout" in reply:
+                    raise _Hang(probe["input"])
+            # A faulty copy is only called equivalent when the candidate answered every probe it is compared on.
+            complete = bool(probes) and not any("not_run" in reply for reply in expected)
             clone_tree(self.staging, self.mutants)
             # Callees in other languages are called as built programs, which the clone leaves out.
             if (self.staging / "bin").is_dir():
                 shutil.copytree(self.staging / "bin", self.mutants / "bin", dirs_exist_ok=True)
-            results = []
-            for mutant in mutants:
-                relative, content = unit_source(self.ws, unit, UnitCode(mutant.body, code.imports))
-                write_text(self.mutants, relative, content)
-                if not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+            codes = [UnitCode(mutant.body, code.imports) for mutant in mutants]
+            refused = self.runner.unviable_bodies(self.ws, self.mutants, unit, codes)
+            results: list[str] = []
+            for number, mutant in enumerate(mutants):
+                progress(number)
+                if time.monotonic() > deadline:  # counted against the cases, never for them
+                    unevaluated.append(mutant.mutant_id)
+                    results.append("survived")
+                    continue
+                if refused is not None and number in refused:
                     results.append("unviable")
                     continue
-                replies = self.runner.run_cases(self.ws, self.mutants, cases, timeout=10)
+                relative, content = unit_source(self.ws, unit, codes[number])
+                write_text(self.mutants, relative, content)
+                if refused is None and not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+                    results.append("unviable")
+                    continue
+                # Every case is run, so that a copy which hangs on some and answers others wrongly is still caught by
+                # the contract. Only an audit half way through its time stops paying for one that keeps hanging.
+                patient = time.monotonic() - began < MUTATION_SECONDS / 2
+                replies = self.runner.run_cases(self.ws, self.mutants, cases, timeout=MUTANT_SECONDS,
+                                                max_hangs=len(cases) if patient else 2, deadline=deadline)
                 wrong = dead = ill_typed = False
                 for case, reply in zip(cases, replies, strict=True):
                     if "schema_violation" in reply:
                         ill_typed = True  # a static language would have refused to compile this mutant
                     elif any(k in reply for k in _DEAD):
-                        dead = True
+                        dead = True  # a hang is a death: it is never counted as a contract kill
                     elif not case_passes(reply, case["expect"]) or ("ok" in reply and not all(
                             predicates.evaluate(p, case["input"], reply["ok"]) for p in spec.postconditions)):
                         wrong = True
@@ -511,10 +648,17 @@ class Harness:
                 if ill_typed:
                     results.append("unviable")
                     continue
-                observed = self.runner.run_cases(self.ws, self.mutants, probes, timeout=20)
-                identical = all(dual_falsifier.same_reply(a, b) for a, b in zip(expected, observed, strict=True))
+                observed = self.runner.run_cases(self.ws, self.mutants, probes, timeout=MUTANT_SECONDS,
+                                                 max_hangs=1, deadline=deadline)
+                identical = complete and all(
+                    "not_run" not in b and dual_falsifier.same_reply(a, b)
+                    for a, b in zip(expected, observed, strict=True))
                 results.append("equivalent" if identical else "survived")
+            progress(len(mutants))
             return results
 
-        return mutation_audit.audit(unit.language, code.body, unit.errors, 1.0, evaluate, self.policy,
-                                    security_boundary=spec.security_boundary)
+        report = mutation_audit.audit(unit.language, code.body, unit.errors, 1.0, evaluate, self.policy,
+                                      security_boundary=spec.security_boundary)
+        if unevaluated and not report.adequate:  # an unfinished audit may pass a unit, never fail its code
+            raise _out_of_time("mutation_audit", name)
+        return report

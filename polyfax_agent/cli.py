@@ -300,7 +300,9 @@ def _finish(context: Context, result: RunResult, as_json: bool) -> None:
 def _run(context: Context, approval: Approval, *, run_id: str, session_id: str, repo: str | None,
          hidden: list[dict], budget: float, as_json: bool) -> None:
     def progress(event: dict) -> None:
-        if not as_json and event["type"] in ("mode", "wave_commit", "gates", "repair_attempt", "escalation"):
+        if not as_json and event["type"] == "stage":
+            click.echo(f"  [stage] {event['text']}", err=True)
+        elif not as_json and event["type"] in ("mode", "wave_commit", "gates", "repair_attempt", "escalation"):
             detail = " ".join(f"{k}={v}" for k, v in event.items() if k not in ("type", "wave_root", "detail"))
             click.echo(f"  [{event['type']}] {detail}", err=True)
 

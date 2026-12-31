@@ -153,6 +153,9 @@ class Synthesizer:
         if unit.language == "cpp20":
             header += (f"\nSIGNATURE: {unit.out_type} {unit.name}(const {unit.in_type}& input). Inside it, In is "
                        f"{unit.in_type} and Out is {unit.out_type}.")
+        if unit.language == "rust":
+            header += (f"\nThe body returns Result<{unit.out_type}, &'static str>: every branch ends with Ok(out), "
+                       "with no semicolon after it, or with return Ok(out);")
         role = "role2_translator" if guidance else "role3_compiler"
         return role, header, {"ARCHITECT GUIDANCE": guidance, "PREVIOUS FAILURE": failure, "PREVIOUS BODY": previous}
 

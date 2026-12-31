@@ -29,6 +29,8 @@ from polyfax_agent.emitters.model import (
     Unit,
     Workspace,
     drop_nulls,
+    parse_signature,
+    parse_type,
     violations,
 )
 from polyfax_agent.sandbox import z3_worker
@@ -509,6 +511,34 @@ def name_problems(design: BuildSpec) -> list[str]:
     return [f"DANGLING_SYMBOL_REF: {line}; choose another name everywhere it is used" for line in said]
 
 
+def dangling_references(design: BuildSpec) -> list[str]:
+    """Every type and unit a greenfield design names and does not declare, all in one pass: building the workspace
+    stops at the first, so each of the others would cost the planner one more redraft."""
+    said = []
+    for type_name, fields in design.types.items():
+        for name, written in fields.items():
+            try:
+                parse_type(written, design.types)
+            except PreflightError as exc:
+                line = f"types {type_name}.{name}: {str(exc).removeprefix('DANGLING_SYMBOL_REF: ')}"
+                if written.strip().rstrip("?") not in line:
+                    line += f" in {written!r}"
+                if re.search(r"(map|dict|Map|Record)\s*[<\[{][^>\]}]*,", written):
+                    line += " (a map is written map<T>; its keys are always strings)"
+                said.append(line)
+    names = {u.name for u in design.units}
+    for unit in design.units:
+        try:
+            _, in_type, out_type, _ = parse_signature(unit.signature)
+        except PreflightError:
+            continue  # building the workspace names a signature it cannot read
+        said += [f"{unit.name} uses unknown type {type_name}; a unit takes and returns one record type declared in "
+                 "types, never a bare scalar or list" for type_name in dict.fromkeys((in_type, out_type))
+                 if type_name not in design.types]
+        said += [f"{unit.name} calls unknown unit {callee}" for callee in unit.callees if callee not in names]
+    return said
+
+
 def _renamed_spec(value: Any, fields: dict[str, str]) -> Any:
     """An emitter spec names fields as the value of "name" or "var", and as the keys of "outputs"."""
     if isinstance(value, list):
@@ -582,6 +612,9 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
     elif not design.units:
         if not outcome.contradictions:
             outcome.fail(1, "DANGLING_SYMBOL_REF", "the design has no units")
+    elif greenfield and (dangling := dangling_references(design)):
+        for line in dangling:
+            outcome.fail(1, "DANGLING_SYMBOL_REF", line[:400])
     elif greenfield:
         try:
             workspace = workspace_from_design(design)

@@ -82,8 +82,10 @@ Reply:
                   "statement": str}],
  "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
-CamelCase. InType and OutType in a signature are always record names declared in "types", never a bare scalar
-or list: a function of one integer takes a record such as {"value": "int"} and returns one. Every record type
+CamelCase. InType and OutType in a signature are always record names declared as top-level keys of "types",
+never a bare scalar or list: a function of one integer takes a record such as {"value": "int"} and returns one.
+That is the whole type syntax. map<T> names only the value type and its keys are strings: never write map<K,V>,
+dict[K,V], Record<K,V> or "string,int". For a map with another kind of key use a list of {key, value} records. Every record type
 named in any unit signature or field type MUST exist in "types" (never leave a dangling type name).
 Every entry of "types" is a record of fields. An enum, a list or a scalar is never a type of its own: write it on
 the field that holds it.
@@ -91,6 +93,13 @@ Declare an error code only when some input that fits the declared types and the 
 a case can show it: a value typed enum:.. or bool can never be invalid, and an integer outside the wire range cannot
 be sent, so no error can be raised for one (to refuse large values, name a smaller bound). A unit that must refuse an unknown status or
 kind takes it as int or string.
+Every input that fits the declared types and the preconditions has an answer the unit reaches quickly, however
+large its numbers are. Where a request can never be satisfied (a demand above a capacity, a target that cannot be
+reached), declare an error code for it and say in "spec" when it is checked: never leave an algorithm to wait for
+it. Describe work from one event to the next, never once per unit of time or up to a value taken from the input.
+The builder follows "spec" to the letter, so never write "for every integer t", "increment by 1" or "repeat until
+it fits" there. Name the few points to try or to check instead: the earliest start is 0 or the end of something
+already placed, and a total over time only changes where something starts or ends.
 RESERVED NAMES. The builder refuses a field or unit name that is a keyword or built-in of any target language. Never
 use one of these as either; pick a longer name instead (packet_byte, record_type, default_value):
 <<RESERVED>>.
@@ -364,7 +373,9 @@ Add cases, from the contract alone, that pin its boundaries and branches down. R
 "SURVIVING CHANGES" says which kinds of change no existing case noticed. For each unit listed, work through
 every comparison (length checks too, see MODE: CASES), threshold, clamp and returned literal of its spec and add the boundary triples, zero and
 extreme values, and branch-telling outputs that are not covered yet. Write anything long as a repeat marker (see
-MODE: CASES). Only add cases with inputs that no
+MODE: CASES). A guard that nothing exercises is often a rule about names rather than numbers: for every "must exist",
+"must be unique" and "non-empty" rule of the spec, and every list it applies to, add a case whose input breaks that
+rule and no other. Only add cases with inputs that no
 existing case uses; you cannot change or remove one, and the contract stays as it is. Never write an expected
 value that the spec does not imply. A case you add must hold for every correct implementation: recompute it from the spec, and keep
 each input within the types the spec parses it into (an integer flag never succeeds with "4.5").

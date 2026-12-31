@@ -46,7 +46,7 @@ class LanguageUnavailable(ToolchainFault):
 
 
 class CallCancelled(PolyfaxError):
-    """The operator stopped the run while a model call was in flight."""
+    """The operator stopped the run while a model call or a build step was in flight."""
 
     exit_code = PolyfaxExitCode.STALLED_OR_ESCALATION_HALT
 

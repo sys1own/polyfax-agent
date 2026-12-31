@@ -43,7 +43,9 @@ from polyfax_agent.schemas.errors import IntegrityError, ProviderError
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import ast_guard, dual_falsifier, leak_scanner, mutation_audit, predicates
 
-SECONDS = 180.0  # for all the faulty copies of one draft; what is found by then is used
+SECONDS = 60.0  # for all the faulty copies of one draft; what is found by then is used
+UNIT_SECONDS = 15.0  # and for those of one unit, so that no unit takes another's time
+MUTANT_SECONDS = 2.0  # one batch against a faulty copy
 MAX_NEW_CASES = 10  # per unit
 NEAR_INPUTS = 2500
 MAX_SEED_CHARS = 4000  # a case that spells out a length limit is not worth thousands of variations
@@ -147,37 +149,48 @@ def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, 
 def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: UnitDesign, code: UnitCode,
                 cases: list[dict[str, Any]], deadline: float, found: Rehearsal) -> None:
     unit = ws.units[spec.name]
-    agreed = [case for case, reply in zip(cases, runner.run_cases(ws, root, cases, timeout=10), strict=True)
+    began = time.monotonic()
+    deadline = min(deadline, began + UNIT_SECONDS)
+    if began >= deadline:
+        return
+    agreed = [case for case, reply in zip(cases, runner.run_cases(ws, root, cases), strict=True)
               if case_passes(reply, case["expect"])]
 
     probes = [{"unit": spec.name, "input": v} for v in probe_inputs(
         ws.schema(unit.in_type), [c["input"] for c in cases], code.body, spec.preconditions)]
-    original = [_answer(reply, spec, unit, probe["input"]) for probe, reply in
-                zip(probes, runner.run_cases(ws, root, probes, timeout=30, retry=False), strict=True)]
+    replies = runner.run_cases(ws, root, probes, max_hangs=2, deadline=began + (deadline - began) / 2)
+    original = [_answer(reply, spec, unit, probe["input"]) for probe, reply in zip(probes, replies, strict=True)]
+    # A faulty copy is only asked what the first body answered: nothing else could tell the two apart.
+    answered = [at for at, text in enumerate(original) if text is not None]
+    asked = [probes[at] for at in answered]
 
     mutants = mutation_audit.generate_mutants(unit.language, code.body, unit.errors, MutationAdequacyPolicy())
     tree = scratch / "mutant"
+    clone_tree(root, tree)
+    codes = [UnitCode(mutant.body, code.imports) for mutant in mutants]
+    refused = runner.unviable_bodies(ws, tree, unit, codes)
     tells: list[set[int]] = []  # for each unnoticed fault, the probes on which it answers differently
     tried = 0
-    for mutant in mutants:
+    for number, mutated in enumerate(codes):
         if time.monotonic() > deadline:
             break
+        if refused is not None and number in refused:
+            continue
         clone_tree(root, tree)
         if (root / "bin").is_dir():  # callees in other languages are called as built programs
             shutil.copytree(root / "bin", tree / "bin", dirs_exist_ok=True)
-        write_text(tree, *unit_source(ws, unit, UnitCode(mutant.body, code.imports)))
-        if not runner.build(ws, tree, (unit.language,)).ok:
+        write_text(tree, *unit_source(ws, unit, mutated))
+        if refused is None and not runner.build(ws, tree, (unit.language,)).ok:
             continue
         tried += 1
-        replies = runner.run_cases(ws, tree, agreed, timeout=10)
+        replies = runner.run_cases(ws, tree, agreed, timeout=MUTANT_SECONDS, max_hangs=1)
         if any(("ok" in r or "err" in r) and not case_passes(r, c["expect"])
                for c, r in zip(agreed, replies, strict=True)):
             continue  # the locked cases already notice it
         differs = set()
-        for at, reply in enumerate(runner.run_cases(ws, tree, probes, timeout=20, retry=False)):
-            if original[at] is None or not ("ok" in reply or "err" in reply):
-                continue
-            if not case_passes(reply, json.loads(original[at])):
+        replies = runner.run_cases(ws, tree, asked, timeout=MUTANT_SECONDS, retry=False)
+        for at, reply in zip(answered, replies, strict=True):
+            if ("ok" in reply or "err" in reply) and not case_passes(reply, json.loads(original[at])):
                 differs.add(at)
         tells.append(differs)
 
@@ -214,7 +227,7 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
     for attempt in range(2):
         if code is None:
             return None
-        replies = runner.run_cases(ws, root, cases, timeout=10)
+        replies = runner.run_cases(ws, root, cases)
         if attempt == 0:
             for case, reply in zip(cases, replies, strict=True):
                 answer = _answer(reply, spec, unit, case["input"])
@@ -262,7 +275,8 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
     synthesizer.label = "rehearsal:"
     with tempfile.TemporaryDirectory(prefix="polyfax_rehearsal_") as temporary:
         scratch = Path(temporary)
-        runner = Runner(Sandbox(scratch / "sandbox"))
+        cancel = getattr(provider, "cancel_event", None)
+        runner = Runner(Sandbox(scratch / "sandbox", cancelled=cancel.is_set if cancel else None))
         root = scratch / "tree"
         build_skeleton(ws, runner, root)
         written: dict[str, UnitCode] = {}
