@@ -192,6 +192,25 @@ def short_of_cases(design: BuildSpec, findings: Any) -> list[str]:
     return short
 
 
+_NAMED_CASE = re.compile(r"([^/\s]+)/([^:\s]+): (.*)", re.S)
+_TWO_ANSWERS = re.compile(r"[^:\s]+: cases (\S+) and (\S+) give the input ")
+
+
+def faulty_cases(findings: Any) -> dict[str, list[str]]:
+    """{case id: what is wrong with it} for the findings that name the very case at fault. Such a case is worked out
+    again on its own: neither its unit's other cases nor the contract has to be drawn again for it."""
+    found: dict[str, list[str]] = {}
+    for finding in findings:
+        if finding.stage != 4:
+            continue
+        if finding.code == "VACUOUS_ORACLE" and (match := _NAMED_CASE.match(finding.message)):
+            found.setdefault(match.group(2), []).append(f"{finding.code}: {match.group(3)}")
+        elif finding.code == "CONFLICTING_ORACLE_CASE" and (match := _TWO_ANSWERS.match(finding.message)):
+            for identifier in match.groups():
+                found.setdefault(identifier, []).append(f"{finding.code}: {finding.message}")
+    return found
+
+
 # A coverage gap that only the spec can close, when the output really has one value. The wording is the audit's.
 _CONSTANT_GAP = re.compile(r"a case where the output (\S+) is not (.+?) \(if it can only be that")
 

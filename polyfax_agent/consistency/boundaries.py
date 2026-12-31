@@ -20,6 +20,7 @@ from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
 
 _MAX_GAPS = 10
+_DISTINCT_VALUES = 3  # every numeric input takes at least this many
 _ORDERED = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
 _EQUALITY = {ast.Eq: "==", ast.NotEq: "!="}
 # Which side of equality an operator admits: below (-1), equal (0), above (1).
@@ -217,7 +218,9 @@ def _comparison_gaps(spec: Any, fields: dict[str, str], inputs: list[dict], doma
     return gaps
 
 
-def _input_gaps(fields: dict[str, str], inputs: list[dict], domain: _Domain) -> list[str]:
+def _input_gaps(fields: dict[str, str], inputs: list[dict], domain: _Domain,
+                short: dict[str, list[float]] | None = None) -> list[str]:
+    """`short`, when given, collects the values already used by each number that has too few of them."""
     gaps = []
     for path, kind in fields.items():
         values = [v for v in (_lookup(value, path) for value in inputs) if v is not None]
@@ -225,10 +228,13 @@ def _input_gaps(fields: dict[str, str], inputs: list[dict], domain: _Domain) -> 
             numbers = {v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)}
             if 0 not in numbers and domain.allows(f"input.{path} == 0"):
                 gaps.append(f"a case with {path} == 0")
-            if len(numbers) < 3:
+            if len(numbers) < _DISTINCT_VALUES:
                 other = " and ".join(f"input.{path} != {v}" for v in sorted(numbers)) or f"input.{path} == 0"
                 if domain.allows(other):
-                    gaps.append(f"at least 3 different values of {path} (it has {len(numbers)})")
+                    used = sorted(numbers)
+                    gaps.append(f"at least 3 different values of {path} (it has {len(numbers)}: {canonical_jcs(used)})")
+                    if short is not None:
+                        short[path] = used
         elif kind == "bool" or kind.startswith("enum:"):
             choices = [True, False] if kind == "bool" else kind[5:].split("|")
             missing = [c for c in choices if c not in values]
@@ -254,13 +260,46 @@ def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], ca
     return gaps
 
 
-def coverage_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
-                  errors: tuple[str, ...], cases: list[dict[str, Any]]) -> list[str]:
-    """What the cases of one model-written unit leave untested, each as the thing to add. Empty when complete."""
+def _all_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str, errors: tuple[str, ...],
+              cases: list[dict[str, Any]], short: dict[str, list[float]] | None = None) -> list[str]:
     fields = _fields(types, in_type)
     inputs = [c["input"] for c in cases]
     domain = _Domain(spec.preconditions, fields)
-    gaps = _comparison_gaps(spec, fields, inputs, domain) + _input_gaps(fields, inputs, domain) \
+    gaps = _comparison_gaps(spec, fields, inputs, domain) + _input_gaps(fields, inputs, domain, short) \
         + _zero_everywhere(_element_fields(types, in_type), inputs) \
         + _output_gaps(spec, _fields(types, out_type), errors, cases)
-    return list(dict.fromkeys(gaps))[:_MAX_GAPS]
+    return list(dict.fromkeys(gaps))
+
+
+def coverage_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
+                  errors: tuple[str, ...], cases: list[dict[str, Any]]) -> list[str]:
+    """What the cases of one model-written unit leave untested, each as the thing to add. Empty when complete."""
+    return _all_gaps(spec, types, in_type, out_type, errors, cases)[:_MAX_GAPS]
+
+
+_COMPARISON_GAP = re.compile(r"a case with (.+) (?:<|==|!=|>) (.+)")
+_CHOICE_GAP = re.compile(r"cases with [\w.]+ = (.+)")
+
+
+def _min_new_cases(gaps: list[str], short: dict[str, list[float]]) -> int:
+    """The fewest new cases that can close every gap: one case gives one value to each field and ends one way."""
+    values = max((_DISTINCT_VALUES - len(used) for used in short.values()), default=0)
+    refusals = sum(g.startswith("a case that expects the error ") for g in gaps)
+    outputs = any(g.startswith("a case where the output ") for g in gaps)
+    choices = max((len(found.group(1).split(", ")) for g in gaps if (found := _CHOICE_GAP.fullmatch(g))), default=0)
+    sides: dict[tuple[str, str], int] = {}  # "a < b", "a == b" and "a > b" each need a case of their own
+    for gap in gaps:
+        if found := _COMPARISON_GAP.fullmatch(gap):
+            sides[found.groups()] = sides.get(found.groups(), 0) + 1
+    return max(1, values, refusals + outputs, choices, *sides.values())
+
+
+def coverage_needs(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
+                   errors: tuple[str, ...], cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Every open gap, none left out, with what a drafter needs to close them in one reply: the values each short
+    number already has, and the fewest cases that can do it. Empty when complete."""
+    short: dict[str, list[float]] = {}
+    gaps = _all_gaps(spec, types, in_type, out_type, errors, cases, short)
+    if not gaps:
+        return {}
+    return {"gaps": gaps, "used_values": short, "min_new_cases": _min_new_cases(gaps, short)}

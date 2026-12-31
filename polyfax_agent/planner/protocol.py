@@ -237,6 +237,8 @@ on text or CSV inputs.
 Give every unit 6 to 8 high-signal cases (3 or 4 distinct "ok" and 3 or 4 distinct "nok"; nok: an error or a
 refusal) that between them cover the boundaries and every error code. Fewer than 2 distinct "ok" or 2 distinct
 "nok" cases is refused.
+Across your cases for any unit with numeric inputs (especially multi-coordinate geometry/vector structs), vary EVERY
+numeric field across at least 3 distinct values (including 0)—do not keep any coordinate fixed at one value across all cases.
 CRITICAL SCHEMA RULE FOR "nok" CASES: EVERY "nok" case input MUST still satisfy the unit's declared input type
 and JSON Schema (exact allowed enum values, field types, required fields, wire-safe integer bounds) AND satisfy
 preconditions — trigger a domain/business-logic error declared in the spec rather than passing an out-of-enum or
@@ -297,9 +299,16 @@ payload, list, field or string that is too long gets a case just past the limit 
 when its expected value can also be written short. Never let a short list stand for a long one: a case whose
 input does not pass the limit it names is wrong. A limit too large to expand is left without a case.
 "EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
-"DELTA", when given, means exactly that: reply with only the new cases that fix the problems, as few as fix every
-one of them, for the units in "UNITS" only. One case may fix several: give it a new value in every field that needs
-one. Do not write any existing case again.
+"DELTA", when given, means exactly that: reply with only the new cases that fix the problems, for the units in
+"UNITS" only. One case may fix several: give it a new value in every field that needs one. Do not write any existing
+case again.
+"COVERAGE TARGETS", when given, is computed by the host and is exact: write at least the number of new cases it
+names for a unit, all in this reply. For each field it lists, the values shown are already used: give the new cases
+that many further values, different from those and from each other. Check every expected value against each
+postcondition before writing it.
+"FAILING CASES", when given, lists cases whose expected value was wrong: "violates" names what it breaks. For each,
+work its input out again from the "spec", step by step, and reply with the same input and the corrected "expect".
+If the input itself cannot be answered as the "spec" says, reply with a different input that tests the same thing.
 
 == MODE: REVIEW ==
 You are checking a design that someone else wrote. For each entry of "INPUTS", work out from that unit's "spec"

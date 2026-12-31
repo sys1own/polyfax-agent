@@ -339,7 +339,10 @@ def test_a_new_shared_type_redraws_every_units_cases(tmp_path):
     planner = service(tmp_path, transport)
     planner.notify = lambda _, text: said.append(text)
     assert planner.draft("take from a count").card_state == "READY_FOR_APPROVAL"
-    assert len(_users(transport, "CASES")) == 2
+    # The first draw, one try at recomputing the contradicted cases, and only then the redraw under a new contract.
+    drawn = _users(transport, "CASES")
+    assert len(drawn) == 3 and "## FAILING CASES\n" in drawn[1] and "## FAILING CASES" not in drawn[2]
+    assert len(_users(transport, "CONTRACT")) == 2
     assert said and said[0].startswith("Audit round 1 of 3 found ") and "output.remaining > 10000" in said[0]
 
 

@@ -1169,7 +1169,7 @@
       const draft = button("ghost-btn", "Draft replacement case", () => draftingCases(`/api/v1/plan/${c.plan_session_id}/replace`, { project_id: state.projectId }));
       draft.id = "draft-replacement";
       draft.disabled = state.planning;
-      node.append(el("div", "row", el("p", "notice warn", `${short.units.join(", ")} has too few locked cases for the audit. One fast planner call drafts what is missing and leaves every other case as it is.`), draft));
+      node.append(el("div", "row", el("p", "notice warn", `${short.units.join(", ")} ${short.units.length > 1 ? "have" : "has"} too few locked cases for the audit. One fast planner call drafts what is missing and leaves every other case as it is.`), draft));
     }
 
     const dirty = () => {

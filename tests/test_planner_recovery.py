@@ -95,17 +95,34 @@ def test_removing_a_needed_case_with_replacement_draws_only_what_is_missing(tmp_
                     [a["id"] for a in after.assumptions], 1.0)
 
 
-@pytest.mark.parametrize(("offered", "why"), [
-    (rejection(1, ok({"allowed": False, "remaining": 9})["expect"]), "the blind reading disagrees"),
-    (rejection(0), "it is the input the approver removed"),
-    (rejection(1, err("E_NOPE")["expect"]), "the audit refuses it"),
+@pytest.mark.parametrize(("offered", "why", "reason"), [
+    (rejection(0), "it is the input the approver removed", "still missing 1 nok case(s)"),
+    (rejection(1, err("E_NOPE")["expect"]), "the audit refuses it", "refused by the audit (E_NOPE is not declared"),
 ])
-def test_a_replacement_that_is_not_verified_is_not_added(tmp_path, offered, why):
+def test_a_replacement_that_is_not_verified_is_not_added(tmp_path, offered, why, reason):
     planner, _, card, said = drafting(tmp_path, [offered])
     after = planner.correct_case(card.plan_session_id, "check_quota-5", drop=True, replace_if_needed=True)
     assert after.card_state == "NEEDS_CLARIFICATION" and after.checks["replace"], why
     assert len(cases_of(planner, card)) == 8, why
     assert any("none was added" in line for line in said), why
+    assert any(reason in line for line in said), (why, said)
+    assert any(note.startswith("Draft replacement case: ") for note in after.checks["notes"]), "the card says why"
+
+
+def test_a_replacement_the_blind_reading_disputes_is_put_to_the_approver(tmp_path):
+    drafted = rejection(1, ok({"allowed": False, "remaining": 9})["expect"])
+    planner, _, card, said = drafting(tmp_path, [drafted])
+    after = planner.correct_case(card.plan_session_id, "check_quota-5", drop=True, replace_if_needed=True)
+    [flag] = after.checks["flags"]
+    assert after.card_state == "READY_FOR_APPROVAL" and flag["code"] == "DISPUTED_CASE"
+    assert json.loads(flag["other_expect"]) == {"err": "E_AMOUNT"} and len(cases_of(planner, card)) == 9
+    assert json.loads(cases_of(planner, card)[flag["case_id"]].expect_jcs) == drafted["expect"]
+    assert any("blind review disagreed" in line for line in said)
+    with pytest.raises(CardError, match=flag["id"]):
+        planner.approve(card.plan_session_id, after.blueprint_digest, after.assumptions_digest,
+                        [a["id"] for a in after.assumptions], 1.0)
+    fixed = planner.correct_case(card.plan_session_id, flag["case_id"], expect={"err": "E_AMOUNT"})
+    assert fixed.card_state == "READY_FOR_APPROVAL" and not fixed.checks["flags"]
 
 
 def test_a_removal_the_audit_can_spare_makes_no_call(tmp_path):

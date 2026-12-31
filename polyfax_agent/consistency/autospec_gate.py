@@ -15,7 +15,7 @@ from fractions import Fraction
 from typing import Any
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
-from polyfax_agent.consistency.boundaries import coverage_gaps
+from polyfax_agent.consistency.boundaries import coverage_needs
 from polyfax_agent.consistency.satisfiability import wire_overflow_witnesses
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
 from polyfax_agent.emitters import logic
@@ -53,6 +53,7 @@ class Finding:
     stage: int
     code: str
     message: str
+    details: dict[str, Any] | None = field(default=None, compare=False)  # what a coverage gap needs to be closed
 
 
 @dataclass(frozen=True)
@@ -76,8 +77,8 @@ class AuditOutcome:
     def passed(self) -> bool:
         return not self.findings and not self.contradictions
 
-    def fail(self, stage: int, code: str, message: str) -> None:
-        self.findings.append(Finding(stage, code, message))
+    def fail(self, stage: int, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        self.findings.append(Finding(stage, code, message, details))
 
 
 def request_numbers(text: str) -> set[str]:
@@ -353,9 +354,31 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
 def _report_gaps(design: BuildSpec, spec: UnitDesign, unit: Unit, distinct: list[dict[str, Any]],
                  outcome: AuditOutcome, wanted: bool) -> None:
     """What the cases leave untested. `wanted` is false while a case is itself wrong: it would not count."""
-    gaps = coverage_gaps(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct) if wanted else []
-    if gaps:
-        outcome.fail(4, COVERAGE_GAP, f"unit {unit.name} still needs " + "; ".join(gaps))
+    needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct) if wanted else {}
+    if needs:
+        outcome.fail(4, COVERAGE_GAP, f"unit {unit.name} still needs " + "; ".join(needs["gaps"][:10]),
+                     {"unit": unit.name, **needs})
+
+
+def unit_needs(design: BuildSpec, name: str, cases: list[dict[str, Any]]) -> dict[str, Any]:
+    """What `cases`, all sound, still leave untested of the unit `name`, as `coverage_needs` says it, plus how many
+    ok and nok cases it is short of. Empty when nothing is missing or the design cannot be read."""
+    try:
+        workspace = workspace_from_design(design)
+        unit = workspace.units[name]
+        held = BuildSpec.model_validate(
+            {**design.model_dump(mode="json"), "cases": [c for c in cases if c["unit"] == name]})
+        distinct, _ = _distinct_cases(name, oracle_cases(held), AuditOutcome())
+        spec = next(u for u in design.units if u.name == name)
+        needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct)
+    except (PreflightError, ValueError, KeyError, TypeError):
+        return {}
+    counts = {kind: sum(c["kind"] == kind for c in distinct) for kind in ("ok", "nok")}
+    lacking = {kind: 2 - count for kind, count in counts.items() if count < 2}
+    if lacking:
+        needs = {"gaps": [], "used_values": {}, "min_new_cases": 1, **needs, "short_of": lacking}
+        needs["min_new_cases"] = max(needs["min_new_cases"], sum(lacking.values()))
+    return needs
 
 
 def _output_mutants(output: Any) -> list[Any]:
@@ -616,4 +639,5 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
     return outcome
 
 
-__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_uid"]
+__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_needs",
+           "unit_uid"]

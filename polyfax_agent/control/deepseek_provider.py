@@ -492,24 +492,25 @@ class Provider:
 
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
                   max_tokens: int = 4096, shared: str = "", salvage: Any = None, about: str = "",
-                  single: bool = True) -> dict[str, Any] | None:
+                  single: bool = True, reasoning: bool = False) -> dict[str, Any] | None:
         """A reply that decodes, within a bounded number of further tries.
 
         None when a complete reply still does not decode. A reply that stays cut off or looping, or a budget that
         cannot cover a further try, raises TRUNCATED_JSON instead of repeating a call that must fail the same way.
         For cases drafted by the fast model, `salvage` turns the whole part of an unfinished reply into one when
-        that is enough, and `single` says the call covers one unit, which may then be given room to think."""
+        that is enough, and `single` says the call covers one unit, which may then be given room to think.
+        `reasoning` has the fast model think from the first try."""
         ladder = role == "planner_cases" and self.model(role) != PRO
         prompt, ceiling, reworded, raised, temperature = user, max_tokens, False, False, 0.0
         while True:
             value = self.call(role, system, prompt, label=label, max_tokens=ceiling, temperature=temperature,
-                              shared=shared)
+                              shared=shared, reasoning=reasoning)
             if value is not None:
                 return value
             diagnostic = self.calls[-1].diagnostic
             if diagnostic and ladder:
                 return self._climb(role, system, user, label=label, max_tokens=max_tokens, shared=shared,
-                                   salvage=salvage, about=about, single=single)
+                                   salvage=salvage, about=about, single=single, reasoning=reasoning)
             if diagnostic:
                 used, looped = self.calls[-1].max_tokens, diagnostic == "DEGENERATE_LOOP"
                 cut = f"TRUNCATED_JSON: the {label or role} reply {self._ending(self.calls[-1])}"
@@ -548,9 +549,10 @@ class Provider:
         return "was not one complete JSON object"
 
     def _climb(self, role: str, system: str, user: str, *, label: str, max_tokens: int, shared: str,
-               salvage: Any, about: str, single: bool) -> dict[str, Any]:
+               salvage: Any, about: str, single: bool, reasoning: bool = False) -> dict[str, Any]:
         """What follows a case reply that ran to its ceiling or looped: keep what arrived whole if that is enough,
-        then try once with a little temperature, then, for one unit, once with thought."""
+        then try once with a little temperature, then, for one unit, once with thought. A call that already thought
+        goes straight to the roomier try with thought: a try without it could not do the arithmetic."""
         name = f"{label or role}{f' for {about}' if about else ''}"
         tried = [f"the first try {self._ending(self.calls[-1])}"]
 
@@ -564,15 +566,16 @@ class Provider:
         enough = kept()
         if enough is not None:
             return enough
-        self._retrying(label, f"{tried[-1]}; asking again at temperature {RECOVERY_TEMPERATURE}")
-        value = self.call(role, system, user + RECOVERY_NOTE, label=label, shared=shared,
-                          max_tokens=max(max_tokens, CASES_RETRY_TOKENS), temperature=RECOVERY_TEMPERATURE)
-        if value is not None:
-            return value
-        tried.append(f"the retry at temperature {RECOVERY_TEMPERATURE} {self._ending(self.calls[-1])}")
-        enough = kept()
-        if enough is not None:
-            return enough
+        if not reasoning:
+            self._retrying(label, f"{tried[-1]}; asking again at temperature {RECOVERY_TEMPERATURE}")
+            value = self.call(role, system, user + RECOVERY_NOTE, label=label, shared=shared,
+                              max_tokens=max(max_tokens, CASES_RETRY_TOKENS), temperature=RECOVERY_TEMPERATURE)
+            if value is not None:
+                return value
+            tried.append(f"the retry at temperature {RECOVERY_TEMPERATURE} {self._ending(self.calls[-1])}")
+            enough = kept()
+            if enough is not None:
+                return enough
         if single:
             prompt = user + RECOVERY_NOTE
             room = self.governor.affordable_output(role, self.model(role), estimate_tokens(system + shared + prompt)
