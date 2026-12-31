@@ -521,12 +521,13 @@ class BuilderOrchestrator:
     def _bodies_to_recheck(self, names: tuple[str, ...] | list[str], kept: dict[str, UnitCode],
                            trusted: set[str], changed: set[str]) -> dict[str, UnitCode]:
         """Bodies this wave already has, to be verified as they stand before any model is asked: committed ones,
-        and, once the pack that refused it has changed, those of the refused wave."""
+        and, once the pack or a contract that refused it has changed, those of the refused wave whose own contract
+        has not."""
         seed = {n: kept[n] for n in names if n in kept and (n in trusted or n in changed)}
-        held = {n: c for n in names if n not in seed and (c := self.candidates.get(n))
-                and c["spec"] == self.spec_digests[n]}
-        if any(c["suite"] != self._suite(n) for n, c in held.items()):
-            seed.update({n: UnitCode(c["body"], tuple(c["imports"])) for n, c in held.items()})
+        waiting = {n: c for n in names if n not in seed and (c := self.candidates.get(n))}
+        if any(c["spec"] != self.spec_digests[n] or c["suite"] != self._suite(n) for n, c in waiting.items()):
+            seed.update({n: UnitCode(c["body"], tuple(c["imports"])) for n, c in waiting.items()
+                         if c["spec"] == self.spec_digests[n]})
         return seed
 
     def _synthesizer(self, compiler: SoftwareEpochContextCompiler, needed: bool) -> Synthesizer | None:

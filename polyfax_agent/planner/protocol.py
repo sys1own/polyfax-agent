@@ -238,7 +238,7 @@ never name a listed input as a special case. Reply {"units": []} when the spec i
 simply wrong.
 
 == MODE: TIGHTEN ==
-A throwaway implementation of this contract was run on inputs the contract allows. "GAPS" lists, per unit, such an
+An implementation of this contract was run on inputs the contract allows. "GAPS" lists, per unit, such an
 input with the obligation it breaks: either that code broke it, or no locked case says what becomes of such an input.
 Where the contract leaves the input without an answer, close the gap in one of two ways:
 (a) such an input cannot happen (the state passed in is assumed valid): add to "preconditions" the predicates that

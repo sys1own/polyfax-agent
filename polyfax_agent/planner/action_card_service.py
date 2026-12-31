@@ -6,6 +6,7 @@ Approval binds to exact digests. Any edit or chat turn voids them until the five
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import functools
 import json
@@ -90,7 +91,7 @@ from polyfax_agent.planner.card_checks import (
 )
 from polyfax_agent.planner.language_preflight import require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
-from polyfax_agent.planner.rehearsal import Rehearsal, rehearse
+from polyfax_agent.planner.rehearsal import Rehearsal, refuted_gaps, rehearse
 from polyfax_agent.planner.request_parts import required_languages
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
 from polyfax_agent.schemas.blueprint import ExtensionLineage
@@ -3106,14 +3107,80 @@ class PlannerService:
             return None
         return state
 
+    def recontracted(self, session_id: str, run_id: str) -> bool:
+        """Whether this run's pending enrichment card changes what a unit takes or must hold, so that a rebuild writes
+        that unit again instead of judging the same body twice."""
+        if not self.pending_enrichment(session_id, run_id):
+            return False
+        before, after = ({u.name: (u.signature, u.preconditions, u.postconditions) for u in design.units}
+                         for design in (self.dispatched_design(session_id), self.design(session_id)))
+        return before != after
+
+    def _settle_refuted(self, payload: dict[str, Any], design: BuildSpec, names: list[str],
+                        refuted: list[dict[str, Any]]) -> tuple[BuildSpec, list[str], str]:
+        """An input the run refuted may show that the contract never says what becomes of such a state. No case can be
+        added for that, so the planner is asked once for a precondition or an error code, taken only on the terms of a
+        rehearsal's gap. Returns (the design, the notes the card has to show, what the case writer is told)."""
+        workspace = workspace_from_design(design)
+        units = {u.name: u for u in design.units}
+        gaps: dict[str, list[dict[str, Any]]] = {}
+        for name in names:
+            inputs = []
+            for witness in refuted:
+                if str(witness.get("unit_uid")) == workspace.units[name].uid:
+                    with contextlib.suppress(KeyError, ValueError):
+                        inputs.append(json.loads(witness["input_jcs"]))
+            held = [expand(json.loads(c.input_jcs)) for c in design.cases if c.unit == name]
+            if found := refuted_gaps(workspace, units[name], inputs, held):
+                gaps[name] = found
+        if not gaps:
+            return design, [], ""
+        named = ", ".join(gaps)
+        shown = _witness_line(*next((n, g[0]) for n, g in gaps.items()))
+
+        def left(why: str) -> tuple[BuildSpec, list[str], str]:
+            note = f"The run refuted an input of {named} that the contract does not settle, and {why} {shown}."
+            self._say(payload, note)
+            return design, [note], ""
+
+        self._say(payload, f"The run refuted an input of {named} that the contract does not settle. "
+                  "Asking the planner how to settle it.")
+        try:
+            reply = self._call(payload, "TIGHTEN", {
+                "REQUEST": payload["request"], **self._on_contract(design),
+                "GAPS": canonical_jcs([{"unit": name, "input": gap["input"], "obligation": gap["violated"]}
+                                       for name, found in gaps.items() for gap in found[:3]])})
+            trial, changes = _tightened(design, gaps, reply)
+        except _REHEARSAL_FAILURES as exc:
+            return left(f"the planner could not be asked ({exc}):")
+        if trial is None:
+            return left("the planner changed nothing:")
+        # The new error codes have no case yet, so coverage is judged after the cases are drafted.
+        if not self._audit(payload, trial, coverage=False).passed:
+            return left("the audit did not accept the tightened contract:")
+        notes, told = [], []
+        for name, (added, errors) in changes.items():
+            done = [f"precondition(s) {'; '.join(added)}, so such an input is assumed never to happen"] if added else []
+            if errors:
+                done.append(f"error code(s) {', '.join(errors)}, with the rule in its spec, to refuse it")
+                told.append(f"{name} now returns {', '.join(errors)} for a state passed in that is wrong. Write one "
+                            "nok case for each way that state can be wrong, each wrong in that way only, and each "
+                            "such case beside valid entries.")
+            notes.append(f"Changed the contract of {name}: the run refuted an input it did not settle. Added "
+                         f"{', and '.join(done)}. Read it before you approve.")
+        for note in notes:
+            self._say(payload, note)
+        return trial, notes, "\n".join(told)
+
     def enrich(self, session_id: str, run_id: str, blueprint_digest: str,
                survivors: dict[str, tuple[str, ...]], refuted: list[dict[str, Any]] | None = None) -> ActionCard:
         """A card that adds locked cases where a run's mutation gate found the pack too weak.
 
         Plane 1 works from the contract, the locked cases, the kinds of change that went unnoticed and the inputs the
-        run's host refuted an earlier body on. It never sees a body, nor what one answered. The contract is copied
-        unchanged, no case is altered or removed, and the card needs a new approval before anything is built against
-        it."""
+        run's host refuted an earlier body on. It never sees a body, nor what one answered. Where such an input shows
+        that the contract does not settle a state passed in, the card also proposes a precondition or an error code
+        for it; nothing else of the contract changes. No case is altered or removed, and the card needs a new approval
+        before anything is built against it."""
         state, payload = self._load(session_id)
         if state == "LOCKED_DISPATCHED":
             payload["dispatched"] = payload["design"]
@@ -3124,20 +3191,28 @@ class PlannerService:
         weak = [n for n in llm if n in survivors]
         if design.mode != "GREENFIELD" or not weak:
             raise CardError(409, "that run names no unit whose locked cases can be enriched")
-        workspace = workspace_from_design(design)
-        locked = oracle_cases(design)
         settled = self._scope(payload, design).get("settled", frozenset())
-        thin = {n for n in llm if n not in settled and coverage_gaps(
-            next(u for u in design.units if u.name == n), design.types, workspace.units[n].in_type,
-            workspace.units[n].out_type, workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
-        targets = [n for n in llm if n in weak or n in thin]
-        existing = [c.model_dump(mode="json") for c in design.cases]
         counter = refuted_inputs(design, refuted or [])
-        data = design.model_dump(mode="json")
-        cases, notes = list(existing), ""
-        enriched, outcome = design, self._audit(payload, design)
         payload.update(entry_flow="ORACLE_ENRICHMENT", parent=blueprint_digest, enriches_run=run_id,
                        added_case_ids=[])
+        stated = {u.name: u for u in design.units}
+        design, changed, notes = self._settle_refuted(payload, design, [n for n in weak if n not in settled],
+                                                      refuted or [])
+        rewritten = {u.name for u in design.units if u != stated[u.name]}
+        # An input the contract now excludes has no answer a case could hold.
+        by_name = {u.name: u for u in design.units}
+        counter = [item for item in counter
+                   if all(_usable(p, [item["input"]]) for p in by_name[item["unit"]].preconditions)]
+        workspace = workspace_from_design(design)
+        locked = oracle_cases(design)
+        thin = {n for n in llm if n not in settled and coverage_gaps(
+            by_name[n], design.types, workspace.units[n].in_type, workspace.units[n].out_type,
+            workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
+        targets = [n for n in llm if n in weak or n in thin]
+        existing = [c.model_dump(mode="json") for c in design.cases]
+        data = design.model_dump(mode="json")
+        cases = list(existing)
+        enriched, outcome = design, self._audit(payload, design)
         lost: dict[str, str] = {}  # a unit no case could be drafted for does not cost the others theirs
         for _ in range(MAX_DRAFT_ROUNDS):
             replies: list[dict[str, Any]] = []
@@ -3173,14 +3248,16 @@ class PlannerService:
             notes = "\n".join([*rejected, *(f"{f.code}: {f.message}" for f in outcome.findings),
                                *(f"unit {n} has no new case yet" for n in weak if n not in added)])[:4000]
         added = {c["unit"] for c in cases[len(existing):]}
-        if lost and not added:  # nothing to show for it, so say why
+        if lost and not added and not rewritten:  # nothing to show for it, so say why
             raise ProviderError(next(iter(lost.values())))
         payload["added_case_ids"] = [c["case_id"] for c in cases[len(existing):]]
         for name in weak:
-            if name not in added:
+            if name not in added | rewritten:  # a unit written again leaves its survivors behind
                 outcome.fail(4, "ENRICHMENT_EMPTY", f"unit {name}: the planner added no usable case")
         readings = self._second_reading(payload, enriched, outcome, payload["added_case_ids"])
-        return self._settle(payload, *self._reconcile(payload, enriched, outcome, readings))
+        enriched, outcome = self._reconcile(payload, enriched, outcome, readings)
+        payload["repair_notes"] = [*payload.get("repair_notes", []), *changed]  # the second reading starts them afresh
+        return self._settle(payload, enriched, outcome)
 
     def _adds(self, data: dict[str, Any], cases: list[dict], request: str, found: list[dict[str, Any]]) -> bool:
         """Whether replies still to be read hold a case that the pack does not, and that fits the contract."""

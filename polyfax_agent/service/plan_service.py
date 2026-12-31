@@ -566,8 +566,12 @@ class PlanService:
             added = sum(preview.get("added", 0) for preview in card.oracle_preview.values())
             result = self.view(project_id, card)
             if card.card_state == "READY_FOR_APPROVAL":
-                reply = (f"I added {added} locked case(s) and the pack passed the audit again. The contract is "
-                         "unchanged. Check the new cases, then approve to verify against them.")
+                before = {u.name: u for u in built.units}
+                changed = [u.name for u in planner.design(session).units if u != before[u.name]]
+                contract = (f"I also changed the contract of {', '.join(changed)}, to settle an input the run refuted. "
+                            "Read that change and the new cases, then approve to verify against them.") if changed \
+                    else "The contract is unchanged. Check the new cases, then approve to verify against them."
+                reply = f"I added {added} locked case(s) and the pack passed the audit again. {contract}"
             else:
                 findings = "; ".join(card.autospec_audit.get("findings", [])[:4])
                 reply = f"The enriched pack did not pass the audit, so it cannot be approved. {findings}"[:900]

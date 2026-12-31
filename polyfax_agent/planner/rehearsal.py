@@ -156,6 +156,13 @@ def contract_gaps(ws: Workspace, spec: UnitDesign, probes: list[Any], replies: l
     return [found[index] for index in sorted(found)]
 
 
+def refuted_gaps(ws: Workspace, spec: UnitDesign, inputs: list[Any], held: list[Any]) -> list[dict[str, Any]]:
+    """`contract_gaps` for inputs a run's host refuted a body on. No answer of that body is looked at, so only an input
+    that already breaks what every returned state must keep, where no case in `held` is of its kind, counts."""
+    probes = dual_falsifier.admitted(ws, ws.units[spec.name], inputs, spec.preconditions)
+    return contract_gaps(ws, spec, probes, [{} for _ in probes], held)
+
+
 def _fuzz_unit(runner: Runner, ws: Workspace, root: Path, spec: UnitDesign, code: UnitCode,
                cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The zero-model check of one throwaway body: inputs near the locked cases and seeded ones, as the builder's host
