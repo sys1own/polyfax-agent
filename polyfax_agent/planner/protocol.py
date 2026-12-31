@@ -174,7 +174,8 @@ producer and a consumer as wire_contracts, and stated version pins as dependenci
 When the request asks for postconditions, invariants or conservation laws, each model-written unit states at least one
 as a predicate in its "postconditions"; they are properties of a unit, never a unit of their own.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
-min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
+min, max, sum, all/any with one comprehension of a single "for" (there is no range, enumerate or zip, and no
+second "for"), implies(a, b). Add one only when it follows from the request.
 A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every
 postcondition must hold, all of them together, for every input the preconditions allow and the unit accepts, not
 only the usual ones: before writing "after >= before" beside "after <= limit", ask what happens when "before" already
@@ -186,6 +187,10 @@ postcondition `output` is the successful result itself (output.total, never outp
 judged when the unit succeeds: never write output.err; errors belong in "spec" and are tested by cases. When there
 is nothing to add, leave the list empty. "a == x if c else y" means "(a == x) if c else y"; to compare with a
 conditional value write "a == (x if c else y)".
+STATE PASSED IN. Where a unit takes an existing state, ledger or snapshot and a postcondition holds every entry it
+returns to an invariant (a checksum, sequence numbers, a byte range, an order), choose one: (a) the state is assumed
+valid, and "preconditions" state that invariant over the input state; or (b) the unit checks it, and the signature has
+an error code for a state that breaks it, with "spec" saying when it is returned. Never leave such a state unanswered.
 For a brownfield patch, "units" are the functions or methods to change or add: "name" is the symbol
 ("Type::method" allowed), "signature" is the exact native header line, "path" the file, "types" is {}.
 
@@ -232,6 +237,20 @@ Change only the unclear sentences and keep every other rule, number and error co
 never name a listed input as a special case. Reply {"units": []} when the spec is already exact and the code was
 simply wrong.
 
+== MODE: TIGHTEN ==
+A throwaway implementation of this contract was run on inputs the contract allows. "GAPS" lists, per unit, such an
+input with the obligation it breaks: either that code broke it, or no locked case says what becomes of such an input.
+Where the contract leaves the input without an answer, close the gap in one of two ways:
+(a) such an input cannot happen (the state passed in is assumed valid): add to "preconditions" the predicates that
+    exclude it and every input that is wrong in the same way;
+(b) the unit has to refuse it: name a new error code in "errors" and give the whole "spec", with the rule saying when
+    that code is returned.
+Take (b) when "REQUEST" asks for the state to be checked, recovered or rejected, and (a) otherwise. Cover every way the
+state can be wrong, not only the one shown. Never weaken a postcondition, drop a rule or narrow what a correct caller
+sends. Reply {"units": [{"name": name, "preconditions": [only the predicates to add], "errors": [new codes],
+"spec": "<the whole spec, only with errors>"}]}, or {"units": []} when the contract already settles every input listed
+and the code was simply wrong. Predicates use the subset of MODE: CONTRACT.
+
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
@@ -266,6 +285,8 @@ by changing one operator or one literal, and some case must then fail. So for ev
 - Where the spec has several branches of one shape (each endpoint, each side, each sign), each gets its own case.
 - Every "must exist", "must be unique" and "non-empty" rule, and every list it applies to, gets a case whose input
   breaks that rule and no other, even where this takes a unit past 8 cases.
+- A unit that takes an existing state and has an error code for a wrong one gets a case for each way it can be wrong
+  (a bad checksum, a gap or a repeat in the numbering, a value out of range), beside entries that are right.
 - Every comparison, threshold, limit or capacity in the spec or a predicate gets a boundary triple: one case
   strictly below, one exactly equal (==) and one strictly above, the outer two differing by 1 from the middle
   one. This holds between two inputs or computed quantities too (requested == available), not only against
@@ -377,7 +398,9 @@ every comparison (length checks too, see MODE: CASES), threshold, clamp and retu
 extreme values, and branch-telling outputs that are not covered yet. Write anything long as a repeat marker (see
 MODE: CASES). A guard that nothing exercises is often a rule about names rather than numbers: for every "must exist",
 "must be unique" and "non-empty" rule of the spec, and every list it applies to, add a case whose input breaks that
-rule and no other. Only add cases with inputs that no
+rule and no other. "REFUTED INPUTS", when given, are inputs on which an earlier implementation broke an obligation:
+it guards against them now and no case shows what they should give. For each, and for each other way of going wrong in
+the same manner, add a case with the answer the contract gives. Leave out one the contract gives no answer for. Only add cases with inputs that no
 existing case uses; you cannot change or remove one, and the contract stays as it is. Never write an expected
 value that the spec does not imply. A case you add must hold for every correct implementation: recompute it from the spec, and keep
 each input within the types the spec parses it into (an integer flag never succeeds with "4.5").

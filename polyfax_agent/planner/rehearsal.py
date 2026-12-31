@@ -6,10 +6,14 @@ it does not, so that nothing it proposes contradicts them. The host plants in it
 audit will plant and searches for inputs that tell a faulty copy from the original. Each such input, with the body's
 answer, is a candidate case. The caller locks one only when a second reader, which sees neither the code nor that
 answer, gives the same one. The code is never saved and never reaches the builder.
+
+That body is also run the way the builder's host fuzzer will run the real one, so that an input the contract allows but
+cannot settle (a state passed in that already breaks what every returned state must keep) is found before approval.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import random
 import re
@@ -49,6 +53,8 @@ MUTANT_SECONDS = 2.0  # one batch against a faulty copy
 MAX_NEW_CASES = 10  # per unit
 NEAR_INPUTS = 2500
 MAX_SEED_CHARS = 4000  # a case that spells out a length limit is not worth thousands of variations
+FUZZ_SECONDS = 5.0  # for the run of one unit's throwaway body against its postconditions
+FUZZ_SEEDS = (11, 23, 47)
 
 
 @dataclass
@@ -60,6 +66,7 @@ class Rehearsal:
     unmet: dict[str, list[str]] = field(default_factory=dict)  # unit -> confirmed cases its body still got wrong
     got: dict[str, str] = field(default_factory=dict)  # for each of those cases, what that body returned
     instead: dict[str, str] = field(default_factory=dict)  # and, where a case could hold it, as an expected value
+    gaps: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # unit -> inputs its contract does not settle
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -106,6 +113,61 @@ def probe_inputs(schema: dict[str, Any], seeds: list[Any], body: str, preconditi
     distinct = {json.dumps(p): p for p in probes}
     return [p for p in distinct.values()
             if not violations(p, schema) and all(predicates.evaluate(c, p) for c in preconditions)]
+
+
+def _over_input(predicate: str) -> str:
+    """An invariant on the returned state, read over the state passed in instead, or "". Only a postcondition that
+    reads `output` alone and goes through a list or a map has such a reading."""
+    tree = predicates.parse(predicate)
+    nodes = list(ast.walk(tree))
+    names = [n for n in nodes if isinstance(n, ast.Name) and n.id in ("input", "output")]
+    if not names or any(n.id == "input" for n in names) \
+            or not any(isinstance(n, (ast.GeneratorExp, ast.ListComp)) for n in nodes):
+        return ""
+    for name in names:
+        name.id = "input"
+    return ast.unparse(tree.body)
+
+
+def contract_gaps(ws: Workspace, spec: UnitDesign, probes: list[Any], replies: list[dict[str, Any]],
+                  held: list[Any]) -> list[dict[str, Any]]:
+    """For each postcondition of `spec`, the smallest allowed input that shows the contract may not settle it: the
+    host fuzzer's own judgement of the throwaway body says it is broken, or the input already breaks the invariant
+    it states and no case in `held` (the inputs of the locked cases) says what becomes of such an input."""
+    unit = ws.units[spec.name]
+    found: dict[int, dict[str, Any]] = {}
+
+    def keep(index: int, value: Any, observed: dict[str, Any] | None) -> None:
+        if index not in found or len(json.dumps(value)) < len(json.dumps(found[index]["input"])):
+            found[index] = {"input": value, "observed": observed, "violated": spec.postconditions[index]}
+
+    for value, reply in zip(probes, replies, strict=True):
+        violated = dual_falsifier.check_reply(ws, unit, value, reply, spec.postconditions, spec.preconditions) \
+            if "ok" in reply else None
+        if violated and violated.startswith("POSTCONDITION:"):
+            keep(int(violated.partition(":")[2]), value, reply)
+    for index, predicate in enumerate(spec.postconditions):
+        over = _over_input(predicate)
+        if not over or index in found or not held or not all(predicates.evaluate(over, v) for v in held):
+            continue
+        for value, reply in zip(probes, replies, strict=True):
+            if not predicates.evaluate(over, value):
+                keep(index, value, reply if "ok" in reply or "err" in reply else None)
+    return [found[index] for index in sorted(found)]
+
+
+def _fuzz_unit(runner: Runner, ws: Workspace, root: Path, spec: UnitDesign, code: UnitCode,
+               cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The zero-model check of one throwaway body: inputs near the locked cases and seeded ones, as the builder's host
+    fuzzer draws them, all allowed by the preconditions."""
+    unit = ws.units[spec.name]
+    held = [c["input"] for c in cases]
+    seeded = dual_falsifier.admitted(ws, unit, dual_falsifier.fuzz_inputs(ws, unit, FUZZ_SEEDS, 30),
+                                     spec.preconditions)
+    probes = [*probe_inputs(ws.schema(unit.in_type), held, code.body, spec.preconditions), *seeded]
+    replies = runner.run_cases(ws, root, [{"unit": spec.name, "input": v} for v in probes], max_hangs=1,
+                               deadline=time.monotonic() + FUZZ_SECONDS)
+    return contract_gaps(ws, spec, probes, replies, held)
 
 
 def _answer(reply: dict[str, Any], spec: UnitDesign, unit: Unit, value: Any) -> str | None:
@@ -294,6 +356,14 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
                 if code is not None:
                     written[name] = code
         found.skipped = [n for n in wanted if n not in written]
+        for name, code in written.items():
+            if not specs[name].postconditions:
+                continue
+            if notify:
+                notify(f"Rehearsal: fuzzing the throwaway {name} against its postconditions.")
+            gaps = _fuzz_unit(runner, ws, root, specs[name], code, [c for c in cases if c["unit"] == name])
+            if gaps:
+                found.gaps[name] = gaps
         deadline = time.monotonic() + seconds
         for name, code in written.items():
             mine = [c for c in cases if c["unit"] == name]

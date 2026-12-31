@@ -28,6 +28,7 @@ from test_planner_airgap import service
 from test_web_api_and_sse import WebTransport, approval, build, draft, events, make, new_project
 
 from polyfax_agent.consistency.autospec_gate import audit
+from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.control.run_model import RunConfig
 from polyfax_agent.governance.budget import ledger_rows
 from polyfax_agent.planner.action_card_service import add_cases, cases_from_reply, checkable, survivor_summary
@@ -168,6 +169,12 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     transport, studio, client, project, first, run_id = _weak_run(
         tmp_path, body(TAKE_RUST), enriched=[wrong, broken, *TAKE_BOUNDARY_CASES])
     locked = studio.plans.planner(project).dispatched_design(first["plan_session_id"])
+    # An input the run's host had refuted an earlier body on: the case writer is told it, without the answer.
+    witness = {"unit_uid": workspace_from_design(locked).units["take"].uid, "source": "HOST_FUZZER",
+               "input_jcs": '{"available":-7,"requested":3}', "observed_jcs": '{"ok":"SECRET-ANSWER"}',
+               "violated_id": "TIMEOUT"}
+    studio.store.project(project).state_db().execute(
+        "INSERT INTO dual_witness_pool VALUES (?,?,?,?)", (run_id, "d1", witness["unit_uid"], json.dumps(witness)))
 
     view = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()
     card = view["card"]
@@ -181,6 +188,9 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     # The planner is told which kinds of change survived, and never sees the body.
     asked = _users(transport, "ENRICH")[0]
     assert "BOUNDARY_RELATIONAL" in asked and "line 2" not in asked and "input." not in asked.split("## SURVIVING")[1]
+    told = asked.split("## REFUTED INPUTS")[1]
+    assert '"available":-7' in told and "TIMEOUT" in told
+    assert "SECRET-ANSWER" not in asked and "return Ok(" not in asked
 
     # Nothing is built against the new pack without its approval.
     assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 409
@@ -193,6 +203,8 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     done = client.get(f"/api/v1/projects/{project}").json()["run"]
     assert done["verdict"] == "BUILD_CERTIFIED", done["message"]
     assert done["mutation"]["take"]["eff_ms"] >= 0.75
+    assert done["progress"] > 0.5, "the verified progress is read back from the sealed summary for the top bar"
+    assert done["p_impossible"] is None or 0 < done["p_impossible"] < 0.5
     assert [m for m, _ in transport.seen].count("COMPILE") == 1, "the body already built was verified, not bought"
     assert "wave_recheck" in [e["type"] for e in events(client, project)]
     assert client.get(f"/api/v1/projects/{project}/runs/{run_id}/audit").status_code == 200

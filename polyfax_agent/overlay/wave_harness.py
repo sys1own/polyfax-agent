@@ -421,7 +421,12 @@ class Harness:
             deadline = time.monotonic() + FUZZ_SECONDS
             replay = [json.loads(w.input_jcs) for w in pool if w.unit_uid == unit.uid]
             found += self.falsify(name, replay, root=self.staging, deadline=deadline)
-            inputs = dual_falsifier.fuzz_inputs(ws, unit, fuzz_seeds, 30)
+            # Random inputs rarely satisfy a precondition that ties fields together, a state's checksums say, so the
+            # locked inputs and changes of one field of them are fuzzed as well.
+            seeds = [case["input"] for case in self.cases_for((name,)) if "ok" in case["expect"]]
+            inputs = [*dual_falsifier.fuzz_inputs(ws, unit, fuzz_seeds, 30),
+                      *dual_falsifier.boundary_probes(ws.schema(unit.in_type), seeds, [])]
+            inputs = list({json.dumps(value): value for value in inputs}.values())
             if dual_falsifier.admitted(ws, unit, inputs, spec.preconditions):
                 fuzzed.add(name)
                 found += self.falsify(name, inputs, root=self.staging, deadline=deadline)

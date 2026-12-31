@@ -378,7 +378,7 @@
     clearTimeout(state.catchUp);
     state.catchUp = null;
     state.latest = 0;
-    state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
+    state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, progress: null, belief: null, mode: null, seen: new Set() };
     state.telemetry = {};
     state.plannerBudget = { spent: null, reserved: 0, cap: null };
     state.timer = { phase: "idle", planStart: null, planEnd: null, buildStart: null, buildEnd: null };
@@ -448,6 +448,9 @@
       }
     } else {
       if (r.sealed && r.exit_code === 0) { state.hud.stages = 6; state.hud.gatesOk = true; }
+      // A reload, or a run opened later, takes both from its sealed summary.
+      if (typeof r.progress === "number") state.hud.progress = r.progress;
+      if (typeof r.p_impossible === "number") state.hud.belief = r.p_impossible;
       if (state.telemetry.spent_usd === undefined) state.telemetry.spent_usd = r.spent_usd;
     }
   }
@@ -794,7 +797,7 @@
     if (event.type === "run_initiated") {
       $("log-box").open = true;
       startBuildTimer(event.ts);
-      state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, delta: null, belief: null, mode: null, seen: new Set() };
+      state.hud = { waves: 0, total: 0, stages: null, gatesOk: true, progress: null, belief: null, mode: null, seen: new Set() };
       state.telemetry = { ...event.data.telemetry };
       if (!live && age < 20) refresh().catch(report);
     } else if (event.data.telemetry) {
@@ -805,7 +808,7 @@
     if (event.type === "plan") hud.total = event.data.waves.length;
     if (event.type === "gates") { hud.stages = event.data.stages_passed || 0; hud.gatesOk = event.data.ok; }
     if (event.type === "wave_commit" || event.type === "wave_restored") hud.waves = Math.max(hud.waves, event.data.wave + 1);
-    if (event.type === "progress") { hud.delta = event.data.delta; if (event.data.p_impossible !== undefined) hud.belief = event.data.p_impossible; }
+    if (event.type === "progress") { hud.progress = Math.max(hud.progress ?? 0, event.data.progress); if (event.data.p_impossible !== undefined) hud.belief = event.data.p_impossible; }
     if (["run_finished", "run_failed"].includes(event.type)) stopBuildTimer(event.ts);
     if (event.type === "plan_initiated") {
       $("log-box").open = true;
@@ -861,7 +864,7 @@
       pip.className = passed ? "pass" : first && first.id === pip.dataset.gate ? "fail" : "";
       if (gate) pip.title = `${gate.id}: ${gate.label}`;
     }
-    $("hud-delta").textContent = state.hud.delta === null ? F.DASH : F.metric(state.hud.delta);
+    $("hud-progress").textContent = state.hud.progress === null ? F.DASH : F.prob(state.hud.progress);
     $("hud-belief").textContent = state.hud.belief === null ? F.DASH : F.prob(state.hud.belief);
     const t = state.telemetry;
     $("hud-cache").textContent = t.prompt_tokens ? F.percent(t.cached_tokens / t.prompt_tokens) : F.DASH;

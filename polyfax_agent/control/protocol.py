@@ -108,6 +108,9 @@ Signature (provided): def name(input: In) -> Out
 Types are dataclasses: read input.field, build Out(field=value). Optional fields may be None. Lists are list,
 maps are dict. Constants in scope: WIRE_INT_MIN (-9007199254740991) and WIRE_INT_MAX (9007199254740991).
 Raise PolyError("E_CODE") for a declared error. Call a listed callee as callee(value).
+The host has checked the input against its declared types before the call: an int field is an int and never a bool,
+a float is finite, and lists, maps and records have the declared shape. Write no isinstance() or type() check on a
+field: no input reaches such a branch, so nothing can test it.
 extra_std_imports are module names such as "math" or "re".
 
 == TYPESCRIPT AND JAVASCRIPT ==

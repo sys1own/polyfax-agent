@@ -59,6 +59,7 @@ class RunResult:
     calls: list[dict[str, Any]] = field(default_factory=list)
     prefix_digests: dict[str, list[str]] = field(default_factory=dict)
     progress: list[dict[str, Any]] = field(default_factory=list)
+    p_impossible: float | None = None  # the belief meter's last estimate, when it was ever updated
     epochs: int = 1
     events: list[Event] = field(default_factory=list)
     toolchain: dict[str, Any] = field(default_factory=dict)

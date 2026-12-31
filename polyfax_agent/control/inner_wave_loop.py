@@ -69,6 +69,10 @@ def parse_escalation(reply: dict[str, Any], unit_name: str, uid: str, spec_text:
         tuple(str(b)[:200] for b in behaviors[:4]), str(body.get("minimal_repro_trace", ""))[:600])
 
 
+# The architect's reply is a few lines, and most of what a local repair costs is thought it does not need. In the task
+# and not in the prefix, so the cached bytes are the same as the compiler's.
+QUICK_ANALYSIS = ("This is a local repair: the failure and the body below are all there is. Decide at once, without "
+                  "deriving the contract again or weighing alternatives; keep your reasoning under 200 words.")
 COMPACT_CRITIC = ("Your last reply was cut off or was not one JSON object with inputs. Reply with at most 6 inputs, "
                   "each under 200 characters, with no long or repeated filler.")
 
@@ -116,10 +120,12 @@ class Synthesizer:
         self.refusal = ""  # why the last body was not taken, when the host can say
         self.label = ""  # put before the unit's name where the call is reported
 
-    def _send(self, role: str, user: str, label: str, max_tokens: int = 4096) -> dict[str, Any] | None:
+    def _send(self, role: str, user: str, label: str, max_tokens: int = 4096,
+              effort: str = "") -> dict[str, Any] | None:
         def ask(text: str, ceiling: int, temperature: float = 0.0) -> dict[str, Any] | None:
             return self.provider.call(role, self.compiler.prefix, text, label=label, max_tokens=ceiling,
-                                      prefix_digest=self.compiler.prefix_digest, temperature=temperature)
+                                      prefix_digest=self.compiler.prefix_digest, temperature=temperature,
+                                      effort=effort)
 
         reply = ask(user, max_tokens)
         diagnostic = "" if reply is not None else self.provider.calls[-1].diagnostic
@@ -144,8 +150,8 @@ class Synthesizer:
         return ask(user + _CUT_OFF_NOTE, ceiling)
 
     def _call(self, role: str, header: str, details: dict[str, str], label: str,
-              max_tokens: int = 4096) -> dict[str, Any] | None:
-        return self._send(role, self.compiler.task(header, details), label, max_tokens)
+              max_tokens: int = 4096, effort: str = "") -> dict[str, Any] | None:
+        return self._send(role, self.compiler.task(header, details), label, max_tokens, effort)
 
     def _compile_request(self, unit: Unit, failure: str, previous: str, guidance: str
                          ) -> tuple[str, str, dict[str, str]]:
@@ -190,11 +196,18 @@ class Synthesizer:
         return self._send("role2_translator" if guidance else "role3_compiler",
                           f"{block}\nCURRENT FILE {path}:\n{source[:9000]}", path)
 
-    def analyse(self, unit: Unit, failure: str, previous: str, refutations: str = "") -> Analysis:
-        """Role 1: root cause and approach, or a contradiction among what was refuted. Never code."""
-        reply = self._call("role1_architect", f"ANALYSE\nTARGET uid={unit.uid} name={unit.name}",
+    def analyse(self, unit: Unit, failure: str, previous: str, refutations: str = "", *, pivot: bool = False,
+                weigh: bool = False) -> Analysis:
+        """Role 1: root cause and approach, or a contradiction among what was refuted. Never code.
+
+        A local repair is asked briefly. A change of architecture (`pivot`) is given more effort, and where the
+        refuted bodies may show a contradiction (`weigh`) nothing tells it to hurry."""
+        header = f"ANALYSE\nTARGET uid={unit.uid} name={unit.name}"
+        if not pivot and not weigh:
+            header += f"\n{QUICK_ANALYSIS}"
+        reply = self._call("role1_architect", header,
                            {"REFUTATIONS": refutations, "FAILURE": failure, "PREVIOUS BODY": previous},
-                           f"analyse:{unit.name}", 6144)
+                           f"analyse:{unit.name}", 6144, "medium" if pivot else "low")
         if not reply:
             return Analysis()
         guidance = f"{reply.get('diagnosis', '')}\n{reply.get('approach', '')}".strip()[:1500]

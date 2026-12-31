@@ -548,6 +548,9 @@ class PlanService:
             session = service.read_json(run_dir / "run.json")["session_id"]
             self.check_session(project_id, session)
             planner = self.planner(project_id)
+            # Inputs the run's host refuted: the builder guarded against them, and no locked case may say what for.
+            refuted = [json.loads(row["payload"]) for row in self.store.project(project_id).state_db().query(
+                "SELECT payload FROM dual_witness_pool WHERE run_id=? ORDER BY digest", (run_id,))]
             built = BuildSpec.model_validate(service.read_json(run_dir / "design.json"))
             if card_blueprint_digest(built) != card_blueprint_digest(planner.dispatched_design(session)):
                 raise ServiceError(409, "a later card has replaced the one this run was built from")
@@ -555,7 +558,7 @@ class PlanService:
                 "text": f"Planner is adding locked cases for {', '.join(sorted(survivors))}. "
                         "Nothing is being built."})
             try:
-                card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors)
+                card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors, refuted=refuted)
             except Exception as exc:
                 self.broker.publish(project_id, session, "plan_failed", {"text": f"Enrichment stopped: {exc}"[:600]})
                 self._say(project_id, "error", session, {"text": str(exc)[:900]})

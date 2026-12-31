@@ -380,7 +380,7 @@ class Provider:
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
              prefix_digest: str = "", temperature: float = 0.0, reasoning: bool = False,
-             shared: str = "") -> dict[str, Any] | None:
+             shared: str = "", effort: str = "") -> dict[str, Any] | None:
         """One JSON call. Returns None when the reply does not decode (costed, no credit).
 
         `shared` is context that several calls hold in common. It goes as a message of its own, ahead of `user`:
@@ -408,9 +408,14 @@ class Provider:
             payload["reasoning_effort"] = "low"
             room = self.governor.affordable_output(role, model, estimated, RECONCILE_TOKENS)
             max_tokens = room if room >= RECONCILE_FLOOR_TOKENS else RECONCILE_TOKENS
+        elif model == PRO and effort == "medium":
+            # The endpoint runs "medium" as "high", which can think past 6144 tokens before it writes a word.
+            payload["reasoning_effort"] = effort
+            room = self.governor.affordable_output(role, model, estimated, PLANNER_PRO_TOKENS)
+            max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else PLANNER_PRO_TOKENS
         elif model == PRO:
             max_tokens = max(max_tokens, 6144)
-            payload["reasoning_effort"] = "low"
+            payload["reasoning_effort"] = effort or "low"
         else:
             payload["thinking"] = {"type": "disabled"}
             payload["temperature"] = temperature

@@ -277,7 +277,8 @@ class BuilderOrchestrator:
                               gates=(outcome.stages_passed if outcome else 0, 6),
                               suites=(suites, len(self.design.units)), mep_id=mep_id)
         latest = self.progress.history[-1]
-        self.emit("progress", cause=event, progress=round(latest.progress, 4), delta=round(latest.delta, 4))
+        belief = {"p_impossible": round(self.belief.p_impossible, 3)} if self.belief.observed else {}
+        self.emit("progress", cause=event, progress=round(latest.progress, 4), delta=round(latest.delta, 4), **belief)
 
     # ---- entry point ------------------------------------------------------------------------------------
 
@@ -341,7 +342,10 @@ class BuilderOrchestrator:
             items = certificate if isinstance(certificate, list) else [certificate]
             result.certificates = [c.model_dump(mode="json") for c in items]
             result.certificate_tag = tag
-        result.witnesses = [w.model_dump(mode="json") for w in self._witness_pool()]
+        names = {uid: name for name, uid in self.uids.items()}
+        result.witnesses = [{**w.model_dump(mode="json"), "unit": names.get(w.unit_uid, w.unit_uid)}
+                            for w in self._witness_pool()]
+        result.p_impossible = round(self.belief.p_impossible, 3) if self.belief.observed else None
         result.progress = [p.model_dump(mode="json") for p in self.progress.history]
         result.waves_committed = len(self.completed_waves)
         if self.provider:
@@ -578,10 +582,10 @@ class BuilderOrchestrator:
         def body_of(name: str) -> str:
             return codes[name].body if name in codes else ""
 
-        def consult(name: str) -> None:
+        def consult(name: str, pivot: bool = False) -> None:
             consulted[name] = _refuted_bodies(witnesses[name])
             guidance[name] = self._consult(synthesizer, ws.units[name], failures.get(name, ""), body_of(name),
-                                           witnesses[name], wave_id, harness)
+                                           witnesses[name], wave_id, harness, pivot=pivot)
 
         def last_look(name: str) -> None:
             """Before repair is given up: does what has been refuted by now show a contradiction?"""
@@ -719,7 +723,7 @@ class BuilderOrchestrator:
                 compiler.new_epoch(self.ledger.directives(unit.uid, self._dependencies(harness, name)))
                 self.result.epochs = compiler.epoch
                 self.stall.new_epoch()
-                consult(name)
+                consult(name, pivot=True)
                 attempts[name] = 0
                 wave_repairs = 0
             else:
@@ -753,11 +757,12 @@ class BuilderOrchestrator:
         return True
 
     def _consult(self, synthesizer: Synthesizer, unit, failure: str, previous: str,
-                 witnesses: Witnesses, wave_id: int, harness: Harness) -> str:
+                 witnesses: Witnesses, wave_id: int, harness: Harness, *, pivot: bool = False) -> str:
         """Ask the architect. A contradiction halts the build, but only when the host's own record bears it out:
         two different bodies refuted on this unit, and every case named among the refuted ones. Returns the guidance
         otherwise."""
-        analysis = synthesizer.analyse(unit, failure, previous, _refutation_list(witnesses))
+        analysis = synthesizer.analyse(unit, failure, previous, _refutation_list(witnesses), pivot=pivot,
+                                       weigh=_refuted_bodies(witnesses) >= 2)
         if not analysis.contradiction:
             return analysis.guidance
         observed = {w["case_id"] for w in witnesses.values()}

@@ -46,6 +46,29 @@ def _table(header: list[str], rows: list[list[Any]]) -> list[str]:
                   for row in rows]
 
 
+def _counterexample_rows(run_dir: Path, witnesses: list[dict[str, Any]]) -> list[list[Any]]:
+    """One row for each unit, source and broken obligation, however many inputs broke it: how many different ones,
+    and the shortest of them."""
+    grouped: dict[tuple[str, str, str], set[str]] = {}
+    for witness in witnesses:
+        unit = str(witness.get("unit") or witness["unit_uid"])
+        grouped.setdefault((unit, witness["source"], witness["violated_id"]), set()).add(witness.get("input_jcs", ""))
+    path = run_dir / "design.json"
+    design = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    posts = {u["name"]: u.get("postconditions", []) for u in design.get("units", [])}
+    rows = []
+    for (unit, source, violated), inputs in sorted(grouped.items()):
+        kind, _, index = violated.partition(":")
+        if kind == "POSTCONDITION" and index.isdigit() and int(index) < len(posts.get(unit, [])):
+            violated = f"{violated} ({_short(posts[unit][int(index)], 120)})"
+        rows.append([unit, source, violated, len(inputs), _short(min(inputs, key=lambda t: (len(t), t)), 160)])
+    return rows
+
+
+def _short(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
 def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: str | None = None) -> str:
     blueprint = json.loads((run_dir / "blueprint.json").read_text(encoding="utf-8"))
     certified = int(result.exit_code) == 0
@@ -92,9 +115,8 @@ def render_dossier(run_dir: Path, result: RunResult, db: StateDB, session_id: st
     lines += ["", "## Dual falsification", "",
               f"Confirmed counterexamples recorded during the run: {len(result.witnesses)}. Each was replayed by "
               "the host before it was accepted."]
-    lines += _table(["Unit", "Source", "Violated"],
-                    [[w["unit_uid"], w["source"], w["violated_id"]] for w in result.witnesses]) \
-        if result.witnesses else []
+    lines += _table(["Unit", "Source", "Violated", "Inputs", "Shortest input"],
+                    _counterexample_rows(run_dir, result.witnesses)) if result.witnesses else []
     repairs = [e for e in result.events if e.get("type") == "repair_attempt"]
     if repairs:
         lines += ["", "## Stage-5 repair attempts", ""]

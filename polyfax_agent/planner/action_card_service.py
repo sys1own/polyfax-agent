@@ -142,7 +142,7 @@ _SOURCES = frozenset(get_args(Provenance))
 _ROLE_OF_MODE = {"CASES": "planner_cases", "ENRICH": "planner_cases", "RECONCILE": "planner_reconcile"}
 # Stages that work on one drawn design. Each opens with the same request and contract, byte for byte, and names itself
 # only afterwards, so the provider's cache carries the contract from one stage to the next.
-_ON_THE_CONTRACT = frozenset({"CASES", "CLARIFY", "REVIEW", "RECONCILE", "ENRICH"})
+_ON_THE_CONTRACT = frozenset({"CASES", "CLARIFY", "TIGHTEN", "REVIEW", "RECONCILE", "ENRICH"})
 _REHEARSAL_FAILURES = (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError)
 _DELTA = ("Reply with only the new cases that fix the problems above, for the units in UNITS, and no fewer than "
           "COVERAGE TARGETS asks for. Do not repeat an existing case. A list of data in an input holds at most 4 "
@@ -614,6 +614,33 @@ def _wrong_cases(design: BuildSpec, outcome: AuditOutcome, drafted: list[dict[st
             if identifier in by_id and (key := _case_key(by_id[identifier])) in mine}
 
 
+_REFUTED_PER_UNIT = 4
+_REFUTED_CHARS = 400
+
+
+def refuted_inputs(design: BuildSpec, witnesses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the case writer may hear of a run's counterexamples: the unit, the input and the obligation that was
+    broken. What the body answered stays behind, as does the body. The shortest few per unit, each input once."""
+    workspace = workspace_from_design(design)
+    units = {workspace.units[spec.name].uid: (spec.name, spec) for spec in design.units}
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    for witness in sorted(witnesses, key=lambda w: (len(str(w.get("input_jcs", ""))), str(w.get("input_jcs", "")))):
+        name, spec = units.get(str(witness.get("unit_uid")), ("", None))
+        text = str(witness.get("input_jcs", ""))
+        violated = str(witness.get("violated_id", ""))
+        held = found.setdefault(name, {})
+        if spec is None or text in held or len(text) > _REFUTED_CHARS or len(held) >= _REFUTED_PER_UNIT:
+            continue
+        kind, _, index = violated.partition(":")
+        if kind == "POSTCONDITION" and index.isdigit() and int(index) < len(spec.postconditions):
+            violated = f"postcondition {spec.postconditions[int(index)]}"
+        try:
+            held[text] = {"unit": name, "input": json.loads(text), "broke": violated[:240]}
+        except ValueError:
+            continue
+    return [item for held in found.values() for item in held.values()]
+
+
 # What a surviving mutant says about the pack, without saying anything about the body it was made from.
 _SURVIVOR_HINTS = {
     "BOUNDARY_RELATIONAL": "a comparison could change between strict and inclusive: exact equality is untested",
@@ -922,6 +949,79 @@ def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any
 def _with_cases(design: BuildSpec, changes: dict[str, dict[str, str]]) -> BuildSpec:
     return design.model_copy(update={"cases": tuple(
         c.model_copy(update=changes[c.case_id]) if c.case_id in changes else c for c in design.cases)})
+
+
+def _usable(predicate: str, inputs: list[Any]) -> bool:
+    """Whether the host can evaluate this precondition and it holds on every one of these inputs."""
+    try:
+        predicates.parse(predicate)
+        return all(predicates.evaluate(predicate, value) for value in inputs)
+    except (IntegrityError, PreflightError):
+        return False
+
+
+def _excludes(added: list[str], value: Any) -> bool:
+    try:
+        return not all(predicates.evaluate(p, value) for p in added)
+    except (IntegrityError, PreflightError):
+        return False
+
+
+def _tightened(design: BuildSpec, gaps: dict[str, list[dict[str, Any]]], reply: dict[str, Any]
+               ) -> tuple[BuildSpec | None, dict[str, tuple[list[str], list[str]]]]:
+    """(the design with the planner's answer to its contract gaps, {unit: (preconditions added, error codes added)}),
+    or (None, {}) when the answer changes nothing that may be changed. Only additions are taken. A precondition is
+    taken if the host can evaluate it and every locked case keeps it, and the ones taken for a unit have to exclude an
+    input that was shown. A new error code has to be named by the new spec.
+    Units that shared one spec, as one behaviour in two languages does, are changed together."""
+    by_name = {u.name: u for u in design.units}
+    changes: dict[str, tuple[list[str], list[str], str]] = {}
+    entries = reply.get("units")
+    for entry in entries if isinstance(entries, list) else []:
+        name = str(entry.get("name")) if isinstance(entry, dict) else ""
+        if name not in gaps or name not in by_name:
+            continue
+        unit = by_name[name]
+        codes = parse_signature(unit.signature)[3]
+        spec = str(entry.get("spec") or "").strip()
+        errors = [c for c in dict.fromkeys(str(c) for c in _listed_of(entry.get("errors")))
+                  if re.fullmatch(r"(?:E|ERR)_[A-Z0-9_]+", c) and c not in codes]
+        errors = errors if spec and all(code in spec for code in errors) else []
+        locked = [expand(json.loads(c.input_jcs)) for c in design.cases if c.unit == name]
+        added = [p for p in dict.fromkeys(str(p).strip() for p in _listed_of(entry.get("preconditions")))
+                 if p and p not in unit.preconditions and _usable(p, locked)]
+        if not any(_excludes(added, gap["input"]) for gap in gaps[name]):
+            added = []
+        if added or errors:
+            changes[name] = (added, errors, spec if errors else unit.spec)
+    for name, change in list(changes.items()):
+        for sibling in design.units:
+            if sibling.spec == by_name[name].spec and not sibling.emitter_kind:
+                changes.setdefault(sibling.name, change)
+    if not changes:
+        return None, {}
+    units = []
+    for unit in design.units:
+        if unit.name not in changes:
+            units.append(unit.model_dump(mode="json"))
+            continue
+        added, errors, spec = changes[unit.name]
+        codes = parse_signature(unit.signature)[3]
+        signature = unit.signature.rstrip() + (("|" if codes else " ! ") + "|".join(errors) if errors else "")
+        units.append({**unit.model_dump(mode="json"), "spec": spec, "signature": signature,
+                      "preconditions": [*unit.preconditions, *added]})
+    trial = BuildSpec.model_validate({**design.model_dump(mode="json"), "units": units})
+    return trial, {name: (added, errors) for name, (added, errors, _) in changes.items()}
+
+
+def _listed_of(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _witness_line(name: str, gap: dict[str, Any]) -> str:
+    seen = gap.get("observed")
+    answered = f", answered {canonical_jcs(seen)[:200]}" if seen else ""
+    return f"{name}: input {canonical_jcs(gap['input'])[:240]}{answered}, against {gap['violated']}"
 
 
 _SCHEMA_INPUT_BREAK = re.compile(r"^([^/\s]+)/([^:\s]+): input breaks ")
@@ -1937,6 +2037,9 @@ class PlannerService:
         except _REHEARSAL_FAILURES as exc:
             self._say(payload, f"Rehearsal skipped: {exc}")
             return design, outcome
+        if found.gaps:
+            design, outcome = self._close_gaps(payload, design, outcome, readings, found)
+            review = payload["review"]
         if found.unmet:
             design, outcome = self._clarify_contract(payload, design, outcome, readings, found)
             review = payload["review"]
@@ -2003,6 +2106,82 @@ class PlannerService:
             and case.authority == "SPEC_DERIVED_PRE_IMPL"
             and not same_answer(found.instead[identifier], case.expect_jcs)]
         return self._settle_by_rehearsal(payload, design, outcome, disputed, found.answers)
+
+    def _close_gaps(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
+                    readings: list[tuple[list[str], dict[str, str]]], found: Rehearsal
+                    ) -> tuple[BuildSpec, AuditOutcome]:
+        """The throwaway body shows inputs the contract does not settle: the state passed in may already break what
+        every returned state must keep. The planner is asked once to tighten the contract, by a precondition that
+        excludes them or an error code that refuses them. The change is kept only when the audit passes, a new code has
+        a case that was read a second time, and a body written from the new contract gives every confirmed answer."""
+        for name, gaps in found.gaps.items():
+            self._say(payload, f"Rehearsal: host fuzzer found a contract gap on {name}. "
+                      + "; ".join(_witness_line(name, gap) for gap in gaps[:2]))
+        named = ", ".join(found.gaps)
+        before = copy.deepcopy({key: payload.get(key, []) for key in ("review", "repair_notes", "planned")})
+
+        def left(why: str) -> tuple[BuildSpec, AuditOutcome]:
+            payload.update(before)
+            note = (f"A rehearsal found an input of {named} that the contract may not settle, and {why} "
+                    f"{_witness_line(*next((n, g[0]) for n, g in found.gaps.items()))}. Check this before approving: "
+                    "the builder's host fuzzer tries such inputs.")
+            payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+            self._say(payload, note)
+            return design, outcome
+
+        try:
+            reply = self._call(payload, "TIGHTEN", {
+                "REQUEST": payload["request"], **self._on_contract(design),
+                "GAPS": canonical_jcs([{"unit": name, "input": gap["input"], "obligation": gap["violated"],
+                                        "answered": gap["observed"]}
+                                       for name, gaps in found.gaps.items() for gap in gaps[:3]])})
+            trial, changes = _tightened(design, found.gaps, reply)
+            if trial is None:
+                return left("the planner changed nothing:")
+            coded = [name for name, (_, errors) in changes.items() if errors]
+            if coded:
+                existing = [c.model_dump(mode="json") for c in trial.cases]
+                notes = "\n".join(
+                    f"{name} now returns {', '.join(changes[name][1])} for a state passed in that is wrong. Write one "
+                    "nok case for each way that state can be wrong, each wrong in that way only, and each such case "
+                    "beside valid entries." for name in coded)
+                drawn = self._cases(payload, trial, coded, notes, existing, delta=True, recovery=True)
+                cases = self._take(payload, trial, existing, drawn)
+                new = cases[len(existing):]
+                if any(not any(c["unit"] == name and code in c["expect_jcs"] for c in new)
+                       for name in coded for code in changes[name][1]):
+                    return left("no case could be drafted for the new error code:")
+                payload["planned"] = [*payload.get("planned", []), *(c["case_id"] for c in new)]
+                trial = BuildSpec.model_validate({**trial.model_dump(mode="json"), "cases": cases})
+            checked = self._audit(payload, trial)
+            if not checked.passed:
+                return left("the audit did not accept the tightened contract:")
+            trial, checked = self._read_unread(payload, trial, checked)
+            again = rehearse(trial, self._provider(payload), only=frozenset(changes),
+                             confirmed=_confirmed_ids(trial, payload["review"]),
+                             notify=lambda text: self._say(payload, text))
+            if set(changes) & (set(again.unmet) | set(again.skipped)):
+                return left("a body written from the tightened contract did not give the confirmed answers:")
+        except _REHEARSAL_FAILURES as exc:
+            return left(f"the contract could not be tightened ({exc}):")
+        redone = {c.case_id for c in trial.cases if c.unit in changes}
+        found.answers = {**{i: a for i, a in found.answers.items() if i not in redone}, **again.answers}
+        found.cases = [*(c for c in found.cases if c["unit"] not in changes),
+                       *(c for c in again.cases if c["unit"] in changes)]
+        found.unmet = {name: cases for name, cases in found.unmet.items() if name not in changes}
+        for name, (added, errors) in changes.items():
+            done = [f"precondition(s) {'; '.join(added)}"] if added else []
+            done += [f"error code(s) {', '.join(errors)} with the rule in its spec"] if errors else []
+            note = (f"Tightened the contract of {name}: an input it allowed had no settled answer. Added "
+                    f"{' and '.join(done)}. Read it before you approve.")
+            payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+            self._say(payload, note)
+        open_gaps = {**{n: g for n, g in found.gaps.items() if n not in changes}, **again.gaps}
+        for name, gaps in open_gaps.items():
+            note = (f"Not settled by that change: {_witness_line(name, gaps[0])}. Check it before approving.")
+            payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+            self._say(payload, note)
+        return trial, checked
 
     def _clarify_contract(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
                           readings: list[tuple[list[str], dict[str, str]]], found: Rehearsal
@@ -2928,12 +3107,13 @@ class PlannerService:
         return state
 
     def enrich(self, session_id: str, run_id: str, blueprint_digest: str,
-               survivors: dict[str, tuple[str, ...]]) -> ActionCard:
+               survivors: dict[str, tuple[str, ...]], refuted: list[dict[str, Any]] | None = None) -> ActionCard:
         """A card that adds locked cases where a run's mutation gate found the pack too weak.
 
-        Plane 1 works from the contract, the locked cases and the kinds of change that went unnoticed. It never
-        sees a body. The contract is copied unchanged, no case is altered or removed, and the card needs a new
-        approval before anything is built against it."""
+        Plane 1 works from the contract, the locked cases, the kinds of change that went unnoticed and the inputs the
+        run's host refuted an earlier body on. It never sees a body, nor what one answered. The contract is copied
+        unchanged, no case is altered or removed, and the card needs a new approval before anything is built against
+        it."""
         state, payload = self._load(session_id)
         if state == "LOCKED_DISPATCHED":
             payload["dispatched"] = payload["design"]
@@ -2952,6 +3132,7 @@ class PlannerService:
             workspace.units[n].out_type, workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
         targets = [n for n in llm if n in weak or n in thin]
         existing = [c.model_dump(mode="json") for c in design.cases]
+        counter = refuted_inputs(design, refuted or [])
         data = design.model_dump(mode="json")
         cases, notes = list(existing), ""
         enriched, outcome = design, self._audit(payload, design)
@@ -2969,6 +3150,8 @@ class PlannerService:
                         "UNITS": ", ".join(batch), "EXISTING CASES": _listed(cases, batch),
                         "SURVIVING CHANGES": "\n".join(f"{n}:\n{survivor_summary(survivors[n])}"
                                                        for n in batch if n in survivors),
+                        "REFUTED INPUTS": canonical_jcs(seen) if (seen := [
+                            item for item in counter if item["unit"] in batch]) else "",
                         "PROBLEMS TO FIX": notes}, about=batch[0], salvage=salvage)
                 except ProviderError as exc:
                     if not str(exc).startswith("TRUNCATED_JSON"):

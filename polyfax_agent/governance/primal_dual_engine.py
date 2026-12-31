@@ -86,8 +86,10 @@ class BeliefMeter:
 
     def __init__(self, discount: float = 0.9):
         self.discount, self.failures, self.successes = discount, 1.0, 1.0
+        self.observed = False  # until then the estimate is only the prior
 
     def observe(self, structural_failure: bool) -> float:
+        self.observed = True
         self.failures = self.failures * self.discount + (1.0 if structural_failure else 0.0)
         self.successes = self.successes * self.discount + (0.0 if structural_failure else 1.0)
         return self.p_impossible

@@ -445,6 +445,8 @@ class ProjectStore:
                        for key in ("title", "mode", "summary", "units", "assumptions", "constraints")},
             "units": summary.get("units", []), "waves": summary.get("waves", []),
             "mutation": summary.get("mutation", {}), "message": message,
+            "progress": max((p.get("progress", 0) for p in summary.get("progress", [])), default=None),
+            "p_impossible": summary.get("p_impossible"),
             "spent_usd": self.spent(project_id, run_id),
         }
 
