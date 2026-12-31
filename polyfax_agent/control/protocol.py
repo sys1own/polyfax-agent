@@ -49,6 +49,9 @@ codes only.
 The unit returns quickly for every such input, however large its numbers are: never loop once per unit of time or
 up to a value taken from the input. Bound every loop by the size of the input, or leave it as soon as a pass
 changes nothing, so that a mistake shows as a wrong answer and never as a run without end.
+The same holds for a check that refuses input: the lines after it must still run on the input it refuses, so that a
+missing check shows as a wrong answer and not as an exception. Do not assert with `!`, `unwrap` or `expect` what
+only an earlier check made safe; read it with a neutral default, or skip the item.
 Where the specification describes the work as stepping through time or counting up to a number, do not do that:
 compute the same answer from the points where something changes, such as the starts and ends of intervals.
 WIRE INVARIANTS (CRITICAL — ALL LANGUAGES):

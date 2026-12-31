@@ -89,6 +89,21 @@ def _witness(body_hash: str, item: dict[str, Any]) -> tuple[str, str, str]:
     return body_hash, item["case_id"], canonical_jcs(compact(item["observed"], 2000))
 
 
+RESHAPE = ("Your body passed every locked case but is not accepted yet: with one of its checks removed or changed, "
+           "it fails on a later line with an exception instead of answering wrongly, so the cases cannot tell that "
+           "the check matters. Write it again with the same behaviour, so that each change below would show as a "
+           "wrong answer: the lines after a check must still run on the input it refuses, with no `!`, `unwrap`, "
+           "`expect` or unchecked indexing on what only an earlier check made safe. Use a neutral default, or skip "
+           "the item. Changes that only crashed:\n")
+
+
+def _crash_bound(report: mutation_audit.MutationReport) -> bool:
+    """Whether this unit would have reached its threshold had its crash-only kills been contract kills."""
+    viable = report.total - report.unviable - report.likely_equivalent
+    return report.crash_only_kills > 0 and viable > 0 \
+        and (report.contract_kills + report.crash_only_kills) / viable * report.spr >= report.required
+
+
 def _refuted_bodies(witnesses: Witnesses) -> int:
     """How many different bodies the locked cases have refuted. One body failing many cases is still one."""
     return len({key[0] for key in witnesses})
@@ -558,6 +573,7 @@ class BuilderOrchestrator:
         sent: dict[str, tuple[str, str, str]] = {}  # the last prompt sent for each unit
         witnesses: dict[str, Witnesses] = {n: {} for n in names}
         consulted: dict[str, int] = {}  # how many refuted bodies the architect had seen when last asked
+        reshaped: set[str] = set()  # units already written once more so that the cases can observe their checks
 
         def body_of(name: str) -> str:
             return codes[name].body if name in codes else ""
@@ -668,6 +684,8 @@ class BuilderOrchestrator:
                 self.candidates.update({n: {"spec": self.spec_digests[n], "suite": self._suite(n),
                                             "body": codes[n].body, "imports": list(codes[n].imports)}
                                         for n in names if n in codes})
+                if synthesizer is not None and self._reshape(synthesizer, ws, outcome, codes, reshaped, wave_id):
+                    continue
             self._route(failure, harness, outcome)
             name = next((n for n in failure.unit_names if n in codes and ws.units[n].lane == "LLM_BLU_NARROW"), None)
             structural_cert = failure.route.cert_tag == 0x22
@@ -707,6 +725,32 @@ class BuilderOrchestrator:
             else:
                 self.mode(Mode.LOCAL_REPAIR, unit=name, attempt=attempts[name] + 1)
             todo = [name]
+
+    def _reshape(self, synthesizer: Synthesizer, ws, outcome: WaveOutcome, codes: dict[str, UnitCode],
+                 done: set[str], wave_id: int) -> bool:
+        """A body can fall short of EffMS only because a check, once removed, makes it crash further down instead of
+        answering wrongly: no locked case can turn that into a contract kill. Such a unit is written once more. The
+        new body faces the same gates, and what counts as a kill does not change. True when every unit that fell short
+        was one of these and has a new body to verify."""
+        weak = {name: report for name, report in outcome.mutation.items() if not report.adequate}
+        if not weak or any(name in done or not _crash_bound(report) for name, report in weak.items()):
+            return False
+        rewritten: dict[str, UnitCode] = {}
+        for name, report in weak.items():
+            self._check_halt()
+            done.add(name)
+            crashed = [s.removesuffix(mutation_audit.CRASH_ONLY) for s in report.survivors
+                       if s.endswith(mutation_audit.CRASH_ONLY)]
+            self.emit("retry", label=name, reason=f"EffMS {report.eff_ms:.3f} is below {report.required} only because "
+                      f"{len(crashed)} faulty copies crashed instead of answering wrongly; writing the body once more")
+            self.emit("unit", unit=name, wave=wave_id, attempt=1, lane=ws.units[name].lane)
+            code, _ = synthesizer.compile(ws.units[name], failure=RESHAPE + "\n".join(f"- {s}" for s in crashed[:12]),
+                                          previous=codes[name].body)
+            if code is None:
+                return False
+            rewritten[name] = code
+        codes.update(rewritten)
+        return True
 
     def _consult(self, synthesizer: Synthesizer, unit, failure: str, previous: str,
                  witnesses: Witnesses, wave_id: int, harness: Harness) -> str:
