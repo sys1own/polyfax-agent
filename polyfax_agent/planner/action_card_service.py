@@ -1953,6 +1953,8 @@ class PlannerService:
             if case is not None and case.expect_jcs == item["expect_jcs"] and case.case_id in planned \
                     and case.authority == "SPEC_DERIVED_PRE_IMPL":
                 disputed[case.case_id] = (case, item)
+        if not disputed:
+            return design, outcome
         names = list(dict.fromkeys(case.unit for case, _ in disputed.values()))
         jobs = []
         for start in range(0, len(names), 2):

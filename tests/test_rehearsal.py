@@ -228,6 +228,14 @@ def test_a_rewording_that_settles_nothing_is_dropped(tmp_path, why):
     assert [mode for mode, _ in transport.seen].count("CLARIFY") == 1
 
 
+def test_a_draft_with_nothing_disputed_says_nothing_about_reconciling(tmp_path):
+    planner = service(tmp_path, Reviewer(quota_truth, planner=planner_replies()))
+    said: list[str] = []
+    planner.notify = lambda _, text: said.append(text)
+    planner.draft(QUOTA)
+    assert said and not [text for text in said if "disputed" in text.lower()]
+
+
 def test_a_draft_is_rehearsed_from_its_own_contract(tmp_path):
     contract = {**planner_replies()["CONTRACT"], "units": [{**CORE, "language": "python"}]}
     transport = Reviewer(quota_truth, planner={**planner_replies(), "CONTRACT": contract},
