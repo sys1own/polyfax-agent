@@ -2697,6 +2697,14 @@ class PlannerService:
             payload["planned"] = [*payload.get("planned", []), *(c["case_id"] for c in added)]
         design = BuildSpec.model_validate({**data, "cases": [*existing, *added]})
         outcome = self._audit(payload, design)
+        # A hand correction can leave an output with one value left. New cases cannot vary it, so only the spec can
+        # close that gap, as it does when the card is first drafted.
+        stated, outcome = self._state_constants(
+            payload, design.mode, design, outcome, constant_gaps([(f.code, f.message) for f in outcome.findings]))
+        if stated is not design:
+            design, outcome = stated, self._audit(payload, stated)
+            self._say(payload, "An output could only have one value, so its unit's spec now says so; it is "
+                               "listed under the assumptions.")
         for name in units:
             _, open_still = _missing(unit_needs(design, name, [*existing, *added]))
             if open_still:
