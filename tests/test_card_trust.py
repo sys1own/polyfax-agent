@@ -686,6 +686,30 @@ def test_a_constant_the_planner_does_not_confirm_stays_an_open_finding(tmp_path)
     assert not any("always" in a["statement"] for a in card.assumptions)
 
 
+def test_a_correction_that_leaves_one_value_is_closed_by_the_replacement_button(tmp_path):
+    # Drafter and second reading agree on one wrong code, so the pack varies it until the approver corrects the case.
+    def misread(unit, value):
+        found = coded_truth(unit, value)
+        return ok({**found["expect"]["ok"], "code": 1}) if value == {"amounts": SUMS[0]} else found
+
+    wrong = coded_cases(*SUMS)
+    wrong["cases"][0]["expect"]["ok"]["code"] = 1
+    transport = Reviewer(misread, planner={"CONTRACT": [coded(), coded(f"A sum. {STATED}.")], "CASES": wrong})
+    planner = service(tmp_path, transport)
+    card = planner.draft("Add up a batch of amounts.")
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
+    [first] = [c for c in planner.design(card.plan_session_id).cases if json.loads(c.input_jcs)["amounts"] == SUMS[0]]
+
+    right = {"ok": {"total": sum(SUMS[0]), "code": 0}}
+    stuck = planner.correct_case(card.plan_session_id, first.case_id, expect=right)
+    assert stuck.card_state == "NEEDS_CLARIFICATION" and stuck.checks["replace"] == {"units": ["total"]}
+
+    after = planner.replace_cases(card.plan_session_id)
+    assert after.card_state == "READY_FOR_APPROVAL", after.autospec_audit["findings"]
+    assert planner.design(card.plan_session_id).units[0].spec.endswith(f" {STATED}.")
+    assert any(f"now says {STATED}" in a["statement"] for a in after.assumptions)
+
+
 class Forgetful(Reviewer):
     """A case drafter that uses the request's 4.5 once, and again only when told to."""
 

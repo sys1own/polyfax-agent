@@ -264,6 +264,8 @@ by changing one operator or one literal, and some case must then fail. So for ev
   and y, first and second) hide a swap of one for the other: most cases use different, non-zero values, records
   inside lists included.
 - Where the spec has several branches of one shape (each endpoint, each side, each sign), each gets its own case.
+- Every "must exist", "must be unique" and "non-empty" rule, and every list it applies to, gets a case whose input
+  breaks that rule and no other, even where this takes a unit past 8 cases.
 - Every comparison, threshold, limit or capacity in the spec or a predicate gets a boundary triple: one case
   strictly below, one exactly equal (==) and one strictly above, the outer two differing by 1 from the middle
   one. This holds between two inputs or computed quantities too (requested == available), not only against

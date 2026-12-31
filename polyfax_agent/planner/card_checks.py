@@ -307,8 +307,9 @@ def only_constant_gaps(findings: list[tuple[str, str]]) -> bool:
 
 def constant_request(gaps: set[tuple[str, str, str]]) -> str:
     return "\n".join(f"unit {unit}: new cases could not show a value of the output {path} other than {value}. If no "
-                     f'allowed input can give another one, add the sentence "{path} is always {value}" to its spec '
-                     "and change nothing else; otherwise leave the unit as it is."
+                     "allowed input can give another one (a refusal with an error code gives no value at all), add "
+                     f'the sentence "{path} is always {value}" to its spec and change nothing else; otherwise leave '
+                     "the unit as it is."
                      for unit, path, value in sorted(gaps))
 
 
