@@ -88,7 +88,8 @@ named in any unit signature or field type MUST exist in "types" (never leave a d
 Every entry of "types" is a record of fields. An enum, a list or a scalar is never a type of its own: write it on
 the field that holds it.
 Declare an error code only when some input that fits the declared types and the preconditions can cause it, so that
-a case can show it: a value typed enum:.. or bool can never be invalid. A unit that must refuse an unknown status or
+a case can show it: a value typed enum:.. or bool can never be invalid, and an integer outside the wire range cannot
+be sent, so no error can be raised for one (to refuse large values, name a smaller bound). A unit that must refuse an unknown status or
 kind takes it as int or string.
 RESERVED NAMES. The builder refuses a field or unit name that is a keyword or built-in of any target language. Never
 use one of these as either; pick a longer name instead (packet_byte, record_type, default_value):
@@ -138,6 +139,19 @@ Keep such length bounds small and realistic (8 or 64, not 10000). A limit on a l
 "preconditions"; give it its own error code only when the request asks for that, and then keep it at most 5 unless
 the request names the number, so a case can exceed it with 6 elements. Take structured data as records and lists,
 not as a string to parse, unless parsing text is what the request asks for.
+PRODUCTS. Multiplying makes numbers far larger than their inputs: two wire integers already give 106 bits, and no
+target has more than 128. Where a unit multiplies, bound each input in "preconditions" so that every intermediate of
+the computation its "spec" describes fits, counting each factor (for a cross product of point coordinates, then
+multiplied by a coordinate again, |v| <= 1000000000), and record the bound in "assumptions". Never write a formula
+that can exceed 128 bits on an input the unit accepts: no body can follow it. Declare an overflow error only for a
+result that a bounded input can really push out of the wire range, and never define an error by the size of an
+intermediate value: how a body computes is its own.
+ONE ANSWER. Outputs are compared exactly, so "spec" leaves no choice open. Where a result holds two or more things
+of one kind (the ends of an interval, a list of hits), say which comes first (smaller x, then smaller y). Where a
+unit returns text it formats, give the exact layout, and for JSON the order of its keys.
+SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it (a
+length field of fixed width). Invent none otherwise, above all for a list that reaches a unit inside a string: no
+test case can write enough items to reach it.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -148,6 +162,8 @@ writes and another side reads is one quantity: name it after the field, not afte
 snake_case quantity name without dots, never input.x or output.x. State
 requirements that look contradictory exactly as given: a solver decides, not you. Record stated schemas of a
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
+When the request asks for postconditions, invariants or conservation laws, each model-written unit states at least one
+as a predicate in its "postconditions"; they are properties of a unit, never a unit of their own.
 Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
 min, max, sum, all/any with one comprehension, implies(a, b). Add one only when it follows from the request.
 A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every
@@ -197,6 +213,16 @@ drafting slip (bounds of alternative cases written as one precondition), give th
 list that is correct, and state every case and its numbers in "spec". If the request itself demands them all of the
 same input, leave that unit out.
 
+== MODE: CLARIFY ==
+A programmer who was given only this contract wrote the units listed in "UNCLEAR". For each input listed there that
+code returned "got" where the confirmed answer is "confirmed", even after being shown the difference. Find where the
+"spec" lets two answers follow and rewrite it so that exactly one does: the one "REQUEST" asks for, which is the
+confirmed one unless the request says otherwise. Reply:
+{"units": [{"name": name, "spec": "<the whole spec, complete on its own>"}]}
+Change only the unclear sentences and keep every other rule, number and error code. State the rule in general terms:
+never name a listed input as a special case. Reply {"units": []} when the spec is already exact and the code was
+simply wrong.
+
 == MODE: CASES ==
 Write locked acceptance cases for the listed units of the given design. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
@@ -223,6 +249,10 @@ correct code.
 
 These cases are the only thing that can tell a correct body from one that is off by one: a body is also tested
 by changing one operator or one literal, and some case must then fail. So for every unit, whatever its language:
+- Use general inputs. A field that is 0 in every case hides + against -, and two fields that are always equal (x
+  and y, first and second) hide a swap of one for the other: most cases use different, non-zero values, records
+  inside lists included.
+- Where the spec has several branches of one shape (each endpoint, each side, each sign), each gets its own case.
 - Every comparison, threshold, limit or capacity in the spec or a predicate gets a boundary triple: one case
   strictly below, one exactly equal (==) and one strictly above, the outer two differing by 1 from the middle
   one. This holds between two inputs or computed quantities too (requested == available), not only against
@@ -311,6 +341,9 @@ input, then decide:
 Reply: {"verdicts": [{"id": the case id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC_AMBIGUITY",
 "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 "input" and "expect" are given only for a mechanical error.
+A case whose input does not do what the case was written to test is a mechanical error too: a missing-field error
+with every field present, an overflow that does not overflow, a "no" result for inputs that give "yes". Change its
+input so that it does what was intended (drop the field, raise the value, move the point), and keep that outcome.
 
 == MODE: ENRICH ==
 A locked test pack was too weak: code passed every case, and still passed them after small deliberate changes.

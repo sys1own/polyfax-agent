@@ -42,6 +42,33 @@ def _fields(types: dict[str, dict[str, str]], record: str, prefix: str = "", dep
     return found
 
 
+def _element_fields(types: dict[str, dict[str, str]], record: str, prefix: str = "", depth: int = 0
+                    ) -> list[tuple[str, str]]:
+    """(list field, numeric field of the records it holds) for every list of records the input carries."""
+    found: list[tuple[str, str]] = []
+    for name, kind in types.get(record, {}).items():
+        kind = str(kind).removesuffix("?")
+        if kind.startswith("[") and kind.endswith("]") and kind[1:-1] in types:
+            found += [(f"{prefix}{name}", path) for path, inner in _fields(types, kind[1:-1]).items()
+                      if inner in ("int", "float")]
+        elif kind in types and depth < 3:
+            found += _element_fields(types, kind, f"{prefix}{name}.", depth + 1)
+    return found
+
+
+def _zero_everywhere(pairs: list[tuple[str, str]], inputs: list[dict]) -> list[str]:
+    """A number inside a list's records that is 0 in every case: there, adding and subtracting it look alike."""
+    gaps = []
+    for path, inner in pairs:
+        numbers = []
+        for value in inputs:
+            items = _lookup(value, path)
+            numbers += [_lookup(item, inner) for item in items] if isinstance(items, list) else []
+        if numbers and all(n == 0 for n in numbers):
+            gaps.append(f"a case where some item of {path} has {inner} other than 0 (it is 0 in every case)")
+    return gaps
+
+
 def _lookup(value: Any, path: str) -> Any:
     for part in path.split("."):
         if not isinstance(value, dict):
@@ -234,5 +261,6 @@ def coverage_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out
     inputs = [c["input"] for c in cases]
     domain = _Domain(spec.preconditions, fields)
     gaps = _comparison_gaps(spec, fields, inputs, domain) + _input_gaps(fields, inputs, domain) \
+        + _zero_everywhere(_element_fields(types, in_type), inputs) \
         + _output_gaps(spec, _fields(types, out_type), errors, cases)
     return list(dict.fromkeys(gaps))[:_MAX_GAPS]

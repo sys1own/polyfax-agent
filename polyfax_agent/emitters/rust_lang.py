@@ -347,9 +347,14 @@ def types_module(ws: Workspace) -> str:
            "use crate::pfjson::Value;", "",
            "pub const WIRE_INT_MIN: i64 = -9007199254740991;",
            "pub const WIRE_INT_MAX: i64 = 9007199254740991;", ""]
+    plain: set[str] = set()  # records of numbers and bools only, which pass by copy as their fields do
     for name in ws.type_order():
         fields = ws.fields(name)
-        out += ["#[derive(Debug, Clone, PartialEq, Default)]", f"pub struct {name} {{"]
+        copy = all(r.kind in ("int", "float", "bool") or (r.kind == "struct" and r.name in plain) for _, r in fields)
+        if copy:
+            plain.add(name)
+        derives = "Debug, Clone, Copy, PartialEq, Default" if copy else "Debug, Clone, PartialEq, Default"
+        out += [f"#[derive({derives})]", f"pub struct {name} {{"]
         out += [f"    pub {f}: {type_text(r)}," for f, r in fields]
         out += ["}", "", f"impl {name} {{"]
         out += ["    pub fn from_value(v: &Value) -> Result<Self, String> {",

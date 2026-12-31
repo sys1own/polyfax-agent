@@ -82,7 +82,9 @@ of one character.
 Signature (provided): pub fn name(input: In) -> Result<Out, &'static str>
 Types: i64, f64, String, bool, Vec<T>, std::collections::BTreeMap<String, T>, Option<T>; enums are String.
 Constants in scope: WIRE_INT_MIN: i64 (-9007199254740991) and WIRE_INT_MAX: i64 (9007199254740991).
-Structs derive Clone, Debug, PartialEq, Default, and fields are public: Out { field: value, other }.
+Structs derive Clone, Debug, PartialEq, Default, and fields are public: Out { field: value, other }. A struct whose
+fields are all numbers, bools or such structs is also Copy; any other (one holding a String, an enum, a Vec or a map)
+moves, so borrow it or clone it before using it again.
 Return Ok(Out { .. }) on success and return Err("E_CODE") for a declared error.
 `input` and every `let` binding are immutable. A local you assign more than once must be declared `let mut`
 (copy an input field with `let mut tokens = input.tokens;`), or compute it once as an expression:
