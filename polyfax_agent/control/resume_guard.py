@@ -2,7 +2,7 @@
 
 A 0x24 run stopped because its locked checks were too weak (or passed before any change), not because the code
 failed them. Building against the same checks reaches the same verdict, so it is resumable only once different
-checks have been approved.
+checks, or a changed contract that has the unit written again, have been approved.
 """
 
 from __future__ import annotations

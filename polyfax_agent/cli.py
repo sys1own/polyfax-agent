@@ -509,6 +509,7 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
     enriching = bool(refusal and approve_blueprint and planner.pending_enrichment(session, run_id))
     if refusal and not enriching:
         raise PreflightError(refusal)
+    rewritten = planner.recontracted(session, run_id)  # read before the approval dispatches the card
     if certificate["certificate_tag"] == 0x27:
         if answer:
             card = planner.revise(session, certificate["certificates"][0], answer)
@@ -528,7 +529,7 @@ def resume(context: Context, run_id, answer, approve_blueprint, approve_assumpti
     else:
         approval = builds.resume_approval(context.project, planner, run_id, cap)
     refusal = resume_guard.resume_refusal(run_dir, certificate, approval.locked.oracle_pack.model_dump(mode="json"))
-    if refusal:
+    if refusal and not rewritten:
         raise PreflightError(refusal)
     _run(context, approval, run_id=run_id, session_id=session, repo=record["repo"], hidden=record["hidden_cases"],
          budget=cap, as_json=as_json)

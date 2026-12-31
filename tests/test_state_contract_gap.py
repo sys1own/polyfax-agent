@@ -9,11 +9,12 @@ import shutil
 import time
 
 import pytest
+from fastapi.testclient import TestClient
 from support import QUOTA_RUST, ScriptedTransport, body, case, run_build, user_text
 from test_card_trust import Reviewer, quota_truth
 from test_multi_project_and_caps import _running_server
 from test_planner_airgap import planner_replies, service
-from test_web_api_and_sse import TOKEN
+from test_web_api_and_sse import BASE, TOKEN, approval, build, events, new_project
 
 from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
@@ -30,6 +31,7 @@ from polyfax_agent.schemas.design import BuildSpec, UnitDesign
 from polyfax_agent.service.studio import Studio
 from polyfax_agent.storage.state_db import StateDB
 from polyfax_agent.verify_core import dual_falsifier, predicates
+from polyfax_agent.web.app import create_app
 
 needs = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "python3")), reason="needs cargo and python3")
 
@@ -324,3 +326,137 @@ def test_the_top_bar_keeps_the_verified_progress_of_a_run_that_ended_without_a_c
         pw.expect(readout).to_have_text(shown, timeout=15000)
         assert not problems, problems
         browser.close()
+
+
+# ---- enrichment of a card drafted without the rehearsal ------------------------------------------------------
+
+COUNT = {"name": "count_entries", "language": "python", "signature": "count_entries(State) -> Total ! E_LONG",
+         "spec": "count is the number of entries passed in. More than 2 entries is E_LONG.", "preconditions": [],
+         "postconditions": ["output.count == len(input.entries)"]}
+COUNT_BODY = """if len(input.entries) > 2:
+    raise PolyError("E_LONG")
+return Total(count=len(input.entries))"""
+# Guards a body added for states the contract never mentions. No locked case reaches one of them.
+GUARDS = """for e in input.state.entries:
+    if e.checksum != sum(e.payload):
+        raise PolyError("E_BYTE")
+    if len(e.payload) > 64:
+        raise PolyError("E_BYTE")
+    if not isinstance(e.sequence_number, int) or isinstance(e.sequence_number, bool):
+        raise PolyError("E_BYTE")
+    if not isinstance(e.checksum, int) or isinstance(e.checksum, bool):
+        raise PolyError("E_BYTE")
+    if e.sequence_number < 1:
+        raise PolyError("E_BYTE")
+    for b in e.payload:
+        if b < 0 or b > 255:
+            raise PolyError("E_BYTE")
+""" + APPEND
+
+
+def _ledger_truth(unit: str, value: dict) -> dict:
+    if unit == "count_entries":
+        held = len(value["entries"])
+        return {"kind": "nok", "expect": {"err": "E_LONG"}} if held > 2 else \
+            {"kind": "ok", "expect": {"ok": {"count": held}}}
+    return _truth(unit, value)
+
+
+def _two_units(tmp_path, tighten, more, again=APPEND):
+    """A build that ends 0x24 on the guards above, and the enrichment card drafted from it. A body written after that
+    is `again`."""
+    two = [ONE, _entry(2, [0])]
+    count = [{"unit": "count_entries", "input": {"entries": entries},
+              **_ledger_truth("count_entries", {"entries": entries})}
+             for entries in ([], [ONE], two, [*two, _entry(3, [])], [*two, _entry(3, []), _entry(4, [9])])]
+    contract = {"title": "ledger", "types": {**TYPES, "Total": {"count": "int"}}, "units": [_unit(), COUNT],
+                "open_questions": [],
+                "assumptions": [{"category": "ERROR_SEMANTICS", "statement": "Bytes are checked first."}]}
+    transport = Reviewer(_ledger_truth, compile={"append_entries": [body(APPEND), body(GUARDS)],
+                                                 "count_entries": body(COUNT_BODY)},
+                         planner={"CONTRACT": contract, "CASES": {"cases": [*_raw_cases(), *count]},
+                                  "TIGHTEN": tighten, "ENRICH": {"cases": _raw_cases(more)}})
+    studio = Studio(tmp_path / "projects", transport=transport)
+    client = TestClient(create_app(studio, token=TOKEN), base_url=BASE, headers={"x-polyfax-token": TOKEN})
+    project = new_project(client)
+    first, run_id = build(studio, client, project)
+    run = client.get(f"/api/v1/projects/{project}").json()["run"]
+    assert run["certificate_tag"] == 0x24, run["message"]
+    view = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()
+    transport.scripts["COMPILE"]["append_entries"] = body(again)
+    return transport, studio, client, project, first, run_id, view["card"]
+
+
+def _rebuild(studio, client, project, run_id, card):
+    launched = client.post("/api/v1/runs", json={**approval(project, card), "resume_run_id": run_id})
+    assert launched.status_code == 200, launched.text
+    studio.runs.wait(run_id)
+    return client.get(f"/api/v1/projects/{project}").json()["run"]
+
+
+def _bought(transport, unit: str) -> int:
+    return transport.seen.count(("COMPILE", unit))
+
+
+FRESH = [("ok", _in([3, 4], ONE), _out(ONE, _entry(2, [3, 4])))]
+
+
+@needs
+def test_enrichment_settles_a_refuted_state_by_a_precondition_and_only_that_unit_is_written_again(tmp_path):
+    transport, studio, client, project, first, run_id, card = _two_units(
+        tmp_path, {"units": [{"name": "append_entries", "preconditions": [PRECONDITION]}]}, FRESH)
+    planner = studio.plans.planner(project)
+    before, after = planner.dispatched_design(first["plan_session_id"]), planner.design(card["plan_session_id"])
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
+    assert after.units[0].preconditions == (PRECONDITION,) and after.units[1] == before.units[1]
+    assert after.units[0].postconditions == (INVARIANT,) and after.units[0].signature == SIGNATURE
+    assert after.cases[:len(before.cases)] == before.cases, "a locked case is neither altered nor removed"
+    assert "Changed the contract of append_entries" in " ".join(card["checks"]["notes"])
+    asked = user_text(transport.payloads[_modes(transport).index("TIGHTEN")])
+    assert INVARIANT in asked and "answered" not in asked and "PolyError" not in asked
+    assert "does not settle" in json.dumps(events(client, project)), "the run log says why the contract changes"
+
+    counted, appended = _bought(transport, "count_entries"), _bought(transport, "append_entries")
+    done = _rebuild(studio, client, project, run_id, card)
+    assert done["verdict"] == "BUILD_CERTIFIED", done["message"]
+    assert _bought(transport, "count_entries") == counted, "the unchanged unit was verified, not bought"
+    assert _bought(transport, "append_entries") == appended + 1
+    studio.close()
+
+
+@needs
+def test_enrichment_can_settle_it_by_an_error_code_with_its_own_case(tmp_path):
+    refuse = {"units": [{"name": "append_entries", "errors": ["E_CORRUPT"], "spec": REFUSING}]}
+    corrupt = [("nok", _in([1], _entry(1, [5], 4)), {"err": "E_CORRUPT"}),
+               ("nok", _in([1], ONE, _entry(2, [3], 9)), {"err": "E_CORRUPT"})]
+    transport, studio, client, project, _, run_id, card = _two_units(
+        tmp_path, refuse, [*FRESH, *corrupt], again=CHECKING)
+    after = studio.plans.planner(project).design(card["plan_session_id"])
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
+    assert after.units[0].signature.endswith("! E_BYTE|E_CORRUPT")
+    enrich = next(user_text(p) for p, mode in zip(transport.payloads, _modes(transport), strict=True)
+                  if mode == "ENRICH")
+    assert "E_CORRUPT for a state passed in that is wrong" in enrich
+    done = _rebuild(studio, client, project, run_id, card)
+    assert done["verdict"] == "BUILD_CERTIFIED", done["message"]
+    studio.close()
+
+
+@needs
+def test_a_tightened_contract_is_rebuilt_even_when_no_case_could_be_added(tmp_path):
+    _, studio, client, project, _, run_id, card = _two_units(
+        tmp_path, {"units": [{"name": "append_entries", "preconditions": [PRECONDITION]}]}, [])
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
+    done = _rebuild(studio, client, project, run_id, card)
+    assert done["verdict"] == "BUILD_CERTIFIED", done["message"]
+    studio.close()
+
+
+@needs
+def test_an_enrichment_the_planner_cannot_tighten_says_so_and_keeps_the_contract(tmp_path):
+    _, studio, client, project, first, _, card = _two_units(
+        tmp_path, {"units": []}, FRESH)
+    planner = studio.plans.planner(project)
+    assert planner.design(card["plan_session_id"]).units == planner.dispatched_design(first["plan_session_id"]).units
+    assert "the planner changed nothing" in " ".join(card["checks"]["notes"])
+    studio.close()

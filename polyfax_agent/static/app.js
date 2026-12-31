@@ -1431,7 +1431,7 @@
       el("div", "card-head", el("h3", "card-title", r.verdict), badge(ok ? r.tcb_tier : `exit ${r.exit_code ?? F.DASH}`, ok ? "ok" : GROUP_BADGE[r.group])),
       el("p", "notice", ok ? `Every gate passed for ${r.committed_units} unit(s); spend ${F.usd(r.spent_usd)} of ${F.usd(r.budget_cap_usd, { cap: true })}.` : r.message || `The run ended ${r.group.toLowerCase()}.`),
       weak ? el("p", "notice warn", "Locked test cases did not cover enough boundary/branch conditions for mutation gating; enrich the locked test pack before rebuilding.") : null,
-      held ? el("p", "notice", "Check the new cases on the card above, then approve it to verify against them.") : null,
+      held ? el("p", "notice", "Check the new cases on the card above, and any contract change it notes, then approve it to verify against them.") : null,
       drafted && ["NEEDS_CLARIFICATION", "REFUSED"].includes(drafted.card_state) ? el("p", "notice warn", "The last enrichment did not pass the audit. It can be drafted again.") : null,
       el("div", "row", button("ghost-btn", "Open code", () => openTab("waves")), button("ghost-btn", "Open dossier", () => openTab("dossier")), enrich, resume));
     node.id = "run-card";

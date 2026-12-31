@@ -218,6 +218,7 @@ class RunManager:
         refusal = resume_guard.resume_refusal(run_dir, certificate)
         if refusal and not (enrichment and (blueprint or assumptions)):
             raise ServiceError(409, refusal)
+        rewritten = planner.recontracted(session, run_id)  # read before the approval dispatches the card
         if (certificate and certificate["certificate_tag"] == 0x27) or approvable \
                 or (enrichment and (blueprint or assumptions)):
             approval = planner.approve(session, blueprint, assumptions, ids, cap, accepted)
@@ -225,7 +226,7 @@ class RunManager:
             approval = builds.resume_approval(project, planner, run_id, cap)
         refusal = resume_guard.resume_refusal(run_dir, certificate,
                                               approval.locked.oracle_pack.model_dump(mode="json"))
-        if refusal:
+        if refusal and not rewritten:
             raise ServiceError(409, refusal)
         return run_id, approval, session, record["repo"], record["hidden_cases"], cap
 
