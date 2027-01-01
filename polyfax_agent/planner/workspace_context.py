@@ -25,12 +25,10 @@ from polyfax_agent.verify_core import leak_scanner
 
 POOL_TOKENS = 6800
 INPUT_CAP_TOKENS = 16000
-# Vaulted repository maps are reference material with a pool of their own, on top of the input cap above.
+# Vaulted repository maps and attached projects share one bounded Plane 1 pool, never entering Plane 2.
 VAULT_POOL_TOKENS = 24_000
-# Read-only summaries of other workspace projects for Plane 1 planning (separate bounded pool, never enters Plane 2).
-WORKSPACE_PROJECTS_POOL_TOKENS = 2000
-PARENT_PROJECT_BUDGET_TOKENS = 1000
-OTHER_PROJECTS_BUDGET_TOKENS = 1000
+ATTACHED_PROJECT_MAX_TOKENS = 1500
+ATTACHED_PROJECTS_POOL_TOKENS = 6000
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_REPO_FILES = 400
 _SPEC_CAP, _CODE_CAP = 2400, 1400
@@ -266,73 +264,91 @@ def _has_secret(name: str, text: str) -> bool:
     return any(f.violation == "SECRET_LEAK" for f in leak_scanner.scan_text(text, name))
 
 
-def _format_parent_project(item: dict[str, Any], budget: int) -> str:
-    verdict = item.get("verdict") or item.get("group") or "DRAFT"
-    tier = f" ({item['tcb_tier']})" if item.get("tcb_tier") else ""
-    langs = ", ".join(item.get("languages") or []) or "none"
-    lines = [
-        "### Parent Project (Follow-Up Reference)",
-        (f"Project: {item.get('name', 'Untitled')} ({item.get('project_id', '')}) "
-         f"| Status: {verdict}{tier} | Languages: {langs}"),
+def format_attached_project_summary(
+    *,
+    project_id: str,
+    name: str,
+    run_id: str,
+    verdict: str,
+    tcb_tier: str | None,
+    design: dict[str, Any],
+    budget: int = ATTACHED_PROJECT_MAX_TOKENS,
+) -> str:
+    """Build a compact, non-transitive, contract-only summary of one verified project for Plane 1.
+
+    Reads only sealed design/certificate metadata (never raw chat history or transitive attachments) and enforces
+    a hard token ceiling.
+    """
+    raw_units = design.get("units") if isinstance(design.get("units"), list) else []
+    units = [
+        {
+            "name": str(u.get("name", "")).strip(),
+            "language": str(u.get("language", "")).strip(),
+            "signature": str(u.get("signature", "")).strip()[:200],
+            "emitter_kind": str(u.get("emitter_kind", "")).strip(),
+            "spec": str(u.get("spec", "")).strip()[:280],
+        }
+        for u in raw_units
+        if isinstance(u, dict) and u.get("name")
     ]
-    if item.get("summary"):
-        lines.append(f"Summary: {item['summary']}")
-    if item.get("message"):
-        lines.append(f"Finding: {item['message']}")
-    types = item.get("types") or {}
+    languages = sorted({u["language"] for u in units if u["language"]})
+    tier = f" ({tcb_tier})" if tcb_tier else ""
+    langs = ", ".join(languages) if languages else "none"
+    title = (name or str(design.get("title") or "") or "Untitled project").strip()[:120]
+    lines = [
+        f"### Attached Project: {title} ({project_id})",
+        f"Run: {run_id} | Verdict: {verdict}{tier} | Languages: {langs}",
+    ]
+    summary = str(design.get("summary") or "").strip()[:300]
+    if summary:
+        lines.append(f"Summary: {summary}")
+    types = design.get("types")
     if isinstance(types, dict) and types:
         compact_types = json.dumps(types, ensure_ascii=False, separators=(",", ":"))
-        if len(compact_types) <= 900:
+        if len(compact_types) <= 1400:
             lines.append(f"Types: {compact_types}")
-    units = item.get("units") or []
+        else:
+            lines.append(f"Types: {compact_types[:1380]}...")
     if units:
         lines.append("Units:")
-        for u in units[:12]:
-            emitter = f" [{u['emitter_kind']}]" if u.get("emitter_kind") else ""
-            sig = u.get("signature") or u.get("name", "")
-            spec = f" — {u['spec']}" if u.get("spec") else ""
-            lines.append(f"- {u.get('name', '')} ({u.get('language', '')}{emitter}): {sig}{spec}")
-    block = _clip("\n".join(lines), budget)
-    if _has_secret(f"workspace_project:{item.get('project_id', '')}", block):
+        for u in units[:20]:
+            emitter = f" [{u['emitter_kind']}]" if u["emitter_kind"] else ""
+            sig = u["signature"] or u["name"]
+            spec = f" — {u['spec']}" if u["spec"] else ""
+            lines.append(f"- {u['name']} ({u['language']}{emitter}): {sig}{spec}")
+    return _clip("\n".join(lines), budget)
+
+
+def pack_attached_projects(
+    entries: list[tuple[str, str]],
+    budget: int = ATTACHED_PROJECTS_POOL_TOKENS,
+) -> str:
+    """Pack explicitly attached project summaries into a deterministic, hard-bounded Plane 1 token pool.
+
+    Entries must be (project_id, summary_text) pairs in deterministic order. Secret-bearing entries are omitted.
+    """
+    if not entries or budget <= 0:
         return ""
-    return block
-
-
-def pack_workspace_projects(parent_summary: dict[str, Any] | None, other_summaries: list[dict[str, Any]], *,
-                            total_budget: int = WORKSPACE_PROJECTS_POOL_TOKENS,
-                            parent_budget: int = PARENT_PROJECT_BUDGET_TOKENS,
-                            index_budget: int = OTHER_PROJECTS_BUDGET_TOKENS) -> str:
-    """Pack read-only summaries of workspace projects into a hard-bounded Plane 1 token budget.
-
-    Never leaks secrets (secret-bearing entries are omitted). Parent project gets priority when present."""
+    clean: list[tuple[str, str]] = []
+    for pid, text in entries:
+        body = (text or "").strip()
+        if not body or _has_secret(f"attached_project:{pid}", body):
+            continue
+        clean.append((pid, body))
+    if not clean:
+        return ""
+    remaining = budget
+    share: dict[int, int] = {}
+    by_size = sorted(range(len(clean)), key=lambda i: (estimate_tokens(clean[i][1]), clean[i][0]))
+    for position, index in enumerate(by_size):
+        alloc = min(estimate_tokens(clean[index][1]), remaining // (len(clean) - position))
+        share[index] = alloc
+        remaining -= alloc
     blocks: list[str] = []
-    used = 0
-    if parent_summary:
-        parent_block = _format_parent_project(parent_summary, min(parent_budget, total_budget))
-        if parent_block:
-            blocks.append(parent_block)
-            used += estimate_tokens(parent_block)
-    remaining = min(index_budget, max(0, total_budget - used))
-    if other_summaries and remaining >= 30:
-        header = "### Other Workspace Projects"
-        header_tokens = estimate_tokens(header) + 2
-        index_lines: list[str] = []
-        index_used = header_tokens
-        for item in other_summaries:
-            verdict = item.get("verdict") or item.get("group") or "DRAFT"
-            tier = f"/{item['tcb_tier']}" if item.get("tcb_tier") else ""
-            langs = ",".join(item.get("languages") or []) or "-"
-            unit_names = ",".join(u["name"] for u in (item.get("units") or [])[:8] if u.get("name")) or "-"
-            title = item.get("name", "Untitled")[:60]
-            pid = item.get("project_id", "")
-            line = f"- {title} ({pid}) | {verdict}{tier} | langs:{langs} | units:{unit_names}"
-            if _has_secret(f"workspace_project:{item.get('project_id', '')}", line):
-                continue
-            cost = estimate_tokens(line) + 1
-            if index_used + cost > remaining:
-                break
-            index_lines.append(line)
-            index_used += cost
-        if index_lines:
-            blocks.append(header + "\n" + "\n".join(index_lines))
+    for index, (_, text) in enumerate(clean):
+        if share[index] <= 0:
+            continue
+        if estimate_tokens(text) > share[index]:
+            text = _clip(text, share[index])
+        blocks.append(text.strip())
     return "\n\n".join(blocks)

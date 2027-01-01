@@ -166,6 +166,22 @@ class VaultToggleBody(_Body):
     active_in_planner: bool
 
 
+class ProjectRepoBundleBody(_Body):
+    repo_url: str
+    branch: str | None = None
+    preset: str = "auto"
+    session_id: str | None = None
+
+
+class ProjectVaultToggleBody(_Body):
+    active: bool
+
+
+class AttachProjectBody(_Body):
+    source_project_id: str
+    run_id: str | None = None
+
+
 class HaltBody(_Body):
     action: str
 
@@ -323,7 +339,7 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
 
     @app.post("/api/v1/projects")
     def create_project(body: ProjectBody):
-        return studio.store.create(body.name, body.parent_id, provisional_name=body.provisional_name)
+        return studio.create_project(body.name, body.parent_id, provisional_name=body.provisional_name)
 
     @app.get("/api/v1/projects/{project_id}")
     def project(project_id: str):
@@ -346,17 +362,59 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     @app.post("/api/v1/projects/{project_id}/uploads")
     async def upload(project_id: str, file: Annotated[UploadFile, File()]):
         data = await file.read(_MAX_UPLOAD + 1)
-        return await asyncio.to_thread(studio.plans.upload, project_id, file.filename or "", data)
+        await asyncio.to_thread(studio.plans.upload, project_id, file.filename or "", data)
+        return studio.context_view(project_id)
 
     @app.delete("/api/v1/projects/{project_id}/uploads/{name}")
     def remove_upload(project_id: str, name: str):
-        return studio.plans.remove_upload(project_id, name)
+        studio.plans.remove_upload(project_id, name)
+        return studio.context_view(project_id)
 
     @app.post("/api/v1/projects/{project_id}/repo")
     def attach_repo(project_id: str, body: RepoBody):
-        return studio.plans.attach_repo(project_id, body.path.strip())
+        studio.plans.attach_repo(project_id, body.path.strip())
+        return studio.context_view(project_id)
 
-    # ---- context vault (declared before the plan-session routes, which would otherwise claim "vault") ----
+    # ---- project-scoped context vault -------------------------------------------------------------------
+
+    @app.get("/api/v1/projects/{project_id}/vault")
+    def project_vault_list(project_id: str):
+        return studio.vault.project_vault(project_id)
+
+    @app.post("/api/v1/projects/{project_id}/vault/repos")
+    def project_vault_bundle_repo(project_id: str, body: ProjectRepoBundleBody):
+        return studio.vault.bundle(body.repo_url, branch=body.branch, preset=body.preset,
+                                   project_id=project_id, session_id=body.session_id)
+
+    @app.get("/api/v1/projects/{project_id}/vault/repos/{vault_id}/preview")
+    def project_vault_preview_repo(project_id: str, vault_id: str):
+        return studio.vault.read(project_id, vault_id)
+
+    @app.patch("/api/v1/projects/{project_id}/vault/repos/{vault_id}")
+    def project_vault_toggle_repo(project_id: str, vault_id: str, body: ProjectVaultToggleBody):
+        return studio.vault.set_active(project_id, vault_id, body.active)
+
+    @app.delete("/api/v1/projects/{project_id}/vault/repos/{vault_id}")
+    def project_vault_remove_repo(project_id: str, vault_id: str):
+        return studio.vault.remove(project_id, vault_id)
+
+    @app.post("/api/v1/projects/{project_id}/vault/projects")
+    def project_vault_attach_project(project_id: str, body: AttachProjectBody):
+        return studio.vault.attach_project(project_id, body.source_project_id, run_id=body.run_id)
+
+    @app.patch("/api/v1/projects/{project_id}/vault/projects/{source_project_id}")
+    def project_vault_toggle_project(project_id: str, source_project_id: str, body: ProjectVaultToggleBody):
+        return studio.vault.toggle_attached_project(project_id, source_project_id, body.active)
+
+    @app.get("/api/v1/projects/{project_id}/vault/projects/{source_project_id}/preview")
+    def project_vault_preview_project(project_id: str, source_project_id: str):
+        return studio.vault.preview_attached_project(project_id, source_project_id)
+
+    @app.delete("/api/v1/projects/{project_id}/vault/projects/{source_project_id}")
+    def project_vault_detach_project(project_id: str, source_project_id: str):
+        return studio.vault.detach_project(project_id, source_project_id)
+
+    # ---- context vault (legacy-compatible paths, declared before plan-session routes) -------------------
 
     @app.get("/api/v1/plan/vault")
     def vault_list(project_id: str):

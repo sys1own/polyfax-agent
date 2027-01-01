@@ -127,6 +127,18 @@ class Studio:
         view["last_event_id"] = self.broker.latest(project_id)
         return view
 
+    def create_project(self, name: str = "", parent_id: str | None = None, *,
+                       provisional_name: bool | None = None) -> dict[str, Any]:
+        meta = self.store.create(name, parent_id, provisional_name=provisional_name)
+        if parent_id:
+            self.vault.try_attach_parent(meta["project_id"], parent_id)
+        return meta
+
+    def context_view(self, project_id: str) -> dict[str, Any]:
+        context = self.plans.context_view(project_id)
+        context["vault"] = self.vault.listing(project_id)
+        return context
+
     def project(self, project_id: str) -> dict[str, Any]:
         """Everything a reload needs: the card list entry, chat, current card, latest run and spend."""
         summary = self._overlay(self.store.card(project_id))
@@ -138,7 +150,7 @@ class Studio:
                 "chat": self.plans.transcript(project_id), "card": card,
                 "run": self.run(project_id, run_id) if run_id else None,
                 "runs": self.store.revisions(project_id),
-                "context": self.plans.context_view(project_id),
+                "context": self.context_view(project_id),
                 # Read last: a page that has shown fewer rows than this has missed some.
                 "last_event_id": self.broker.latest(project_id),
                 "planner_spent_today": budget["planner_spent_usd"],

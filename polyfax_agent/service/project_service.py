@@ -22,7 +22,7 @@ from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.docs_writer.dossier import CHANGES
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import ledger_rows, verify_chain
-from polyfax_agent.schemas.errors import IntegrityError, PolyfaxError
+from polyfax_agent.schemas.errors import IntegrityError, PolyfaxError, VaultError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service.errors import ServiceError
 from polyfax_agent.storage.manifest import verify_manifest
@@ -207,82 +207,136 @@ class ProjectStore:
         return {**meta, "parent_name": parent_name, "latest_run": run_id, "group": group, "tampered": False,
                 **({"resumable": False} if weak else {})}
 
-    def workspace_project_summaries(self, exclude_project_id: str,
-                                    parent_id: str | None = None
-                                    ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        """Read-only structured summaries of non-trashed, non-tampered projects for Plane 1 reference context.
+    def _latest_certified_run(self, project_id: str) -> str | None:
+        meta = self.meta(project_id)
+        for run_id in reversed(meta.get("runs") or []):
+            if self.is_active(run_id) or self.seal_problem(project_id, run_id):
+                continue
+            run_dir = self.project(project_id).run_dir(run_id)
+            record = self._certificate(project_id, run_id)
+            if (run_dir / "run_manifest.json").is_file() and record \
+                    and record.get("exit_code") == 0 and record.get("certificate_tag") == 0x0C \
+                    and record.get("certificates"):
+                return run_id
+        return None
 
-        Never reads raw chat transcripts; excludes trashed, tampered, and stale-core projects."""
-        parent_summary: dict[str, Any] | None = None
-        others: list[dict[str, Any]] = []
+    def certified_project_snapshot(self, project_id: str, run_id: str | None = None) -> dict[str, Any]:
+        """Fail-closed contract snapshot of one certified, intact project run for explicit attachment.
+
+        Reads only project.json, design.json, and certificate.json (never chat transcripts or planner_store).
+        Raises 404 if missing/trashed, 422 (IntegrityError) if tampered/stale-core, and 400 if not certified.
+        """
+        meta = self.meta(project_id)
+        runs = list(meta.get("runs") or [])
+        target_run = run_id or (runs[-1] if runs else None)
+        if not target_run:
+            raise VaultError(
+                400,
+                "PROJECT_NOT_CERTIFIED",
+                f"project {project_id} has no certified build; complete a verified build before attaching it",
+            )
+        run_dir = self.run_dir(project_id, target_run)
+        if self.is_active(target_run):
+            raise VaultError(
+                400,
+                "PROJECT_NOT_CERTIFIED",
+                f"project {project_id} run {target_run} is still running; wait for a certified build before attaching",
+            )
+        if (run_dir / "run_manifest.json").is_file():
+            audit_run(run_dir)
+        else:
+            self.require_intact(project_id, target_run)
+            raise VaultError(
+                400,
+                "PROJECT_NOT_CERTIFIED",
+                f"project {project_id} run {target_run} is not sealed/certified; only verified builds can be attached",
+            )
+        record = self._certificate(project_id, target_run)
+        if not (record and record.get("exit_code") == 0 and record.get("certificate_tag") == 0x0C
+                and record.get("certificates")):
+            verdict = str((record or {}).get("verdict") or "UNVERIFIED")
+            raise VaultError(
+                400,
+                "PROJECT_NOT_CERTIFIED",
+                f"project {project_id} run {target_run} is {verdict}, not BUILD_CERTIFIED; "
+                "only verified builds can be attached",
+            )
+        build = record["certificates"][0]
+        design = service.read_json(run_dir / "design.json") if (run_dir / "design.json").is_file() else {}
+        raw_units = design.get("units") if isinstance(design.get("units"), list) else []
+        languages = sorted({str(u.get("language", "")).strip() for u in raw_units
+                            if isinstance(u, dict) and u.get("language")})
+        cert_digest = seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build)
+        return {
+            "project_id": project_id,
+            "name": str(meta.get("name") or design.get("title") or "Untitled project"),
+            "run_id": target_run,
+            "verdict": str(record.get("verdict") or "BUILD_CERTIFIED"),
+            "tcb_tier": build.get("tcb_tier"),
+            "languages": languages,
+            "unit_count": sum(1 for u in raw_units if isinstance(u, dict) and u.get("name")),
+            "certificate_digest_0x0c": cert_digest,
+            "design": design,
+        }
+
+    def verify_attached_source(self, source_project_id: str, source_run_id: str,
+                               expected_cert_digest: str = "") -> tuple[bool, str | None]:
+        """Re-verify an attached project's source run on disk; fails closed on trash, tamper, or stale core."""
+        try:
+            self.path(source_project_id)
+        except ServiceError:
+            return False, "source_trashed"
+        try:
+            run_dir = self.run_dir(source_project_id, source_run_id)
+        except ServiceError:
+            return False, "source_run_missing"
+        if not (run_dir / "run_manifest.json").is_file():
+            return False, "source_unsealed"
+        try:
+            audit_run(run_dir)
+        except IntegrityError as exc:
+            return False, "source_stale_core" if _stale_core(str(exc)) else "source_tampered"
+        except (PolyfaxError, OSError, ValueError):
+            return False, "source_tampered"
+        record = self._certificate(source_project_id, source_run_id)
+        if not (record and record.get("exit_code") == 0 and record.get("certificate_tag") == 0x0C
+                and record.get("certificates")):
+            return False, "source_not_certified"
+        if expected_cert_digest:
+            actual_digest = seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, record["certificates"][0])
+            if actual_digest != expected_cert_digest:
+                return False, "source_digest_mismatch"
+        return True, None
+
+    def attachable_projects(self, exclude_project_id: str,
+                            attached_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        """Lightweight picker metadata for other verified, non-trashed, non-tampered projects in --projects-dir."""
+        already = attached_ids or set()
+        found: list[dict[str, Any]] = []
         for entry in self.listing():
             pid = entry["project_id"]
             if pid == exclude_project_id:
                 continue
             if entry.get("tampered") or entry.get("group") in ("SECURITY HALT", "STALE CORE"):
                 continue
-            run_id = entry.get("latest_run")
-            design: dict[str, Any] = {}
-            verdict = entry.get("group", "DRAFT")
-            tcb_tier: str | None = None
-            message = ""
-            if run_id:
-                if self.seal_problem(pid, run_id):
-                    continue
-                run_dir = self.project(pid).run_dir(run_id)
-                if (run_dir / "design.json").is_file():
-                    try:
-                        design = service.read_json(run_dir / "design.json")
-                    except (OSError, ValueError):
-                        design = {}
-                record = self._certificate(pid, run_id)
-                if record:
-                    verdict = str(record.get("verdict") or verdict)
-                    certs = record.get("certificates") or []
-                    if record.get("certificate_tag") == 0x0C and certs:
-                        tcb_tier = certs[0].get("tcb_tier")
-                if (run_dir / "run_summary.json").is_file():
-                    try:
-                        summary_doc = service.read_json(run_dir / "run_summary.json")
-                        message = str(summary_doc.get("message") or "")[:180]
-                    except (OSError, ValueError):
-                        pass
-            elif entry.get("session_id"):
-                try:
-                    stored = self.project(pid).planner_db().load_session(entry["session_id"])
-                    if stored and isinstance(stored[1], dict) and isinstance(stored[1].get("design"), dict):
-                        design = stored[1]["design"]
-                except (OSError, ValueError, KeyError):
-                    design = {}
-            raw_units = design.get("units") if isinstance(design.get("units"), list) else []
-            units = [
-                {
-                    "name": str(u.get("name", "")),
-                    "language": str(u.get("language", "")),
-                    "signature": str(u.get("signature", ""))[:160],
-                    "emitter_kind": str(u.get("emitter_kind", "")),
-                    "spec": str(u.get("spec", ""))[:220],
-                }
-                for u in raw_units if isinstance(u, dict) and u.get("name")
-            ]
-            languages = sorted({u["language"] for u in units if u["language"]})
-            item = {
+            run_id = self._latest_certified_run(pid)
+            if not run_id:
+                continue
+            try:
+                snap = self.certified_project_snapshot(pid, run_id)
+            except (PolyfaxError, OSError, ValueError):
+                continue
+            found.append({
                 "project_id": pid,
-                "name": str(entry.get("name") or "Untitled project"),
-                "group": str(entry.get("group") or "DRAFT"),
-                "verdict": verdict,
-                "tcb_tier": tcb_tier,
-                "languages": languages,
-                "summary": str(design.get("summary") or "")[:200],
-                "types": design.get("types") if isinstance(design.get("types"), dict) else {},
-                "units": units,
-                "message": message,
-            }
-            if parent_id and pid == parent_id:
-                parent_summary = item
-            else:
-                others.append(item)
-        return parent_summary, others
+                "name": snap["name"],
+                "latest_run": snap["run_id"],
+                "verdict": snap["verdict"],
+                "tcb_tier": snap["tcb_tier"],
+                "languages": snap["languages"],
+                "unit_count": snap["unit_count"],
+                "already_attached": pid in already,
+            })
+        return found
 
     def trash(self, project_id: str) -> None:
         with self._lock:

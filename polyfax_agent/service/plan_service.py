@@ -351,13 +351,22 @@ class PlanService:
                     and (previous.entry_flow == "DIRECT_TO_BUILDER") == direct \
                     and (not extend_run_id or (previous.extension is not None
                                                and previous.extension.parent_run_id == extend_run_id))
-            reference, used = self.vault(project_id).references()
-            parent_summary, other_summaries = self.store.workspace_project_summaries(
-                project_id, meta.get("parent_id"))
-            workspace_projects = workspace_context.pack_workspace_projects(parent_summary, other_summaries)
+            vault = self.vault(project_id)
+            attached_projects, attached_report = vault.attached_references(
+                verify_source=lambda m: self.store.verify_attached_source(
+                    m["source_project_id"],
+                    m["source_run_id"],
+                    m.get("source_certificate_digest_0x0c", ""),
+                ),
+            )
+            attached_tokens = attached_report["attached_project_tokens_injected"]
+            repo_budget = max(0, workspace_context.VAULT_POOL_TOKENS - attached_tokens)
+            reference, used = vault.references(budget=repo_budget)
+            used = {**used, **attached_report}
             self._say(project_id, "user", session_id or "", {
                 "text": message, "files": [p.name for p in self._uploads(project_id)], "repo": meta.get("repo"),
-                "vault": used["vault_repos"], "direct": direct, "extend_run_id": extend_run_id})
+                "vault": used["vault_repos"], "attached_projects": attached_report["attached_project_ids"],
+                "direct": direct, "extend_run_id": extend_run_id})
             self.broker.publish(project_id, session_id or "plan", "plan_initiated", {
                 "text": "Planner is drafting the contract. Nothing is being built."})
             self._publish_budget(project_id, session_id or "plan")
@@ -367,19 +376,19 @@ class PlanService:
             try:
                 if refine:
                     card = planner.clarify(session_id, message, reference=reference, reference_report=used,
-                                           workspace_projects=workspace_projects)
+                                           workspace_projects=attached_projects)
                 elif parent_dir is not None:
                     card = planner.draft_extension(
                         parent_dir, message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER",
                         files=self._uploads(project_id), reference=reference, reference_report=used,
-                        workspace_projects=workspace_projects)
+                        workspace_projects=attached_projects)
                 else:
                     repo = meta.get("repo")
                     card = planner.draft(
                         message, "DIRECT_TO_BUILDER" if direct else "INTERACTIVE_PLANNER",
                         files=self._uploads(project_id), repo=Path(repo) if repo else None,
                         reference=reference, reference_report=used,
-                        workspace_projects=workspace_projects)
+                        workspace_projects=attached_projects)
             except Exception as exc:
                 self._publish_budget(project_id, session_id or "plan")
                 self.broker.publish(project_id, session_id or "plan", "plan_failed",

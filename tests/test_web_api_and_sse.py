@@ -372,9 +372,15 @@ def test_the_vault_routes_are_not_taken_for_a_plan_session(tmp_path):
     project = new_project(client)
     listed = client.get("/api/v1/plan/vault", params={"project_id": project})
     assert listed.status_code == 200, listed.text
-    assert listed.json() == {"items": [], "count": 0, "active_count": 0, "total_tokens": 0, "active_tokens": 0,
-                             "pool_tokens": 24_000}
-    assert client.get(f"/api/v1/projects/{project}").json()["context"]["vault"] == listed.json()
+    body = listed.json()
+    assert body["items"] == [] and body["count"] == 0 and body["active_count"] == 0
+    assert body["total_tokens"] == 0 and body["active_tokens"] == 0 and body["pool_tokens"] == 24_000
+    assert body["attached_projects"] == [] and body["attachable_projects"] == []
+    assert body["total_active_tokens"] == 0 and body["vault_token_budget"] == 24_000
+    scoped = client.get(f"/api/v1/projects/{project}/vault")
+    assert scoped.status_code == 200 and scoped.json()["project_id"] == project
+    assert scoped.json()["files"] == [] and scoped.json()["attached_projects"] == []
+    assert client.get(f"/api/v1/projects/{project}").json()["context"]["vault"] == body
     assert client.get("/static/vault.js").status_code == 200
     extra = client.post("/api/v1/plan/vault/bundle-github", json={"repo_url": "x", "shell": "sh"})
     assert extra.status_code == 400 and extra.json()["error"]["code"] == "MALFORMED_REQUEST"

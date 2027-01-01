@@ -22,13 +22,16 @@ from polyfax_agent.docs_writer.audit import audit_run
 from polyfax_agent.docs_writer.dossier import CHANGES
 from polyfax_agent.export import packager
 from polyfax_agent.governance.budget import BudgetGovernor, Pricing, planner_daily_cap
+from polyfax_agent.planner import workspace_context
 from polyfax_agent.planner.action_card_service import Approval, PlannerService, assumption_ids
+from polyfax_agent.planner.context_vault import ContextVault
 from polyfax_agent.schemas.action_card import ActionCard
 from polyfax_agent.schemas.design import BuildSpec
 from polyfax_agent.schemas.errors import PolyfaxError, PreflightError
 from polyfax_agent.schemas.exit_codes import PolyfaxExitCode
 from polyfax_agent.service import builds
 from polyfax_agent.storage.manifest import verify_manifest
+from polyfax_agent.storage.sealing import Tag, seal_jcs
 
 DEFAULT_BUDGET = 0.50
 
@@ -175,6 +178,88 @@ def _with_inputs(design: BuildSpec, acceptance: tuple[str, ...], examples: str |
     except ValidationError as exc:
         first = exc.errors()[0]
         raise PreflightError(f"--examples does not fit the design: {first['loc']}: {first['msg']}") from exc
+
+
+def _resolve_attach_source(context: Context, spec: str) -> tuple[str, Path, dict[str, Any]]:
+    """Resolve --attach-project PROJECT_DIR_OR_ID to (source_id, source_dir, meta)."""
+    candidate = Path(spec).expanduser()
+    if candidate.is_dir() and (candidate / ".polyfax").is_dir():
+        source_dir = candidate.resolve()
+    else:
+        sibling = context.project.root.resolve().parent / spec
+        if sibling.is_dir() and (sibling / ".polyfax").is_dir():
+            source_dir = sibling.resolve()
+        else:
+            raise PreflightError(f"--attach-project: project not found: {spec}")
+    if source_dir == context.project.root.resolve():
+        raise PreflightError("--attach-project: cannot attach a project to itself")
+    meta_path = source_dir / "project.json"
+    meta = service.read_json(meta_path) if meta_path.is_file() else {}
+    source_id = str(meta.get("project_id") or source_dir.name)
+    return source_id, source_dir, meta
+
+
+def _cli_vault_context(context: Context, attach_specs: tuple[str, ...]) -> tuple[str, str, dict[str, Any]]:
+    """Attach any --attach-project sources (fail-closed) and load this project's own Context Vault."""
+    vault = ContextVault(context.project.home)
+    for spec in attach_specs:
+        source_id, source_dir, meta = _resolve_attach_source(context, spec)
+        source_project = service.Project(source_dir)
+        runs = list(meta.get("runs") or [])
+        if runs:
+            run_id = runs[-1]
+            run_dir = source_project.run_dir(run_id)
+        else:
+            runs_root = source_project.home / "runs"
+            candidates = sorted(
+                (p for p in runs_root.iterdir() if p.is_dir()),
+                key=lambda p: (p.stat().st_mtime, p.name),
+            ) if runs_root.is_dir() else []
+            if not candidates:
+                raise PreflightError(f"--attach-project {spec}: no certified build found")
+            run_dir = candidates[-1]
+            run_id = run_dir.name
+        if not run_dir.is_dir() or not (run_dir / "run_manifest.json").is_file():
+            raise PreflightError(f"--attach-project {spec}: run {run_id} is not sealed/certified")
+        audit_run(run_dir)  # fail-closed: IntegrityError -> exit 6 on tamper
+        cert_path = run_dir / "certificate.json"
+        if not cert_path.is_file():
+            raise PreflightError(f"--attach-project {spec}: run {run_id} has no certificate")
+        record = service.read_json(cert_path)
+        if not (record.get("exit_code") == 0 and record.get("certificate_tag") == 0x0C and record.get("certificates")):
+            verdict = record.get("verdict", "UNVERIFIED")
+            raise PreflightError(
+                f"--attach-project {spec}: run {run_id} is {verdict}, not BUILD_CERTIFIED"
+            )
+        build = record["certificates"][0]
+        design = service.read_json(run_dir / "design.json") if (run_dir / "design.json").is_file() else {}
+        raw_units = design.get("units") if isinstance(design.get("units"), list) else []
+        languages = sorted({str(u.get("language", "")).strip() for u in raw_units
+                            if isinstance(u, dict) and u.get("language")})
+        name = str(meta.get("name") or design.get("title") or source_id)
+        summary_text = workspace_context.format_attached_project_summary(
+            project_id=source_id,
+            name=name,
+            run_id=run_id,
+            verdict=str(record.get("verdict") or "BUILD_CERTIFIED"),
+            tcb_tier=build.get("tcb_tier"),
+            design=design,
+        )
+        vault.attach_project_summary(
+            source_project_id=source_id,
+            source_name=name,
+            source_run_id=run_id,
+            source_verdict=str(record.get("verdict") or "BUILD_CERTIFIED"),
+            source_tcb_tier=build.get("tcb_tier"),
+            source_languages=languages,
+            source_unit_count=sum(1 for u in raw_units if isinstance(u, dict) and u.get("name")),
+            source_certificate_digest_0x0c=seal_jcs(Tag.POLYFAX_BUILD_CERTIFICATE, build),
+            summary_text=summary_text,
+        )
+    attached_text, attached_report = vault.attached_references()
+    repo_budget = max(0, workspace_context.VAULT_POOL_TOKENS - attached_report["attached_project_tokens_injected"])
+    ref_text, ref_report = vault.references(budget=repo_budget)
+    return attached_text, ref_text, {**ref_report, **attached_report}
 
 
 def _show_card(card: ActionCard, as_json: bool) -> None:
@@ -350,6 +435,8 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @click.option("--design", "design_file", type=click.Path(exists=True), help="Audit a structured design; no model.")
 @click.option("--file", "files", multiple=True, type=click.Path(exists=True), help="Spec, schema or code input.")
 @click.option("--repo", type=click.Path(exists=True, file_okay=False), help="Plan a patch to this repository.")
+@click.option("--attach-project", "attach_projects", multiple=True, metavar="PROJECT_DIR_OR_ID",
+              help="Attach a verified project into this project's Context Vault (repeatable).")
 @click.option("--examples", type=click.Path(exists=True), help="Your own ok/nok cases (JSON list).")
 @click.option("--acceptance-test", "acceptance", multiple=True, help="DEST=FILE test for a repository patch.")
 @click.option("--extend", "extend_run", metavar="RUN_ID",
@@ -358,13 +445,15 @@ def cli(ctx: click.Context, project: str, pricing: str | None) -> None:
 @_planner_options
 @click.pass_obj
 def plan(context: Context, request, session, answer, edit_file, corrections, dropped, design_file, files, repo,
-         examples, acceptance, extend_run, as_json, planner_model, cases_model, planner_daily_cap) -> None:
+         attach_projects, examples, acceptance, extend_run, as_json, planner_model, cases_model,
+         planner_daily_cap) -> None:
     """Draft or revise an Action Card. Never builds."""
     _extension_usage(extend_run, request, session, design_file, repo, examples, acceptance)
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
     context.plan_with(planner_model, planner_daily_cap, cases=cases_model)
+    attached_text, ref_text, ref_report = _cli_vault_context(context, attach_projects)
     planner = context.planner()
     if (corrections or dropped) and (not session or answer or edit_file):
         raise click.UsageError("--correct and --drop-case go with --session alone")
@@ -379,7 +468,8 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
         for case_id in dropped:
             card = planner.correct_case(session, case_id, drop=True)
     elif session and answer:
-        card = planner.clarify(session, answer)
+        card = planner.clarify(session, answer, reference=ref_text, reference_report=ref_report,
+                               workspace_projects=attached_text)
     elif session and edit_file:
         planner.edit(session, _load_design(edit_file))
         card = planner.reaudit(session)
@@ -390,10 +480,12 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
                                      "INTERACTIVE_PLANNER")
     elif extend_run:
         card = planner.draft_extension(context.project.resolve_run(extend_run), request,
-                                       files=[Path(f) for f in files])
+                                       files=[Path(f) for f in files], reference=ref_text,
+                                       reference_report=ref_report, workspace_projects=attached_text)
     elif request:
         card = planner.draft(request, files=[Path(f) for f in files], repo=Path(repo) if repo else None,
-                             examples=_examples(examples), acceptance=_acceptance(acceptance))
+                             examples=_examples(examples), acceptance=_acceptance(acceptance),
+                             reference=ref_text, reference_report=ref_report, workspace_projects=attached_text)
     else:
         raise click.UsageError("give a request, --design, or --session")
     _show_card(card, as_json)
@@ -413,6 +505,8 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
 @click.option("--design", "design_file", type=click.Path(exists=True), help="Structured design to build.")
 @click.option("--file", "files", multiple=True, type=click.Path(exists=True))
 @click.option("--repo", type=click.Path(exists=True, file_okay=False), help="Repository to patch.")
+@click.option("--attach-project", "attach_projects", multiple=True, metavar="PROJECT_DIR_OR_ID",
+              help="Attach a verified project into this project's Context Vault (repeatable).")
 @click.option("--examples", type=click.Path(exists=True))
 @click.option("--acceptance-test", "acceptance", multiple=True)
 @click.option("--approve-blueprint", help="Exact blueprint_digest shown on the card.")
@@ -427,15 +521,16 @@ def plan(context: Context, request, session, answer, edit_file, corrections, dro
 @click.option("--json", "as_json", is_flag=True)
 @_planner_options
 @click.pass_obj
-def run(context: Context, request, session, design_file, files, repo, examples, acceptance, approve_blueprint,
-        approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, extend_run, as_json, planner_model,
-        cases_model, planner_daily_cap) -> None:
+def run(context: Context, request, session, design_file, files, repo, attach_projects, examples, acceptance,
+        approve_blueprint, approve_assumptions, approved, approve_all, accepted, budget, hidden_cases, extend_run,
+        as_json, planner_model, cases_model, planner_daily_cap) -> None:
     """Build an approved card. A prose request or a design with assumptions pauses first (exit 4)."""
     _extension_usage(extend_run, request, session, design_file, repo, examples, acceptance)
     if session and (examples or acceptance):
         raise click.UsageError("--examples and --acceptance-test are given with a request or --design, "
                                "not with --session")
     context.plan_with(planner_model, planner_daily_cap, cases=cases_model)
+    attached_text, ref_text, ref_report = _cli_vault_context(context, attach_projects)
     planner = context.planner()
     hidden = _hidden_cases(hidden_cases)
     if session and (approve_blueprint or approve_assumptions):
@@ -450,11 +545,13 @@ def run(context: Context, request, session, design_file, files, repo, examples, 
         card = planner.import_design(_with_inputs(_load_design(design_file), acceptance, examples), request or "")
     elif extend_run:
         card = planner.draft_extension(context.project.resolve_run(extend_run), request, "DIRECT_TO_BUILDER",
-                                       files=[Path(f) for f in files])
+                                       files=[Path(f) for f in files], reference=ref_text,
+                                       reference_report=ref_report, workspace_projects=attached_text)
     elif request:
         card = planner.draft(request, "DIRECT_TO_BUILDER", files=[Path(f) for f in files],
                              repo=Path(repo) if repo else None, examples=_examples(examples),
-                             acceptance=_acceptance(acceptance))
+                             acceptance=_acceptance(acceptance), reference=ref_text,
+                             reference_report=ref_report, workspace_projects=attached_text)
     else:
         raise click.UsageError("give a request, --design, or --session")
     if card.card_state == "INFEASIBLE":

@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,9 +28,11 @@ from polyfax_agent.toolchain.discovery import upstream_binary
 from polyfax_agent.verify_core import leak_scanner
 
 MAX_ITEMS = 12
+MAX_ATTACHED_PROJECTS = 12
 MAX_SPEC_BYTES = 1024 * 1024
 CLONE_PREFIX = "polyfax_gh_"
 _VAULT_ID = re.compile(r"v_[0-9a-f]{12}")
+_SOURCE_PROJECT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CLONE_PATH = re.compile(rf"[^\s`'\"()\[\]]*{CLONE_PREFIX}[A-Za-z0-9_]+(?:/src/[A-Za-z0-9._-]+)?/?")
 _KEY_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
 _TOKENS = re.compile(r"\((\d+) tokens / \d+ budget")
@@ -77,6 +80,7 @@ def _never_sealed(path: Path) -> bool:
 class ContextVault:
     def __init__(self, project: Path):
         self.root = Path(project) / "planner_store" / "vault"
+        self.projects_root = self.root / "projects"
 
     # ---- reading ----------------------------------------------------------------------------------------
 
@@ -133,14 +137,184 @@ class ContextVault:
                 "active_tokens": sum(m["actual_bundled_tokens"] for m in active),
                 "pool_tokens": workspace_context.VAULT_POOL_TOKENS}
 
-    def references(self) -> tuple[str, dict[str, Any]]:
+    def references(self, *, budget: int = workspace_context.VAULT_POOL_TOKENS) -> tuple[str, dict[str, Any]]:
         """The active maps, fitted into the planner's reference pool, and what went in."""
         # Ordered by identity alone, so the same vault always yields the same bytes for the provider's cache.
         active = sorted((m for m in self.items() if m["active_in_planner"]), key=lambda m: m["vault_id"])
         maps = [(f"{m['owner_repo']} @ {m['commit_sha'][:12]}", self.spec(m["vault_id"])) for m in active]
-        text = workspace_context.pack_references(maps)
-        return text, {"vault_items_used": len(active), "vault_tokens_injected": estimate_tokens(text) if text else 0,
-                      "vault_repos": [m["owner_repo"] for m in active]}
+        text = workspace_context.pack_references(maps, budget=budget) if budget > 0 else ""
+        return text, {"vault_items_used": len(active) if text else 0,
+                      "vault_tokens_injected": estimate_tokens(text) if text else 0,
+                      "vault_repos": [m["owner_repo"] for m in active] if text else []}
+
+    # ---- attached projects (per-project, non-transitive, BLAKE3-sealed) ---------------------------------
+
+    def _project_dir(self, source_project_id: str) -> Path:
+        valid = bool(_SOURCE_PROJECT_ID.fullmatch(source_project_id or "")) and ".." not in (source_project_id or "")
+        directory = self.projects_root / source_project_id if valid else None
+        if directory is None or not (directory / "meta.json").is_file():
+            raise VaultError(404, "ATTACHED_PROJECT_NOT_FOUND", "that project is not attached to this Context Vault")
+        return directory
+
+    def _project_meta(self, directory: Path) -> dict[str, Any]:
+        try:
+            meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+            intact = (
+                meta[_META_SEAL] == _meta_digest(meta)
+                and meta["source_project_id"] == directory.name
+                and meta.get("source_kind") == "attached_project"
+            )
+        except (OSError, ValueError, KeyError, TypeError):
+            intact = False
+        if not intact:
+            raise IntegrityError(
+                f"the attached project record {directory.name} no longer matches its seal; remove and re-attach it"
+            )
+        return meta
+
+    def attached_projects(self) -> list[dict[str, Any]]:
+        """List all attached project records for this project, flagging any tampered/unsealed record safely."""
+        if not self.projects_root.is_dir():
+            return []
+        found: list[dict[str, Any]] = []
+        for path in sorted(self.projects_root.glob("*/meta.json")):
+            try:
+                found.append(self._project_meta(path.parent))
+            except IntegrityError:
+                unsealed = _never_sealed(path)
+                found.append({
+                    "source_project_id": path.parent.name,
+                    "source_name": path.parent.name,
+                    "source_run_id": "",
+                    "source_verdict": "TAMPERED_SEAL_MISMATCH",
+                    "source_tcb_tier": None,
+                    "source_languages": [],
+                    "source_unit_count": 0,
+                    "source_certificate_digest_0x0c": "",
+                    "source_kind": "attached_project",
+                    "tampered": not unsealed,
+                    "unsealed": unsealed,
+                    "active_in_planner": False,
+                    "token_estimate": 0,
+                    "created_at_utc": "",
+                })
+        return sorted(found, key=lambda m: m["source_project_id"])
+
+    def attached_project_summary(self, source_project_id: str) -> str:
+        directory = self._project_dir(source_project_id)
+        meta = self._project_meta(directory)
+        data = (directory / "summary.md").read_bytes()
+        if seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, data) != meta["summary_blake3_digest"]:
+            raise IntegrityError(
+                f"the attached project summary for {meta['source_project_id']} no longer matches its digest"
+            )
+        return data.decode("utf-8")
+
+    def get_attached_project(self, source_project_id: str) -> dict[str, Any]:
+        directory = self._project_dir(source_project_id)
+        meta = self._project_meta(directory)
+        summary_text = self.attached_project_summary(source_project_id)
+        return {**meta, "summary": summary_text}
+
+    def attach_project_summary(
+        self,
+        *,
+        source_project_id: str,
+        source_name: str,
+        source_run_id: str,
+        source_verdict: str,
+        source_tcb_tier: str | None,
+        source_languages: list[str],
+        source_unit_count: int,
+        source_certificate_digest_0x0c: str,
+        summary_text: str,
+    ) -> dict[str, Any]:
+        """Sanitize, bound, seal with BLAKE3, and persist an attached project summary in this project's vault."""
+        if not _SOURCE_PROJECT_ID.fullmatch(source_project_id or "") or ".." in source_project_id:
+            raise VaultError(400, "INVALID_PROJECT_ID", "invalid source project identifier")
+        existing = [m["source_project_id"] for m in self.attached_projects()]
+        if source_project_id not in existing and len(existing) >= MAX_ATTACHED_PROJECTS:
+            raise VaultError(
+                409,
+                "VAULT_FULL",
+                f"the vault holds {MAX_ATTACHED_PROJECTS} attached projects; remove one first",
+            )
+        clean, masked = sanitize(summary_text)
+        clean = workspace_context._clip(clean, workspace_context.ATTACHED_PROJECT_MAX_TOKENS)
+        data = clean.encode("utf-8")
+        tokens = estimate_tokens(clean)
+        meta = {
+            "source_project_id": source_project_id,
+            "source_name": (source_name or "Untitled project").strip()[:120],
+            "source_run_id": source_run_id,
+            "source_verdict": source_verdict,
+            "source_tcb_tier": source_tcb_tier,
+            "source_languages": sorted({str(lang) for lang in source_languages if lang}),
+            "source_unit_count": int(source_unit_count),
+            "source_certificate_digest_0x0c": source_certificate_digest_0x0c,
+            "source_kind": "attached_project",
+            "token_estimate": tokens,
+            "redactions": masked,
+            "summary_blake3_digest": seal_bytes(Tag.POLYFAX_RAW_FILE_BYTES, data),
+            "active_in_planner": True,
+            "created_at_utc": datetime.now(UTC).isoformat(timespec="microseconds"),
+        }
+        self.projects_root.mkdir(parents=True, exist_ok=True)
+        staged = Path(tempfile.mkdtemp(prefix=".staged_proj_", dir=self.projects_root))
+        (staged / "summary.md").write_bytes(data)
+        self._write_meta(staged, meta)
+        target = self.projects_root / source_project_id
+        if target.exists():
+            shutil.rmtree(target)
+        staged.replace(target)
+        return meta
+
+    def set_attached_project_active(self, source_project_id: str, active: bool) -> dict[str, Any]:
+        directory = self._project_dir(source_project_id)
+        meta = self._project_meta(directory)
+        meta["active_in_planner"] = bool(active)
+        self._write_meta(directory, meta)
+        return meta
+
+    def detach_project(self, source_project_id: str) -> None:
+        shutil.rmtree(self._project_dir(source_project_id))
+
+    def attached_references(
+        self,
+        *,
+        verify_source: Callable[[dict[str, Any]], tuple[bool, str | None]] | None = None,
+        budget: int = workspace_context.ATTACHED_PROJECTS_POOL_TOKENS,
+    ) -> tuple[str, dict[str, Any]]:
+        """Pack active, intact attached projects into a deterministic Plane 1 prefix block."""
+        entries: list[tuple[str, str]] = []
+        included_ids: list[str] = []
+        excluded: list[dict[str, str]] = []
+        for meta in self.attached_projects():
+            pid = meta["source_project_id"]
+            if meta.get("tampered") or meta.get("unsealed"):
+                excluded.append({"source_project_id": pid, "reason": "vault_entry_tampered"})
+                continue
+            if not meta.get("active_in_planner"):
+                continue
+            if verify_source is not None:
+                ok, reason = verify_source(meta)
+                if not ok:
+                    excluded.append({"source_project_id": pid, "reason": reason or "source_unavailable"})
+                    continue
+            try:
+                summary_text = self.attached_project_summary(pid)
+            except IntegrityError:
+                excluded.append({"source_project_id": pid, "reason": "vault_summary_tampered"})
+                continue
+            entries.append((pid, summary_text))
+            included_ids.append(pid)
+        text = workspace_context.pack_attached_projects(entries, budget=budget)
+        return text, {
+            "attached_projects_used": len(included_ids) if text else 0,
+            "attached_project_ids": included_ids if text else [],
+            "attached_project_tokens_injected": estimate_tokens(text) if text else 0,
+            "excluded_attached_projects": excluded,
+        }
 
     # ---- writing ----------------------------------------------------------------------------------------
 

@@ -212,21 +212,22 @@ def test_workspace_projects_context_in_plane1_only_and_excludes_trashed_tampered
         dossier_x.write_bytes(dossier_x.read_bytes() + b"\nTAMPERED")
 
         # Secret-bearing summary omission unit check
-        secret_packed = workspace_context.pack_workspace_projects(
-            {"project_id": "p_secret1234", "name": "Leaky", "group": "DRAFT",
-             "summary": "token sk-1234567890abcdefghijklmnopqrstuvwxyz1234", "units": []},
-            [{"project_id": "p_clean12345", "name": "CleanProj", "group": "CERTIFIED",
-              "languages": ["rust"], "units": [{"name": "clean_fn"}]}],
-        )
+        secret_packed = workspace_context.pack_attached_projects([
+            ("p_secret1234",
+             "### Attached Project: Leaky (p_secret1234)\ntoken sk-1234567890abcdefghijklmnopqrstuvwxyz1234"),
+            ("p_clean12345", "### Attached Project: CleanProj (p_clean12345)\nUnits:\n- clean_fn (rust)"),
+        ])
         assert "p_secret1234" not in secret_packed
         assert "CleanProj" in secret_packed
-        assert estimate_tokens(secret_packed) <= workspace_context.WORKSPACE_PROJECTS_POOL_TOKENS
+        assert estimate_tokens(secret_packed) <= workspace_context.ATTACHED_PROJECTS_POOL_TOKENS
 
-        # Project B: follow-up spawned from Project A
+        # Project B: follow-up spawned from Project A (Iterate explicitly attaches certified parent A into B's vault)
         before_count = len(transport.payloads)
         proj_b = client.post("/api/v1/projects", json={
             "name": "Provisional prompt name", "parent_id": proj_a, "provisional_name": True,
         }).json()["project_id"]
+        vault_b = client.get(f"/api/v1/projects/{proj_b}/vault").json()
+        assert [p["source_project_id"] for p in vault_b["attached_projects"]] == [proj_a]
         card_b = draft(client, proj_b, "Build an improved quota check.")["card"]
         # Provisional name must auto-upgrade to drafted blueprint title
         meta_b = client.get(f"/api/v1/projects/{proj_b}").json()["project"]
@@ -244,10 +245,10 @@ def test_workspace_projects_context_in_plane1_only_and_excludes_trashed_tampered
         builder_payloads = [p for p in new_payloads if p["messages"][0]["content"].startswith("POLYFAX COMPILER")]
         assert planner_payloads and builder_payloads
 
-        # Plane 1 received bounded WORKSPACE PROJECTS with parent A, excluding chat canary, trashed T, tampered X
+        # Plane 1 received bounded ATTACHED PROJECTS with parent A, excluding chat canary, trashed T, tampered X
         first_planner_user = user_text(planner_payloads[0])
-        assert "## WORKSPACE PROJECTS" in first_planner_user
-        assert "### Parent Project (Follow-Up Reference)" in first_planner_user
+        assert "## ATTACHED PROJECTS" in first_planner_user
+        assert "### Attached Project:" in first_planner_user
         assert proj_a in first_planner_user
         assert "check_quota" in first_planner_user
         assert chat_canary not in first_planner_user
@@ -255,11 +256,11 @@ def test_workspace_projects_context_in_plane1_only_and_excludes_trashed_tampered
         assert "Trashed Secret Plan" not in first_planner_user
         assert proj_x not in first_planner_user
 
-        # Plane 2 Builder received ZERO bytes of Workspace Projects Context or parent metadata/chat
+        # Plane 2 Builder received ZERO bytes of Attached Projects Context or parent metadata/chat
         for payload in builder_payloads:
             blob = json.dumps(payload)
-            assert "WORKSPACE PROJECTS" not in blob
-            assert "Parent Project (Follow-Up Reference)" not in blob
+            assert "ATTACHED PROJECTS" not in blob
+            assert "Attached Project:" not in blob
             assert proj_a not in blob
             assert chat_canary not in blob
     finally:

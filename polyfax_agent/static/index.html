@@ -70,16 +70,17 @@
       </section>
 
       <section class="rail-context open" id="context-box">
-        <button type="button" class="context-head" id="context-toggle" aria-expanded="true" aria-controls="context-body" title="Show or hide workspace context and the Context Vault">
+        <button type="button" class="context-head" id="context-toggle" aria-expanded="true" aria-controls="context-body" title="Show or hide this project's isolated Context Vault">
           <svg class="chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 6l3 3.5L11 6" /></svg>
-          <span class="micro-label">Workspace Context &amp; Vault</span>
+          <span class="micro-label">Project Context Vault</span>
           <span class="context-pill num" id="context-pill">Empty</span>
         </button>
         <div class="context-panel" id="context-body">
           <div class="segmented tight context-tabs" id="context-tabs" role="tablist" aria-label="Add context">
-            <button type="button" role="tab" data-source="github" aria-controls="ctx-github" aria-selected="true" class="active">GitHub Repo</button>
-            <button type="button" role="tab" data-source="files" aria-controls="ctx-files" aria-selected="false">Upload Files</button>
-            <button type="button" role="tab" data-source="local" aria-controls="ctx-local" aria-selected="false">Local Repo</button>
+            <button type="button" role="tab" data-source="github" aria-controls="ctx-github" aria-selected="true" class="active">GitHub</button>
+            <button type="button" role="tab" data-source="files" aria-controls="ctx-files" aria-selected="false">Files</button>
+            <button type="button" role="tab" data-source="local" aria-controls="ctx-local" aria-selected="false">Local</button>
+            <button type="button" role="tab" data-source="projects" aria-controls="ctx-projects" aria-selected="false">Projects</button>
           </div>
           <div class="ctx-pane" id="ctx-github" role="tabpanel">
             <form id="github-form" class="github-form" novalidate>
@@ -94,7 +95,6 @@
               </div>
             </form>
             <div class="bundle-progress" id="bundle-progress" role="status" hidden></div>
-            <div class="vault-error" id="vault-error" role="alert" hidden></div>
           </div>
           <div class="ctx-pane" id="ctx-files" role="tabpanel" hidden>
             <div class="dropzone" id="dropzone">
@@ -114,8 +114,16 @@
             <button type="button" id="repo-scan" class="ghost-btn">Scan with context-bundler</button>
             <div id="repo-report" class="repo-report"></div>
           </div>
-          <div class="vault-head"><span class="micro-label">Context Vault</span><span class="num muted" id="vault-tokens"></span></div>
-          <ul id="vault-list" class="vault-list" aria-label="Bundled repositories"></ul>
+          <div class="ctx-pane" id="ctx-projects" role="tabpanel" hidden>
+            <div class="attach-head">
+              <span class="micro-label">Attach verified project</span>
+              <span class="num muted" id="attachable-count"></span>
+            </div>
+            <ul id="attachable-list" class="attachable-list" tabindex="-1" aria-label="Verified projects available to attach"></ul>
+          </div>
+          <div class="vault-error" id="vault-error" role="alert" hidden></div>
+          <div class="vault-head"><span class="micro-label">Project Vault</span><span class="num muted" id="vault-tokens"></span></div>
+          <ul id="vault-list" class="vault-list" aria-label="Attached projects and bundled repositories"></ul>
         </div>
       </section>
     </aside>
@@ -192,6 +200,7 @@
           </div>
           <button type="button" id="add-file" class="link-btn">+ File</button>
           <button type="button" id="add-repo" class="link-btn">+ Repo</button>
+          <button type="button" id="add-project" class="link-btn">+ Project</button>
           <label class="budget">Budget cap (USD) <input type="number" id="budget" class="well num" min="0.05" step="0.05" value="0.50"></label>
         </div>
         <textarea id="prompt" class="well" rows="2" placeholder="Describe the system you want built. The planner drafts a card; nothing is built until you approve it." aria-label="Message the planner"></textarea>
@@ -284,7 +293,7 @@
   <dialog id="vault-modal" class="vault-modal" aria-labelledby="vault-modal-title">
     <div class="modal-body">
       <header class="modal-head">
-        <div><span class="micro-label">Compacted repository map &#183; Plane 1 only</span><h2 id="vault-modal-title">Repository</h2></div>
+        <div><span class="micro-label" id="vault-modal-kind">Context Vault entry &#183; Plane 1 only</span><h2 id="vault-modal-title">Vault Entry</h2></div>
         <button type="button" id="vault-modal-close" class="ghost-btn">Close</button>
       </header>
       <dl id="vault-modal-facts" class="modal-facts"></dl>

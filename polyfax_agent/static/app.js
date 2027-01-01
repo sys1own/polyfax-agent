@@ -847,7 +847,7 @@
     if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
     if (!state.revision) Inspector.live(event);
     // A vault change made before a reload, or in another tab, shows up without one.
-    if (["vault_bundled", "vault_removed", "vault_toggled"].includes(event.type) && age < 30) Vault.refresh().catch(report);
+    if (["vault_bundled", "vault_project_attached", "vault_removed", "vault_toggled"].includes(event.type) && age < 30) Vault.refresh().catch(report);
     // The end of the run on screen is acted on however late it arrives, or whatever the browser's clock says.
     if (["run_finished", "run_failed"].includes(event.type) && (age < 60 || (live && r.active))) { refresh().then(loadProjects).catch(report); }
     renderDeck();
@@ -972,9 +972,10 @@
     const mine = entry.role === "user";
     const node = el("div", mine ? "msg user" : "msg planner",
       el("span", "micro-label msg-who", mine ? (entry.direct ? "You \u00B7 Direct Builder" : "You") : "Planner"), entry.text);
-    if (mine && ((entry.files && entry.files.length) || entry.repo || (entry.vault && entry.vault.length))) {
+    if (mine && ((entry.files && entry.files.length) || entry.repo || (entry.vault && entry.vault.length) || (entry.attached_projects && entry.attached_projects.length))) {
       node.append(el("span", "msg-attach", ...(entry.files || []).map((f) => badge(f, "live")), entry.repo ? badge(`repo ${entry.repo.split("/").pop()}`, "live") : null,
-        ...(entry.vault || []).map((name) => badge(`vault ${name}`, "live"))));
+        ...(entry.vault || []).map((name) => badge(`vault ${name}`, "live")),
+        ...(entry.attached_projects || []).map((pid) => badge(`project ${shortTag(pid)}`, "ok"))));
     }
     return node;
   }
@@ -1896,6 +1897,7 @@
     zone.addEventListener("dragleave", () => zone.classList.remove("over"));
     zone.addEventListener("drop", (event) => { event.preventDefault(); zone.classList.remove("over"); uploadFiles([...event.dataTransfer.files]).catch(report); });
     $("add-repo").addEventListener("click", () => { shell().classList.remove("rail-collapsed"); Vault.reveal("github", "github-url"); });
+    $("add-project").addEventListener("click", () => { shell().classList.remove("rail-collapsed"); Vault.reveal("projects", "attachable-list"); });
     $("repo-scan").addEventListener("click", () => scanRepo().catch(report));
     $("run-pause").addEventListener("click", () => halt("pause"));
     $("run-stop").addEventListener("click", () => halt("stop"));
