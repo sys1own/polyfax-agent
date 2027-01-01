@@ -145,6 +145,11 @@ WIRE INVARIANTS AND REJECTION RULES (REQUIRED FOR EVERY GREENFIELD UNIT):
 BYTES AND TEXT. A list of integers that stands for bytes states each element's domain in "preconditions":
 0 <= b <= 255, or 0 <= b <= 127 when the bytes are read as ASCII text. Say in "spec" what a unit does with bytes
 that are not valid text. A limit on the length of a string counts Unicode code points, not bytes.
+CHARACTER SETS. Never assume a character set in words alone ("data is ASCII", in "spec" or "assumptions"). Either the
+rule holds for every Unicode code point and "spec" says so (a checksum over text sums code points: ord(c) in Python,
+c as u32 for c in s.chars() in Rust, runes in Go, never bytes), or every unit that reads the text refuses the rest
+with a declared error such as E_NON_ASCII (a verdict unit: a reason such as non_ascii), "spec" says when, and a case
+tests it.
 VERDICT FIELDS. Never give an output a field that can only ever hold one value. A validator or verifier that
 refuses a bad input with an error code returns on success only what it computed (a count, a head, a total), with no
 "valid" or "ok" flag that is always true. Where the request wants a verdict returned, a bad input is not an error:
@@ -173,7 +178,8 @@ of one kind (the ends of an interval, a list of hits), say which comes first (sm
 unit returns text it formats, give the exact layout, and for JSON the order of its keys.
 SIZE LIMITS. State a maximum length or count only where the request asks for one or a data format forces it (a
 length field of fixed width). Invent none otherwise, above all for a list that reaches a unit inside a string: no
-test case can write enough items to reach it.
+test case can write enough items to reach it. Where a list of records does need a cap the request gives no number
+for, as a ledger that can be full does, take 8 or 16, never 100: a case has to write the whole list to reach it.
 "constraints" holds only global simultaneous requirements: bounds that every accepted value must satisfy all at
 once. Put each such limit, bound or ceiling the request states there, one entry per bound, using the same
 variable name for bounds on the same quantity (for example retry_count). Bands, tiers, ranges and other
@@ -379,7 +385,10 @@ An input may hold a repeat marker ({"$repeat": v, "count": n}, {"$repeat_str": s
 $repeat written as an item of a list adds its copies to that list: [1, {"$repeat": 7, "count": 2}] is [1, 7, 7].
 Your "expect" may use the same markers; never write a long list or string out.
 "expect" is something that unit can return: "err" only with a code its signature lists after "!". A unit whose
-signature lists none always answers {"ok": ..}, and a refusal it reports is written in that output. "CANNOT RETURN",
+signature lists none always answers {"ok": ..}, and a refusal it reports is written in that output. An "ok" value is
+the unit's whole output record, with exactly the field names "OUTPUT SHAPES" gives for it, even where the spec
+speaks of one field as what is returned ("return the new state" in a record {"state": ..} is
+{"ok": {"state": ..}}). "CANNOT RETURN",
 when given, names what an answer to these entries may not be: work each one out again from the spec.
 "kind" is "nok" for an error or a refusal carried in a status or flag field. Where the spec does not settle the
 result, write "expect": null instead of choosing one. Answer every entry.

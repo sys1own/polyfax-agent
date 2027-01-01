@@ -25,6 +25,7 @@ from polyfax_agent.control.deepseek_provider import (
     DeepSeekTransport,
     Provider,
     Transport,
+    call_tag,
     estimate_tokens,
     planner_model,
     pulse_text,
@@ -112,13 +113,14 @@ class PlanService:
                 text = pulse_text(
                     record.get("label", ""), record.get("stage", "reasoning"), float(record.get("seconds", 0.0)),
                     reasoning_tokens=int(record.get("reasoning_tokens", 0)),
-                    output_tokens=int(record.get("output_tokens", 0)),
+                    output_tokens=int(record.get("output_tokens", 0)), about=record.get("about", ""),
                 )
                 self.broker.publish(project_id, session_id, "heartbeat", {"text": text, **record})
                 return
-            text = f"Planner model call started ({record.get('label', '')}, {record.get('model', '')})" \
+            tag = call_tag(record.get("label", ""), record.get("about", ""))
+            text = f"Planner model call started ({tag}, {record.get('model', '')})" \
                 if phase == "start" else (
-                    f"Planner model call finished: {record['prompt_tokens']} prompt, {record['cached_tokens']} "
+                    f"Planner model call finished ({tag}): {record['prompt_tokens']} prompt, {record['cached_tokens']} "
                     f"cached, {record['completion_tokens']} completion tokens "
                     f"({record['reasoning_tokens']} reasoning), {record['usd']:.6f} USD")
             if record.get("diagnostic") == "DEGENERATE_LOOP":

@@ -8,6 +8,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
@@ -101,7 +102,16 @@ def planner_effort() -> str:
     return effort
 
 
-def pulse_text(label: str, stage: str, seconds: float, *, reasoning_tokens: int = 0, output_tokens: int = 0) -> str:
+def call_tag(label: str, about: str = "") -> str:
+    """A call as the log names it: its label, and which units or which batch it is for, so that calls running side
+    by side can be told apart."""
+    if not about:
+        return label
+    return f"{label} {about}" if about.startswith("[") else f"{label}: {about}"
+
+
+def pulse_text(label: str, stage: str, seconds: float, *, reasoning_tokens: int = 0, output_tokens: int = 0,
+               about: str = "") -> str:
     """The line shown while a planner call is still running."""
     what = "drafting locked oracles" if label in ("plan:cases", "plan:enrich") else stage
     parts = [f"{seconds:.0f}s"]
@@ -109,7 +119,7 @@ def pulse_text(label: str, stage: str, seconds: float, *, reasoning_tokens: int 
         parts.append(f"~{reasoning_tokens} reasoning tok")
     if output_tokens > 0:
         parts.append(f"~{output_tokens} output tok")
-    return f"Planner {what} ({label}, {', '.join(parts)})..."
+    return f"Planner {what} ({call_tag(label, about)}, {', '.join(parts)})..."
 
 
 def estimate_tokens(text: str) -> int:
@@ -306,6 +316,7 @@ class Provider:
         self.pulse_seconds = PULSE_SECONDS
         # Told (label, why) before anything is asked a second time, so that no repeated call goes unexplained.
         self.on_retry: Callable[[str, str], None] | None = None
+        self.about = ""  # the units or batch the next calls are for, as the log says it
         self._unparsed = ""  # the text of the last reply that did not decode
 
     def model(self, role: str) -> str:
@@ -316,7 +327,7 @@ class Provider:
         return ROLE_MODEL[role]
 
     def _complete(self, payload: dict[str, Any], label: str = "",
-                  guard: Callable[[], DegenerationGuard] | None = None) -> Completion:
+                  guard: Callable[[], DegenerationGuard] | None = None, call_id: str = "") -> Completion:
         """The transport call, abandoned within a few milliseconds of `cancel_event` whatever it is blocked on."""
         cancel = self.cancel_event
         emit_heartbeats = self.pulse is not None or self.observer is not None
@@ -369,7 +380,7 @@ class Provider:
                     except Exception:  # a progress line that cannot be written must not lose a paid call
                         log.exception("could not report that a model call is still running")
                 try:
-                    self._observe("heartbeat", label=label, model=payload["model"], stage=stage[0],
+                    self._observe("heartbeat", label=label, model=payload["model"], stage=stage[0], call_id=call_id,
                                   seconds=round(elapsed, 1), reasoning_tokens=reasoning_tok,
                                   output_tokens=output_tok)
                 except Exception:
@@ -424,15 +435,16 @@ class Provider:
         payload["max_tokens"] = max_tokens
         _raise_if_cancelled(self.cancel_event)
         hold = self.governor.reserve(role, model, estimated, max_tokens)
+        call_id = uuid.uuid4().hex[:12]  # one per request, so its progress lines are one row however many run
         try:
-            self._observe("reserve", role=role, model=model, label=label, hold_usd=hold.usd)
-            self._observe("start", role=role, model=model, label=label)
+            self._observe("reserve", role=role, model=model, label=label, hold_usd=hold.usd, call_id=call_id)
+            self._observe("start", role=role, model=model, label=label, call_id=call_id)
             guard = None if model == PRO else \
                 (lambda: DegenerationGuard(cases=role == "planner_cases"))
-            done = self._complete(payload, label, guard)
+            done = self._complete(payload, label, guard, call_id)
         except BaseException:
             self.governor.release(hold)
-            self._observe("release", role=role, model=model, label=label, hold_usd=hold.usd)
+            self._observe("release", role=role, model=model, label=label, hold_usd=hold.usd, call_id=call_id)
             raise
         # A stopped stream reports no usage: the prompt is then charged as estimated, with nothing cached.
         looped = done.finish_reason == LOOPED
@@ -451,7 +463,7 @@ class Provider:
         self.calls.append(CallRecord(role, model, prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, value is not None, label, prefix_digest, done.finish_reason, max_tokens,
                                      diagnostic, done.reasoning_tokens, detail))
-        self._observe("done", **asdict(self.calls[-1]))
+        self._observe("done", **asdict(self.calls[-1]), call_id=call_id)
         return value
 
     def warm(self, role: str, system: str, shared: str, *, label: str) -> bool:
@@ -477,9 +489,10 @@ class Provider:
             hold = self.governor.reserve(role, model, estimated, PREFIX_TOKENS)
         except BudgetExhausted:
             return False
+        call_id = uuid.uuid4().hex[:12]
         try:
-            self._observe("start", role=role, model=model, label=label)
-            done = self._complete(payload, label)
+            self._observe("start", role=role, model=model, label=label, call_id=call_id)
+            done = self._complete(payload, label, call_id=call_id)
         except ProviderError as exc:
             self.governor.release(hold)
             log.warning("%s failed: %s", label, exc)
@@ -491,7 +504,7 @@ class Provider:
         self.calls.append(CallRecord(role, model, done.prompt_tokens, done.cached_tokens, done.completion_tokens,
                                      usd, True, label, "", done.finish_reason, PREFIX_TOKENS, "",
                                      done.reasoning_tokens))
-        self._observe("done", **asdict(self.calls[-1]))
+        self._observe("done", **asdict(self.calls[-1]), call_id=call_id)
         return True
 
     @property
@@ -633,4 +646,6 @@ class Provider:
 
     def _observe(self, phase: str, **record: Any) -> None:
         if self.observer:
+            if self.about:
+                record.setdefault("about", self.about)
             self.observer(phase, record)

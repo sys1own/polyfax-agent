@@ -520,3 +520,96 @@ def test_a_weak_pack_offers_enrichment_and_no_resume(tmp_path):
     assert "Oracle enrichment:" in out["chat"] and "new" in out["chat"]
     assert "Enrich Oracles" not in out["done"]["buttons"]
     assert not out["errors"]
+
+
+# The planner's log rows, fed frames the way a reconnect, a replay and parallel calls deliver them, and a case too
+# long to read in one line.
+PLANNER_LOG = r"""
+const { chromium } = require('playwright');
+const { base, token, project, long } = JSON.parse(process.argv[1]);
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const out = { errors: [] };
+  page.on('pageerror', (e) => out.errors.push(String(e)));
+  const now = Date.now() / 1000;
+  const frame = (id, type, data) => {
+    const body = { run_id: 'plan_000000000001', type, ts: now, data };
+    if (id !== null) body.event_id = id;
+    return `event: polyfax\ndata: ${JSON.stringify(body)}\n\n`;
+  };
+  const call = (id, name, n, phase, text) => frame(id, phase === 'beat' ? 'heartbeat' : 'planner_call',
+    { text, call_id: name, ...(phase === 'beat' ? {} : { phase }), label: 'plan:review', about: `[${n}/2]` });
+  const frames = [
+    call(9001, 'aa', 1, 'start', 'started [1/2: append]'), call(9002, 'bb', 2, 'start', 'started [2/2: verify]'),
+    call(9003, 'aa', 1, 'beat', 'reading [1/2] 5s'), call(9004, 'bb', 2, 'beat', 'reading [2/2] 5s'),
+    call(9005, 'aa', 1, 'beat', 'reading [1/2] 10s'), call(9006, 'bb', 2, 'beat', 'reading [2/2] 10s'),
+    frame(null, 'planner_stage', { text: 'an unnumbered line' }),
+    call(9007, 'aa', 1, 'done', 'finished [1/2: append]'),
+  ];
+  let served = 0;
+  await page.route(/\/events(\?|$)/, async (route) => {
+    served += 1;  // every reconnect is answered with the same frames again
+    await route.fulfill({ status: 200, contentType: 'text/event-stream', body: `retry: 100\n\n${frames.join('')}` });
+  });
+  await page.route(/\/api\/v1\/projects\/[^/]+$/, async (route) => {
+    const response = await route.fetch();
+    const view = await response.json();
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.oracle_preview) {
+        const [first] = Object.values(node.oracle_preview);
+        first.scenarios.unshift({ case_id: 'long-1', kind: 'nok', input: long, expect: '{"err":"E_FULL"}', sizes: '' });
+      }
+      Object.values(node).forEach(visit);
+    };
+    visit(view);
+    await route.fulfill({ response, json: view });
+  });
+  await page.goto(`${base}/?token=${token}#${project}`);
+  await page.waitForSelector('#action-card');
+  const until = Date.now() + 20000;
+  while (served < 3 && Date.now() < until) await page.waitForTimeout(100);
+  await page.waitForTimeout(300);
+  out.served = served;
+  out.rows = await page.evaluate(() => [...document.querySelectorAll('#log li')]
+    .map((li) => li.querySelector('span').textContent));
+  out.count = await page.locator('#log-count').textContent();
+
+  const row = page.locator('#action-card .scenario', { hasText: 'Show full' });
+  await page.evaluate(() => document.querySelectorAll('#action-card details').forEach((d) => { d.open = true; }));
+  out.toggles = await row.count();
+  const text = row.first().locator('.case-text');
+  out.short = (await text.textContent()).length;
+  await page.locator('#action-card .scenario button', { hasText: 'Show full' }).first().click();
+  const opened = page.locator('#action-card .scenario', { hasText: 'Collapse' }).first().locator('.case-text');
+  out.full = await opened.textContent();
+  await page.locator('#action-card .scenario button', { hasText: 'Collapse' }).first().click();
+  out.again = (await text.textContent()).length;
+  out.badge = await page.evaluate(() => {
+    const node = document.querySelector('#phase-badge');
+    const box = node.getBoundingClientRect();
+    return { text: node.innerText, clipped: node.scrollWidth > node.clientWidth + 1, left: box.left,
+      shown: document.elementFromPoint(box.left + 2, box.top + box.height / 2) === node };
+  });
+  console.log(JSON.stringify(out));
+  await browser.close();
+})().catch((error) => { console.error(error); process.exit(1); });
+"""
+
+
+@pytest.mark.skipif(not _playwright(), reason="needs node with playwright")
+def test_planner_log_rows_are_never_repeated_and_a_long_case_folds(tmp_path):
+    studio = Studio(tmp_path / "projects", transport=quota_transport())
+    long = json.dumps({"ledger": [{"seq": n, "data": "entry"} for n in range(100)]}, separators=(",", ":"))
+    with _listening(studio) as base:
+        given = {"base": base, "token": TOKEN, "project": _planned(base, "Check a quota."), "long": long}
+        out = _browse(PLANNER_LOG, given)
+    assert out["served"] >= 3, "the page reconnected and was sent the same frames again"
+    assert out["rows"] == ["started [1/2: append]", "started [2/2: verify]", "reading [2/2] 10s",
+                           "an unnumbered line", "finished [1/2: append]"], "one row each, one per running call"
+    assert out["count"] == f"{len(out['rows'])} entries"
+    assert out["toggles"] == 1 and out["short"] < 400 < len(out["full"])
+    assert long in out["full"] and out["again"] == out["short"]
+    assert out["badge"]["text"] == "IDLE" and not out["badge"]["clipped"] and out["badge"]["left"] >= 0
+    assert out["badge"]["shown"] and not out["errors"]

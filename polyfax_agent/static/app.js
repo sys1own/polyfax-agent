@@ -30,7 +30,7 @@
 
   const state = {
     capabilities: null, projects: [], projectId: null, view: null, compose: "chat", link: "Auto",
-    trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, planning: false, notes: [], openFolds: new Set(),
+    trashed: [], creating: null, pending: null, streamKey: "", source: null, seen: new Set(), events: 0, beats: new Map(), planning: false, notes: [], openFolds: new Set(),
     slashIndex: 0, clock: null,
     timer: { phase: "idle", planStart: null, planEnd: null, buildStart: null, buildEnd: null },
     renaming: false, scrollActive: false, grow: "extend", revision: null, revisionView: null,
@@ -375,6 +375,7 @@
     state.misses = 0;
     state.seen = new Set();
     state.events = 0;
+    state.beats = new Map();
     clearTimeout(state.catchUp);
     state.catchUp = null;
     state.latest = 0;
@@ -664,7 +665,7 @@
   }
 
   function receive(event) {
-    state.lastId = Math.max(state.lastId, event.event_id);
+    if (event.event_id !== undefined) state.lastId = Math.max(state.lastId, event.event_id);
     onEvent(event);
   }
 
@@ -759,7 +760,23 @@
     const list = $("log");
     const pinned = list.scrollTop + list.clientHeight >= list.scrollHeight - 12;
     const item = el("li", logClass(event), el("time", "", new Date(event.ts * 1000).toTimeString().slice(0, 8)), el("span", "", event.data.text || event.type));
-    item.dataset.key = `${event.run_id}:${event.event_id}`;
+    item.dataset.key = rowKey(event);
+    // A planner call has one progress row: its heartbeats rewrite it where it stands, however many other calls
+    // are running, and it goes when the call finishes, whose own line then says what came of it.
+    const call = event.data.call_id ? `${event.run_id}:${event.data.call_id}` : "";
+    const running = call ? state.beats.get(call) : null;
+    if (call && event.type === "heartbeat") {
+      item.dataset.beat = call;
+      state.beats.set(call, item);
+      if (running && running.isConnected) running.replaceWith(item);
+      else { list.append(item); state.events += 1; }
+      countLog(list, pinned);
+      return;
+    }
+    if (running && event.data.phase === "done") {
+      if (running.isConnected) { running.remove(); state.events -= 1; }
+      state.beats.delete(call);
+    }
     // One row per active call's heartbeat, kept up to date without clobbering start/audit/finish lines.
     let last = list.lastElementChild;
     const beatKey = `${event.run_id}:${event.data.label || ""}`;
@@ -778,12 +795,19 @@
       list.append(item);
       state.events += 1;
     }
+    countLog(list, pinned);
+  }
+
+  function countLog(list, pinned) {
     $("log-count").textContent = `${state.events} ${state.events === 1 ? "entry" : "entries"}`;
     if (pinned) list.scrollTop = list.scrollHeight;
   }
 
+  // The server numbers every row. A frame without a number is told apart by when it was sent and what it says.
+  const rowKey = (event) => `${event.run_id}:${event.event_id ?? `${event.ts}:${(event.data && event.data.text) || event.type}`}`;
+
   function onEvent(event) {
-    const key = `${event.run_id}:${event.event_id}`;
+    const key = rowKey(event);
     if (state.seen.has(key)) return;
     state.seen.add(key);
     if (event.type === "planner_budget_update") {
@@ -1010,12 +1034,30 @@
     } catch (error) { report(error); }
   }
 
+  const PREVIEW_CHARS = 280;
+
   // One locked case: its expected result can be replaced or the case removed, on a card that is still undecided.
   function caseRow(s, canCorrect) {
     // A repeat marker is shown as written, with the length the host counted for it.
     const shown = s.sizes ? `${s.input} (${s.sizes})` : s.input;
-    const text = el("span", "", `${shown} \u2192 ${s.expect}`);
+    const full = `${shown} \u2192 ${s.expect}`;
+    const text = el("span", "case-text", full);
     const row = el("div", "scenario", badge(s.kind, s.kind === "ok" ? "ok" : "warn"), s.new ? badge("new", "live") : null, text);
+    // A long case, such as a full ledger, shows as a preview: the card stays readable and nothing is left out.
+    const parts = [s.input, s.expect].map((part) => (part.length > PREVIEW_CHARS ? `${part.slice(0, PREVIEW_CHARS)}\u2026` : part));
+    const preview = `${parts[0]}${s.sizes ? ` (${s.sizes})` : ""} \u2192 ${parts[1]}`;
+    let toggle = null;
+    if (s.input.length > PREVIEW_CHARS || s.expect.length > PREVIEW_CHARS) {
+      text.textContent = preview;
+      toggle = button("link-btn", "Show full", () => {
+        const opening = toggle.textContent === "Show full";
+        text.textContent = opening ? full : preview;
+        toggle.textContent = opening ? "Collapse" : "Show full";
+        toggle.setAttribute("aria-expanded", String(opening));
+      });
+      toggle.setAttribute("aria-expanded", "false");
+      row.append(toggle);
+    }
     if (!canCorrect) return row;
     const correct = button("link-btn spacer", "Correct", () => {
       const box = editable(s.expect, `Expected result of ${s.case_id}`, (value) => {
@@ -1025,6 +1067,7 @@
       }, () => {});
       text.replaceChildren(`${shown} \u2192 `, box);
       correct.remove();
+      if (toggle) toggle.remove();
       box.focus();
     });
     row.append(correct, button("link-btn", "Remove", () => correctCase({ case_id: s.case_id, drop: true })));

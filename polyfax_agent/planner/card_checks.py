@@ -18,8 +18,9 @@ import json
 import re
 from typing import Any
 
+from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.consistency.satisfiability import no_output_inputs
-from polyfax_agent.emitters.model import drop_nulls, parse_signature
+from polyfax_agent.emitters.model import drop_nulls, parse_signature, violations
 from polyfax_agent.planner.language_preflight import requested_languages
 from polyfax_agent.planner.request_parts import missing_parts
 from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
@@ -546,6 +547,62 @@ def _canonical(value: Any) -> str | None:
         return None
 
 
+def output_shape(design: BuildSpec, name: str) -> str:
+    """The exact top-level fields of what a unit returns, as a second reader is told them. "" when the design does
+    not say."""
+    unit = next((u for u in design.units if u.name == name), None)
+    try:
+        out_type = parse_signature(unit.signature)[2] if unit else ""
+    except PreflightError:
+        return ""
+    fields = design.types.get(out_type)
+    if not isinstance(fields, dict) or not fields:
+        return ""
+    declared = ", ".join(f"{field}: {kind}" for field, kind in fields.items())
+    asked = ", ".join(f'"{field}": ..' for field in fields)
+    return f'{name} -> {out_type} {{ {declared} }}; every ok reply is {{"ok": {{{asked}}}}}'
+
+
+class Shapes:
+    """Reads a second reader's answer as a value of the unit's declared output type."""
+
+    def __init__(self, design: BuildSpec):
+        try:
+            self.workspace = workspace_from_design(design)
+        except PreflightError:
+            self.workspace = None
+
+    def read(self, name: str, expect: Any) -> tuple[Any, str]:
+        """(the answer, "") when it is a value the unit can return. A reply that only left out, or wrote twice, the
+        name of the one field of the output record is put right first. Otherwise (the answer as given, why it is not
+        one). An error answer is judged by `cannot_return`."""
+        if self.workspace is None or not (isinstance(expect, dict) and set(expect) == {"ok"}) \
+                or name not in self.workspace.units:
+            return expect, ""
+        out_type = self.workspace.units[name].out_type
+        schema = self.workspace.schema(out_type)
+
+        def faults(value: Any) -> list[str]:
+            try:
+                return violations(drop_nulls(expand(value)), schema)
+            except RepeatError as exc:
+                return [str(exc)]
+
+        given = expect["ok"]
+        found = faults(given)
+        if not found:
+            return expect, ""
+        fields = self.workspace.fields(out_type)
+        if len(fields) == 1:
+            field = fields[0][0]
+            named = isinstance(given, dict) and set(given) == {field}
+            if not named and not faults({field: given}):
+                return {"ok": {field: given}}, ""
+            if named and isinstance(given[field], dict) and set(given[field]) == {field} and not faults(given[field]):
+                return {"ok": given[field]}, ""
+        return expect, "; ".join(found[:2])
+
+
 def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: dict[str, Any],
                    replies: list[dict[str, Any]], request: str) -> dict[str, Any]:
     """Compare a second reading with the drafted cases. A case it did not answer counts as unchecked."""
@@ -566,14 +623,20 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
             unprovided = isinstance(units, list) and not names & set(map(str, units))
             if unprovided and len(quote) >= 2 and quote.lower() in said:
                 parts.append({"part": str(raw.get("part") or quote)[:120], "quote": quote[:200]})
-    disputes, checked, spaced = [], [], []
+    disputes, checked, spaced, unreadable = [], [], [], []
     designs = {u.name: u for u in design.units}
+    shapes = Shapes(design)
     for case in cases:
         raw = answers.get(case["case_id"])
         if raw is None:
             continue
         expect = raw["expect"]
         if expect is not None and not (isinstance(expect, dict) and len(expect) == 1 and set(expect) <= {"ok", "err"}):
+            continue
+        expect, fault = shapes.read(case["unit"], expect)
+        if fault:  # not an answer the unit could give, so no second answer: the case stays as one not read again
+            unreadable.append({"unit": case["unit"], "input_jcs": case["input_jcs"],
+                               "expect_jcs": case["expect_jcs"], "why": fault[:200]})
             continue
         other = _canonical(expect)
         if other is None:
@@ -601,6 +664,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
             elif isinstance(expect, dict) and set(expect) == {"ok"}:
                 accepted.append({"contract": key, "input_jcs": value})
     return {"status": "done", "disputes": disputes, "checked": checked, "parts": parts, "respaced": spaced,
+            "unreadable": unreadable,
             "units": sorted(names), "refused": refused, "accepted": accepted}
 
 
@@ -656,9 +720,13 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
             continue
         other = item["other_jcs"]
         sizes = marked_sizes(json.loads(case["input_jcs"]))
+        # A body held to a confirmed case was shown its value; one beside an unread case was not.
+        said = (f"the second reading gave no answer of the declared output type, and a rehearsal body written from "
+                f"the contract alone returns {other[:300]}." if item.get("unread") else
+                f"a rehearsal body written from the contract alone returns {other[:300]}, even after being shown "
+                "the locked value.")
         message = (f"{case['case_id']}: input {case['input_jcs'][:300]}{f' ({sizes})' if sizes else ''} is locked as "
-                   f"{case['expect_jcs'][:300]}; a rehearsal body written from the contract alone returns "
-                   f"{other[:300]}, even after being shown the locked value.")
+                   f"{case['expect_jcs'][:300]}; {said}")
         flag(DISPUTED, item["unit"], message, "rehearsal", case["input_jcs"], case["expect_jcs"], other,
              case_id=case["case_id"], other_expect=other,
              other_kind="nok" if "err" in json.loads(other) else "")
@@ -694,6 +762,17 @@ def card_flags(design: BuildSpec, request: str, review: dict[str, Any], impossib
         else:
             message += "Unless the unit refuses this input with an error, no implementation can pass on it."
         flag(NO_OUTPUT, unit.name, message, key, blocking=not codes)
+
+    seen_again = set(review.get("checked", []))
+    unread: dict[str, list[str]] = {}
+    for item in review.get("unreadable", []):
+        case = by_input.get((item["unit"], item["input_jcs"]))
+        if case is not None and case["expect_jcs"] == item["expect_jcs"] and case_mark(case) not in seen_again:
+            unread.setdefault(item["unit"], []).append(case["case_id"])
+    for name, identifiers in unread.items():
+        notes.append(f"{name}: the second reading twice gave no answer of the declared output type for "
+                     f"{', '.join(sorted(set(identifiers))[:6])}, so the locked value stands unread. It passes the "
+                     "audit.")
 
     status = review.get("status", "")
     # A case the approver has answered is theirs, not the planner's, and needs no second reading.

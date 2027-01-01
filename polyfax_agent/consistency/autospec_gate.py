@@ -301,6 +301,39 @@ def evaluated_terms(text: str, input_value: Any, output_value: Any) -> str:
     return ", ".join(said.values())
 
 
+def _exact(case: dict[str, Any]) -> tuple[str, str, str] | None:
+    """One unit, input and answer, however each is written: a repeat marker is what it expands to, and an absent
+    value is a null one. None when a value cannot be read, which the audit reports."""
+    try:
+        given, answer = (canonical_jcs(drop_nulls(expand_text(case[key]))) for key in ("input_jcs", "expect_jcs"))
+    except (IntegrityError, RepeatError, ValueError, RecursionError):
+        return None
+    return case["unit"], given, answer
+
+
+def without_repeats(cases: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
+    """(`cases` with each exact repeat left out, what was left out). The first of a kind stays where it is, except
+    that a case a person supplied is the one kept. Two answers for one input are not repeats: they stay, and the
+    audit refuses them."""
+    held: dict[tuple[str, str, str], int] = {}
+    for number, case in enumerate(cases):
+        key = _exact(case)
+        if key is None:
+            continue
+        first = held.get(key)
+        if first is None or (case.get("authority") == "HUMAN_SUPPLIED"
+                             and cases[first].get("authority") != "HUMAN_SUPPLIED"):
+            held[key] = number
+    kept, dropped = [], []
+    for number, case in enumerate(cases):
+        key = _exact(case)
+        if key is None or held[key] == number:
+            kept.append(case)
+        else:
+            dropped.append(f"{case['case_id']} repeats {cases[held[key]]['case_id']}")
+    return kept, dropped
+
+
 def _distinct_cases(name: str, found: list[dict[str, Any]],
                     outcome: AuditOutcome) -> tuple[list[dict[str, Any]], list[str]]:
     """A unit is a pure function, so one input has one answer. Returns (distinct cases, notes on exact repeats).

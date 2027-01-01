@@ -29,7 +29,7 @@ from polyfax_agent.consistency.blueprint_builder import oracle_cases, workspace_
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
 from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.inner_wave_loop import Synthesizer
-from polyfax_agent.emitters.model import Unit, Workspace, violations
+from polyfax_agent.emitters.model import Unit, Workspace, parse_signature, violations
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.wave_harness import case_passes, describe
 from polyfax_agent.overlay.workspace import (
@@ -43,7 +43,7 @@ from polyfax_agent.overlay.workspace import (
 from polyfax_agent.sandbox.runner import Sandbox
 from polyfax_agent.schemas.blueprint import MutationAdequacyPolicy
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
-from polyfax_agent.schemas.errors import IntegrityError, ProviderError
+from polyfax_agent.schemas.errors import IntegrityError, PreflightError, ProviderError
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import ast_guard, dual_falsifier, leak_scanner, mutation_audit, predicates
 
@@ -282,8 +282,26 @@ def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: 
         number += 1
         expect = original[best]
         found.cases.append({"case_id": f"{spec.name}-r{number}", "unit": spec.name,
-                            "kind": "ok" if "ok" in json.loads(expect) else "nok",
+                            "kind": _kind(spec, expect),
                             "input_jcs": texts.pop(best), "expect_jcs": expect})
+
+
+# The boolean fields by which a unit that declares no error code says it refused.
+_GRANTS = frozenset({"valid", "ok", "is_valid", "allowed", "accepted", "success", "passed", "verified"})
+
+
+def _kind(spec: UnitDesign, expect: str) -> str:
+    """"nok" for an error, and for the refusal of a unit that can only refuse through a flag of its answer."""
+    value = json.loads(expect)
+    if "ok" not in value:
+        return "nok"
+    answer = value["ok"]
+    try:
+        coded = bool(parse_signature(spec.signature)[3])
+    except PreflightError:
+        coded = True
+    refused = isinstance(answer, dict) and any(answer.get(name) is False for name in _GRANTS)
+    return "nok" if refused and not coded else "ok"
 
 
 def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, spec: UnitDesign,

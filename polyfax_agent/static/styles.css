@@ -290,7 +290,8 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 .unit code, .scenario, .sig { font: 11.5px/1.5 var(--mono); overflow-wrap: anywhere; }
 .unit p { margin: 3px 0; color: var(--text-dim); }
 .scenario { display: flex; gap: 8px; align-items: baseline; }
-.scenario span:last-child { min-width: 0; }
+.scenario span:last-child, .scenario .case-text { min-width: 0; }
+.scenario .link-btn { flex: none; white-space: nowrap; }
 .assumption { display: flex; flex-direction: column; gap: 4px; border-left: 2px solid var(--warn-line); padding-left: 8px; }
 .assumption textarea, .unit textarea { resize: vertical; min-height: 34px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
