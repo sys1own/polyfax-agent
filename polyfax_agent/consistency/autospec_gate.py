@@ -744,7 +744,14 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
     cycle = find_cycle({u.name: u.callees for u in design.units})
     if cycle:
-        outcome.fail(1, "CYCLIC_DEPENDENCY_SCC", " -> ".join(cycle))
+        cycle_str = " -> ".join(cycle)
+        outcome.fail(
+            1,
+            "CYCLIC_DEPENDENCY_SCC",
+            f"{cycle_str}. Units must form an acyclic DAG; merge the cyclic units ({cycle_str}) into a single "
+            "unit with mutually recursive internal helper functions (recording this in assumptions), or remove "
+            "the cyclic callee edge.",
+        )
     elif not design.units:
         if not outcome.contradictions:
             outcome.fail(1, "DANGLING_SYMBOL_REF", "the design has no units")

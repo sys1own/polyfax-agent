@@ -603,6 +603,31 @@ class Shapes:
         return expect, "; ".join(found[:2])
 
 
+_REAL_COMPONENT = re.compile(
+    r"(?i)\b(?:rust|python|typescript|javascript|node\.js|c\+\+|cpp20?|golang|cli|command[- ]line|argv|"
+    r"c[- ]abi|ctypes|cbindgen|pyo3|ffi|bridge|wrapper|endpoint|server|client|daemon|exporter|formatter|report)\b"
+)
+_TEST_OR_SAFETY_PART = re.compile(
+    r"(?i)\b(?:tests?|test[- ]?(?:cases?|suite|pack|vectors?|harness|runner)|oracles?|locked[- ]cases?|"
+    r"edge[- ]cases?|assertions?|checks?|stack[- ]overflow(?:\s+(?:protection|prevention|guard|safety))?|"
+    r"invariants?|postconditions?|preconditions?)\b"
+)
+
+
+def _is_non_unit_requirement(part: str, quote: str, has_cases: bool) -> bool:
+    """Filter bogus second-reading missing-part claims that mistake tests, oracles, or safety properties for units."""
+    combined = f"{part} {quote}"
+    if _REAL_COMPONENT.search(part):
+        return False
+    if not _TEST_OR_SAFETY_PART.search(part):
+        return False
+    # Test/oracle phrases are satisfied by the LockedOraclePack when the design already has cases;
+    # pure safety/invariant/postcondition phrases are never separate units.
+    if re.search(r"(?i)\b(?:stack[- ]overflow|invariants?|postconditions?|preconditions?)\b", combined):
+        return True
+    return has_cases
+
+
 def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: dict[str, Any],
                    replies: list[dict[str, Any]], request: str) -> dict[str, Any]:
     """Compare a second reading with the drafted cases. A case it did not answer counts as unchecked."""
@@ -610,6 +635,7 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
     parts: list[dict[str, str]] = []
     said = " ".join(request.split()).lower()
     names = {u.name for u in design.units}
+    has_cases = bool(cases or design.cases)
     for reply in replies:
         for raw in reply.get("answers") or []:
             if isinstance(raw, dict) and "expect" in raw:
@@ -618,11 +644,13 @@ def review_results(design: BuildSpec, cases: list[dict[str, Any]], impossible: d
             if not isinstance(raw, dict):
                 continue
             quote = " ".join(str(raw.get("quote", "")).split())
+            part_name = str(raw.get("part") or quote)[:120]
             units = raw.get("units")
             # Only words the request really holds, and only when no unit at all is named for them.
             unprovided = isinstance(units, list) and not names & set(map(str, units))
-            if unprovided and len(quote) >= 2 and quote.lower() in said:
-                parts.append({"part": str(raw.get("part") or quote)[:120], "quote": quote[:200]})
+            if unprovided and len(quote) >= 2 and quote.lower() in said \
+                    and not _is_non_unit_requirement(part_name, quote, has_cases):
+                parts.append({"part": part_name, "quote": quote[:200]})
     disputes, checked, spaced, unreadable = [], [], [], []
     designs = {u.name: u for u in design.units}
     shapes = Shapes(design)

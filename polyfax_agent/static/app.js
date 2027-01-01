@@ -842,7 +842,14 @@
         startPlanTimer(event.ts);
       }
     }
-    if (["card_ready", "plan_failed"].includes(event.type)) stopPlanTimer(event.ts);
+    if (["card_ready", "plan_failed"].includes(event.type)) {
+      stopPlanTimer(event.ts);
+      for (const node of state.beats.values()) {
+        if (node.isConnected) { node.remove(); state.events -= 1; }
+      }
+      state.beats.clear();
+      countLog($("log"), false);
+    }
     // Planning is over: give the card the room. A running build keeps the log open.
     if (event.type === "card_ready" && !(r && r.active)) $("log-box").open = false;
     if (!state.revision) Inspector.live(event);

@@ -46,8 +46,12 @@ Size the design to the request. One operation is one unit in one language: add n
 formatter or command line the request does not ask for, and no second language it does not name. Everything the
 request does ask for is a unit, though: each language it names, its command line, its C ABI boundary. Use a
 deterministic emitter whenever the contract fits one exactly. A larger request is split by responsibility into
-units that each have one job and few branches, with callees forming an acyclic graph, so that independent units
-build side by side and each can be checked on its own; do not merge unrelated operations behind a mode flag.
+units that each have one job and few branches, with callees forming an acyclic dependency DAG (Kahn waves; no unit
+may transitively call itself), so that independent units build side by side and each can be checked on its own; do
+not merge unrelated operations behind a mode flag. Whenever a request asks for mutually recursive functions or a
+dependency cycle (for example, a parser and validator that call each other), implement them as mutually recursive
+internal helper functions inside ONE single Polyfax unit (no cyclic callee edges), describe both helpers and their
+depth/recursion guard in its "spec", and record that single-unit encapsulation transparently in "assumptions".
 A unit is a pure function: state it works on is a field of its input and the new state a field of its output, and
 the current time is an input, never read from a clock. State that several operations share is one record in
 "types" that all of them use. Where the request puts a Rust core behind a C ABI or ctypes boundary and a Python
@@ -357,9 +361,11 @@ an item of a list adds its copies to that list: [1, 0, {"$repeat": 7, "count": 6
   {"$repeat_join": "1", "sep": ",", "count": 101}       "1,1,...,1" with 101 comma-separated fields
 "count" is 1 to 70000, and one expanded input or expected value is at most 256 KiB. Every declared error for a
 payload, list, field or string that is too long gets a case just past the limit this way, such as
-{"payload": {"$repeat": 0, "count": 65536}} for a limit of 65535. Write the case exactly at a large limit only
-when its expected value can also be written short. Never let a short list stand for a long one: a case whose
-input does not pass the limit it names is wrong. A limit too large to expand is left without a case.
+{"payload": {"$repeat": 0, "count": 65536}} for a limit of 65535. For deeply nested or repeated bracket/delimiter
+strings (such as testing a nesting depth limit), use {"$repeat_str": "(", "count": N} (or keep an unstated depth
+limit compact, such as 16) instead of typing long runs of repeated characters inline. Write the case exactly at a
+large limit only when its expected value can also be written short. Never let a short list stand for a long one: a
+case whose input does not pass the limit it names is wrong. A limit too large to expand is left without a case.
 "EXISTING CASES", when given, are kept: reply only with the further cases that the problems ask for.
 "DELTA", when given, means exactly that: reply with only the new cases that fix the problems, for the units in
 "UNITS" only. One case may fix several: give it a new value in every field that needs one. Do not write any existing
@@ -373,9 +379,10 @@ work its input out again from the "spec", step by step, and reply with the same 
 If the input itself cannot be answered as the "spec" says, reply with a different input that tests the same thing.
 
 == MODE: REVIEW ==
-You are checking a design that someone else wrote. For each entry of "INPUTS", work out from that unit's "spec"
-alone, step by step, what the unit returns for that input: the order of checks, every comparison at exact
+You are checking a design that someone else wrote. For each entry of "INPUTS", evaluate directly and concisely from
+that unit's "spec" alone what the unit returns for that input: the order of checks, every comparison at exact
 equality, and the type each piece of text is parsed into (a float flag accepts "4.5", an integer flag does not).
+Keep reasoning terse—do not restate the spec or narrate obvious steps.
 Do not assume an input is meant to be accepted or refused. Reply:
 {"answers": [{"id": the entry's id, "kind": "ok"|"nok", "expect": {"ok": {..}} or {"err": "E_CODE"}}], "parts": []}
 "counts", when an entry has it, gives the exact length of each list and string in that input, its lines and its
@@ -394,10 +401,16 @@ when given, names what an answer to these entries may not be: work each one out 
 result, write "expect": null instead of choosing one. Answer every entry.
 When "READ AGAIN" is given, those inputs have changed since "INPUTS": answer only its entries, each worked out
 afresh from the spec, and leave "parts" empty.
-Only when "LIST PARTS" is given: in "parts", name each component or boundary that REQUEST asks to be built (a
-language, a program, a command line, a wrapper, a bridge, an operation) as {"part": short name,
+Only when "LIST PARTS" is given: in "parts", name ONLY missing functional software components or boundaries that
+REQUEST asks to be built (an unrepresented requested programming language, a command line, a wrapper, a C ABI/FFI
+bridge, or a distinct functional operation whose behaviour is absent from every unit) as {"part": short name,
 "quote": the words of REQUEST that ask for it, copied exactly, "units": [names of the DESIGN units that provide
-it, or [] when none does]}. Otherwise leave "parts" empty.
+it, or [] when none does]}. NEVER list testing, verification, oracle, bound, or runtime-safety phrases (such as
+"locked tests", "depth-bounded tests", "unit tests", "test cases", "edge cases", "round-trip tests", "without stack
+overflow", "exact bounds", "invariants", or "postconditions"): those are fulfilled by the locked oracle pack,
+preconditions/postconditions, and unit guards, NOT by a separate unit. Mutually recursive functions encapsulated as
+internal helpers inside ONE single unit (when stated in "spec" and "assumptions") satisfy a mutual-recursion request
+without needing separate cyclic units. Otherwise leave "parts" empty.
 
 == MODE: RECONCILE ==
 Two independent readings of one contract disagree on the test cases listed in "DISPUTES" ("locked" is what was

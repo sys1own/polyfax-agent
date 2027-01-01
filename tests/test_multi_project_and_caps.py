@@ -173,10 +173,10 @@ def test_batched_plan_review_handles_25_cases_across_three_units(tmp_path):
     planned_ids = [c.case_id for c in design.cases]
     readings = planner._second_reading(payload, design, outcome, planned_ids)
 
-    assert len(review_calls) == 3  # 10 + 10 + 5 = 25
+    assert len(review_calls) == 3  # 12 + 12 + 1 = 25
     # The first batch goes alone; the other two run side by side and may arrive in either order.
-    assert review_calls[0] == {"count": 10, "has_list_parts": True}
-    assert sorted((c["count"], c["has_list_parts"]) for c in review_calls[1:]) == [(5, False), (10, False)]
+    assert review_calls[0] == {"count": 12, "has_list_parts": True}
+    assert sorted((c["count"], c["has_list_parts"]) for c in review_calls[1:]) == [(1, False), (12, False)]
     assert len(readings) == 3
     assert payload["review"].get("status") == "done"
     assert payload["review"].get("failed") == ""

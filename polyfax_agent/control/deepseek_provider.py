@@ -407,7 +407,7 @@ class Provider:
         if model == PRO and role in ("planner", "planner_cases"):
             # The endpoint ignores a temperature while it thinks, so none is sent.
             payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "low" if role == "planner_cases" else self.effort
+            payload["reasoning_effort"] = effort or ("low" if role == "planner_cases" else self.effort)
             wanted = max(max_tokens, PLANNER_PRO_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, wanted)
             max_tokens = room if room >= PLANNER_PRO_FLOOR_TOKENS else wanted  # reserve() then refuses it
@@ -466,7 +466,7 @@ class Provider:
         self._observe("done", **asdict(self.calls[-1]), call_id=call_id)
         return value
 
-    def warm(self, role: str, system: str, shared: str, *, label: str) -> bool:
+    def warm(self, role: str, system: str, shared: str, *, label: str, effort: str = "") -> bool:
         """Send the context that the next calls of `role` share, so that the first of them already finds it in the
         provider's cache. The reply is not wanted; a failure only means those calls pay full price. True when
         the context was sent, so that those calls need not wait for one another."""
@@ -479,7 +479,7 @@ class Provider:
         # The cache is kept apart for each way of thinking, so this thinks the way the calls after it will.
         if model == PRO and role in ("planner", "planner_cases"):
             payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "low" if role == "planner_cases" else self.effort
+            payload["reasoning_effort"] = effort or ("low" if role == "planner_cases" else self.effort)
         else:
             payload["thinking"] = {"type": "disabled"}
             payload["temperature"] = 0.0
@@ -514,7 +514,7 @@ class Provider:
 
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
                   max_tokens: int = 4096, shared: str = "", salvage: Any = None, about: str = "",
-                  single: bool = True, reasoning: bool = False) -> dict[str, Any] | None:
+                  single: bool = True, reasoning: bool = False, effort: str = "") -> dict[str, Any] | None:
         """A reply that decodes, within a bounded number of further tries.
 
         None when a complete reply still does not decode. A reply that stays cut off or looping, or a budget that
@@ -526,7 +526,7 @@ class Provider:
         prompt, ceiling, reworded, raised, temperature = user, max_tokens, False, False, 0.0
         while True:
             value = self.call(role, system, prompt, label=label, max_tokens=ceiling, temperature=temperature,
-                              shared=shared, reasoning=reasoning)
+                              shared=shared, reasoning=reasoning, effort=effort)
             if value is not None:
                 return value
             diagnostic = self.calls[-1].diagnostic

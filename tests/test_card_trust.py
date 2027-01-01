@@ -488,7 +488,7 @@ def test_the_first_case_batch_goes_alone_and_the_rest_side_by_side(tmp_path):
     assert transport.started[:2] == [1, 1], "nothing runs beside the call that writes the shared prefix"
     assert transport.most == 2 and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
     assert [c for c in card.oracle_preview] == NAMES
-    assert [mode for mode, _ in transport.seen].count("REVIEW") == 5, "45 inputs are read ten at a time"
+    assert [mode for mode, _ in transport.seen].count("REVIEW") == 4, "45 inputs are read twelve at a time"
     assert all(card.oracle_preview[n]["ok"] + card.oracle_preview[n]["nok"] == 9 for n in NAMES)
 
 

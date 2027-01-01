@@ -11,6 +11,10 @@ from dataclasses import dataclass
 
 WHITESPACE_LIMIT = 128
 CYCLE_MIN, CYCLE_MAX, CYCLE_REPEATS = 16, 256, 8
+# Pure character runs inside a single JSON string literal (e.g. nested brackets "((((...))))") need a much longer
+# repeated span before counting as a runaway loop, whereas structural JSON repetition (containing quotes or commas)
+# still aborts immediately at CYCLE_MIN * CYCLE_REPEATS.
+STRING_CYCLE_SPAN = 1024
 CHECK_EVERY = 256
 MAX_LITERAL_ITEMS = 60  # in one list of a case's input or expected value
 # The case writer is asked for at most 12 cases of a unit, two units to a call.
@@ -39,7 +43,16 @@ def _repeats(text: str) -> bool:
         span = period * CYCLE_REPEATS
         if span > end:
             return False
-        if text[-1] == text[-1 - period] and text[end - span:] == text[end - period:] * CYCLE_REPEATS:
+        if text[-1] != text[-1 - period]:
+            continue
+        unit = text[end - period:]
+        if text[end - span:] != unit * CYCLE_REPEATS:
+            continue
+        if '"' in unit or "," in unit:
+            return True
+        needed = (STRING_CYCLE_SPAN + period - 1) // period
+        full_span = needed * period
+        if full_span <= end and text[end - full_span:] == unit * needed:
             return True
     return False
 

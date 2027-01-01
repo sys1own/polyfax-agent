@@ -139,7 +139,7 @@ REHEARSAL_ENV = "POLYFAX_PLANNER_REHEARSAL"
 _UNAPPROVED = "0" * 64
 # Independent second readings are batched in small chunks sharing the byte-identical REQUEST+DESIGN prefix,
 # keeping every REVIEW call well inside the planner input cap while preserving provider KV-cache reuse.
-_REVIEW_BATCH_CASES = 10
+_REVIEW_BATCH_CASES = 12
 CASE_TOKENS = 4096
 DELTA_CASE_TOKENS = 2048  # a repair is a few cases of one unit
 TOP_UP_PASSES = 2  # coverage calls after the last round, while each one adds something
@@ -1471,7 +1471,7 @@ class PlannerService:
         if mode != "REVIEW" or not head or self.provider_for is None:
             return False
         return self._provider(payload).warm("planner", PLANNER_PROTOCOL, self._prefix(payload) + head,
-                                            label="plan:review:prefix")
+                                            label="plan:review:prefix", effort="low")
 
     def _call(self, payload: dict[str, Any], mode: str, sections: dict[str, str],
               stop: threading.Event | None = None, **how: Any) -> dict[str, Any]:
@@ -1486,6 +1486,8 @@ class PlannerService:
         if estimate_tokens(PLANNER_PROTOCOL + head + task) > context.INPUT_CAP_TOKENS:
             raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
         role = _ROLE_OF_MODE.get(mode, "planner")
+        if mode == "REVIEW":
+            how.setdefault("effort", "low")
         shared = prefix + head if head else ""
         reply = provider.call_json(role, PLANNER_PROTOCOL, task if head else prefix + task, shared=shared,
                                    label=f"plan:{mode.lower()}", **how)
@@ -1975,11 +1977,13 @@ class PlannerService:
                 why = "\n".join(t for t in (*_rewrite_lines(slips), broken) if t)
                 self._say(payload, f"Sending the design back before writing cases. {_findings_line(why)}")
                 continue
-            if "INVALID_PREDICATE_SYNTAX:" in broken and round_number < limit:
-                # No case can be judged by such a predicate, so none is paid for while the contract can still change.
-                contract_notes = broken[:4000]
-                self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
-                continue
+            if broken:
+                # Hard pre-cases gate: never pay for plan:cases while S1/S2/S3 structural errors remain.
+                if round_number < limit:
+                    contract_notes = broken[:4000]
+                    self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
+                    continue
+                return design, early
             if mode == "GREENFIELD" and not repaired and not broken:
                 repaired = True
                 fixed, pre_asked = self._repair_contract(payload, mode, design)
