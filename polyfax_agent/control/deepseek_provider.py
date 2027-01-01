@@ -414,6 +414,8 @@ class Provider:
         elif reasoning and model != PRO:
             payload["thinking"] = {"type": "enabled"}
             payload["reasoning_effort"] = "low"
+            if role == "planner_cases":  # every case call that thinks gets the one ceiling, whoever asks
+                max_tokens = max(max_tokens, CASES_REASONING_TOKENS)
             room = self.governor.affordable_output(role, model, estimated, max_tokens)
             max_tokens = room if room >= CASES_REASONING_FLOOR else max_tokens  # reserve() then refuses it
         elif role == "planner_reconcile":

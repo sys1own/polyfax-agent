@@ -186,7 +186,7 @@ def test_a_delta_call_is_told_the_used_values_and_thinks(tmp_path):
     planner.draft("Check one quota.")
     delta = next(p for p in calls(transport, "CASES") if "## DELTA\n" in user_text(p))
     assert "unit unit_a: write at least 1 new case(s)" in user_text(delta)
-    assert delta["thinking"] == {"type": "enabled"} and delta["max_tokens"] == 4096
+    assert delta["thinking"] == {"type": "enabled"} and delta["max_tokens"] == 8192, "thought shares the ceiling"
 
 
 # ---- 3: a drafted replacement is reconciled, kept in part, or named ---------------------------------------------

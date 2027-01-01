@@ -91,6 +91,16 @@ def block_a_text(design: BuildSpec, uids: dict[str, str], *, repo_context: str =
     return POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
 
 
+def block_a_shares(design: BuildSpec, uids: dict[str, str], *, pinned: frozenset[str] = frozenset()
+                   ) -> list[tuple[str, int]]:
+    """(unit name, or "types", its estimated tokens inside Block A), largest first."""
+    payload = json.loads(contract_text(design, uids, pinned=pinned))
+    shares = [(unit["name"], estimate_tokens(_compact(unit))) for unit in payload["units"]]
+    if payload.get("types"):
+        shares.append(("types", estimate_tokens(_compact(payload["types"]))))
+    return sorted(shares, key=lambda share: -share[1])
+
+
 def block_a_token_count(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
                         approved_resolutions: tuple[dict[str, str], ...] = (),
                         pinned: frozenset[str] = frozenset()) -> int:

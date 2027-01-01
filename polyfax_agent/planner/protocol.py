@@ -40,6 +40,9 @@ by single responsibility into an acyclic callee DAG (Kahn waves; no cycles or mo
 recursive functions or dependency cycles, implement them as mutually recursive internal helpers inside ONE single
 unit (no cyclic callees), describe both helpers and their depth/recursion guard in "spec", and record that
 single-unit encapsulation in "assumptions".
+Kahn waves come only from "callees" (all [] = 1 wave). When REQUEST asks for dependent stages or an N-wave DAG, each
+stage calls the one before it: list it in "callees", say so in "spec", declare each error that call can return, and keep
+the chain in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE).
 Units are pure functions: state and current time are inputs, new state is an output; share common state via one
 record in "types". Rust core + C ABI/ctypes + Python caller uses FFI_PYO3_CBINDGEN_GLUE (one per called Rust unit,
 flat scalar/enum fields only), never model-written ctypes. Cross-language data MUST share ONE record in "types"
@@ -74,6 +77,8 @@ declared record names (no dangling types). map<T> has string keys only (never ma
 for non-string keys). Error codes: E_NAME or ERR_NAME after "!" (keep user spelling); response status fields are
 output fields, not signature errors. Declare only reachable errors (enums/bools cannot be invalid; take unknown
 codes as int/string). Max 3 units per module.
+No recursive types: a tree/AST is a flat index arena (nodes: [ExprNode] with left_index: int?). A field only some
+variants of a tagged record use is optional (name: string?), so no variant needs a dummy value.
 FAST TERMINATION & DETERMINISM. Every accepted input must terminate quickly for arbitrarily large numbers: reject
 unsatisfiable demands with an error code, never write "for every integer t", "increment by 1", or "repeat until it
 fits" (specify event points instead). Outputs are compared exactly: fix tie-break/sort order and formatting; JSON
@@ -116,6 +121,7 @@ PREDICATE EXPRESSION GRAMMAR (type-checked before cases):
   values:    input.f, output.f (declared fields only), literals, true, false, null
   length:    len(xs) ONLY (NEVER xs.length, xs.len(), xs.size, xs.count, xs.is_empty)
   elements:  xs[i], xs[0], xs[-1] guarded by implies(len(xs) > 0, ...)
+  enums:     quoted strings (kind == "Eof", never bare Eof)
   operators: == != < <= > >=, and, or, not, in, not in, + - * / // %, a if c else b (parenthesize: a == (x if c else y))
   functions: len, abs, min, max, sum, sorted, set, all, any, implies(a, b) ONLY
   loops:     all/any/sum(expr for x in xs) — one "for", one variable
@@ -163,6 +169,7 @@ Write locked acceptance cases for "UNITS". Reply (compact single-line JSON):
   all with distinct inputs, all values within [-9007199254740991, 9007199254740991].
 - CRITICAL: every "nok" input MUST still satisfy the declared input schema, enum values, wire range, and preconditions—
   trigger a spec domain error, never a schema/precondition violation.
+- Write every non-optional field of every record in an input (each variant of a tagged record included).
 - Compute every expected output step by step from "spec".
 Coverage to kill off-by-one/operator/swap mutants:
 - General, distinct, non-zero inputs (including list-record fields); vary EVERY numeric field across >=3 distinct

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -50,6 +51,13 @@ _OVERFLOW_CODE = re.compile(r"(OVERFLOW|UNDERFLOW|RANGE|BOUNDS?|LIMIT|TOO_LARGE|
 _OVERFLOW_SPEC = re.compile(
     r"(?i)\b(overflow|underflow|out[- ]of[- ]range|wire[- ]range|safe[- ]int|9007199254740991|2\^53|"
     r"exceeds?\s+(?:the\s+)?(?:wire|safe|max|integer|range|limit|bound))")
+
+
+# A request that says its units build on one another. Kahn waves come only from "callees" edges.
+_STAGED = re.compile(r"(?i)\beach\s+stage\s+depends\s+on\b|\bmulti[- ]?wave\b|\b(?:two|three|four|five|[2-9])[- ]wave\b"
+                     r"|\bdependency[- ]chain\b")
+_WAVES_NAMED = re.compile(r"(?i)\b(two|three|four|five|[2-9])[- ]wave\b")
+_COUNTS = {"two": 2, "three": 3, "four": 4, "five": 5}
 
 
 @dataclass(frozen=True)
@@ -124,6 +132,43 @@ def find_cycle(edges: dict[str, tuple[str, ...]]) -> list[str]:
         if name not in index:
             visit(name)
     return cyclic
+
+
+def wave_count(design: BuildSpec) -> int:
+    """How many Kahn waves the "callees" edges make: 1 when no unit calls another, 0 with no units or a cycle."""
+    edges = {u.name: u.callees for u in design.units}
+    if find_cycle(edges):
+        return 0
+    depth: dict[str, int] = {}
+
+    def of(name: str) -> int:
+        if name not in depth:
+            depth[name] = 1 + max((of(callee) for callee in edges[name] if callee in edges), default=0)
+        return depth[name]
+
+    return max(map(of, edges), default=0)
+
+
+def topology_mismatch(design: BuildSpec, request: str) -> str:
+    """What to send back when the request asks for dependent stages and no unit calls another, or ""."""
+    if design.mode != "GREENFIELD" or len(design.units) < 2 or not _STAGED.search(request) or wave_count(design) != 1:
+        return ""
+    return ("TOPOLOGY_MISMATCH: The request asks for dependent stages / a multi-wave DAG, but all units have empty "
+            "callees (Kahn waves = 1). Wire callees edges between dependent stages so Kahn scheduling forms the "
+            "requested waves: each stage calls the one before it, says so in its spec, and declares every error "
+            "that call can return.")
+
+
+def topology_note(design: BuildSpec, request: str) -> str:
+    """What the approver is told when the design has fewer waves than the request asks for, or ""."""
+    if design.mode != "GREENFIELD" or len(design.units) < 2 or not _STAGED.search(request):
+        return ""
+    waves = wave_count(design)
+    named = max((_COUNTS.get(n.lower()) or int(n) for n in _WAVES_NAMED.findall(request)), default=2)
+    if not 0 < waves < named:
+        return ""
+    return (f"The request asks for dependent stages{f' in {named} waves' if named > 2 else ''}, but this design has "
+            f"Kahn waves = {waves}. Check each unit's callees before approving.")
 
 
 def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> None:
@@ -726,8 +771,20 @@ def with_plain_names(design: BuildSpec) -> tuple[BuildSpec, dict[str, str]]:
     return BuildSpec.model_validate(data), {new: old for old, new in {**fields, **types, **units}.items()}
 
 
+def _oversized(used: int, limit: int, shares: list[tuple[str, int]]) -> str:
+    """The excess and where it sits, so that one redraft can remove enough of it."""
+    over = used - limit
+    trim = math.ceil((over + max(128, over // 4)) / 50) * 50  # past the limit, not onto it
+    units = [f"{name} (~{tokens} tok)" for name, tokens in shares if name != "types"][:3]
+    types = next((f"; types ~{tokens} tok" for name, tokens in shares if name == "types"), "")
+    where = f", from the longest specs and types: {', '.join(units)}{types}" if units else ""
+    return (f"the locked contract needs about {used} Block A tokens (limit {limit}, over by {over}); trim at least "
+            f"~{trim} tokens in this one redraft{where}. Cut each spec to its rules and numbers, or split the request "
+            "into smaller builds")
+
+
 def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafted: bool = False,
-          block_a_check: Callable[[BuildSpec, dict[str, str]], tuple[int, int]] | None = None,
+          block_a_check: Callable[[BuildSpec, dict[str, str]], tuple[int, int, list[tuple[str, int]]]] | None = None,
           settled: frozenset[str] = frozenset()) -> AuditOutcome:
     """`coverage=False` leaves out the boundary rubric: it judges a pack before it is locked, and a design that
     is already locked is re-audited by the builder on the terms it was approved on.
@@ -780,12 +837,9 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
     if block_a_check is not None and design.units and not outcome.contradictions:
         uids = {u.name: unit_uid(u.name, u.language, u.signature) for u in design.units}
-        used_tokens, limit_tokens = block_a_check(design, uids)
+        used_tokens, limit_tokens, shares = block_a_check(design, uids)
         if used_tokens > limit_tokens:
-            outcome.fail(
-                1, "CONTRACT_TOO_LARGE_FOR_BLOCK_A",
-                f"the locked contract needs about {used_tokens} Block A tokens (limit {limit_tokens}); "
-                "compact verbose unit specs or split the request into smaller builds")
+            outcome.fail(1, "CONTRACT_TOO_LARGE_FOR_BLOCK_A", _oversized(used_tokens, limit_tokens, shares))
 
     if workspace is not None or (not greenfield and design.units and not cycle):
         _precondition_contradictions(design, workspace, request, drafted, outcome)
@@ -817,4 +871,4 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
 
 __all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "evaluated_terms", "find_cycle",
-           "unit_needs", "unit_uid"]
+           "topology_mismatch", "topology_note", "unit_needs", "unit_uid", "wave_count"]
