@@ -1482,9 +1482,16 @@ class PlannerService:
         provider.about = str(how.pop("tag", "") or how.get("about") or sections.get("UNITS") or "")[:160]
         prefix = self._prefix(payload)
         head, task = self._parts(mode, sections)
-        # The documents have pools of their own; what a call asks is bounded here.
-        if estimate_tokens(PLANNER_PROTOCOL + head + task) > context.INPUT_CAP_TOKENS:
-            raise PreflightError("the request and its context exceed the planner input cap; narrow the request")
+        cap = context.planner_input_cap()
+        sys_tok = estimate_tokens(PLANNER_PROTOCOL)
+        vault_tok = estimate_tokens(prefix) if prefix else 0
+        contract_tok = estimate_tokens(head + task)
+        if sys_tok + vault_tok + contract_tok > cap:
+            raise PreflightError(
+                "the request and its context exceed the planner input cap "
+                f"(system ~{sys_tok} tok, vault/files ~{vault_tok} tok, contract/cases ~{contract_tok} tok, "
+                f"cap {cap} tok); narrow the request or mute Context Vault entries"
+            )
         role = _ROLE_OF_MODE.get(mode, "planner")
         if mode == "REVIEW":
             how.setdefault("effort", "low")
@@ -1615,6 +1622,32 @@ class PlannerService:
         # A design the earlier stages refuse never reaches the case checks, so their silence would prove nothing.
         return not any(f.stage == 1 or (f.stage == 4 and f.message.startswith(labels)) for f in findings)
 
+    @staticmethod
+    def _scope_case_notes(notes: str, batch: list[str], all_units: set[str], *, has_targets: bool) -> str:
+        """Keep only findings relevant to `batch` on single-unit delta calls, avoiding duplicate BOUNDARY_GAP prose."""
+        if not notes:
+            return ""
+        wanted = set(batch)
+        others = all_units - wanted
+        kept: list[str] = []
+        for line in notes.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if has_targets and stripped.startswith("BOUNDARY_GAP:"):
+                continue
+            mentions_wanted = any(
+                re.search(rf"(?:unit\s+{re.escape(n)}\b|\b{re.escape(n)}[:/])", stripped)
+                for n in wanted
+            )
+            mentions_other = any(
+                re.search(rf"(?:unit\s+{re.escape(n)}\b|\b{re.escape(n)}[:/])", stripped)
+                for n in others
+            )
+            if mentions_wanted or not mentions_other:
+                kept.append(stripped)
+        return "\n".join(kept)
+
     def _case_job(self, payload: dict[str, Any], design: BuildSpec, batch: list[str], notes: str,
                   existing: list[dict[str, Any]], *, delta: bool, think: bool, failing: str = "",
                   held: str | None = None) -> tuple[str, dict[str, str], dict[str, Any]]:
@@ -1622,6 +1655,10 @@ class PlannerService:
             return self._enough(payload, design, existing, batch, found)
 
         targets = "\n".join(t for t in (_targets(design, n, existing) for n in batch) if t) if delta else ""
+        scoped_notes = (
+            self._scope_case_notes(notes, batch, {u.name for u in design.units}, has_targets=bool(targets))
+            if delta else notes
+        )
         roomy = think or not delta
         # Thought comes out of the same ceiling as the reply, and two cases or more need room for both.
         if failing:
@@ -1635,7 +1672,7 @@ class PlannerService:
             "REQUEST": payload["request"], **self._on_contract(design),
             "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing, batch) if held is None else held,
             "FAILING CASES": failing, "COVERAGE TARGETS": targets,
-            "PROBLEMS WITH THE PREVIOUS CASES": notes, "DELTA": _DELTA if delta else "",
+            "PROBLEMS WITH THE PREVIOUS CASES": scoped_notes, "DELTA": _DELTA if delta else "",
         }, {"max_tokens": ceiling, "about": ", ".join(batch),
             # A recompute is one try: a reply cut off in thought sends the contract back, not the same call again.
             "single": len(batch) == 1 and not failing, "salvage": _Salvage(batch, enough), "reasoning": think})
@@ -1836,7 +1873,7 @@ class PlannerService:
         asked = ("MODE: REPAIR\nThe document below does not fit its schema: " + problem[:400] + "\nReply with the "
                  "same JSON object, changing only what that needs. Keep every unit, name, number and sentence.\n\n"
                  "## DOCUMENT\n" + json.dumps(reply))
-        if estimate_tokens(asked) > context.INPUT_CAP_TOKENS:
+        if estimate_tokens(asked) > context.planner_input_cap():
             return None
         try:
             fixed = self._provider(payload).call_json("planner_repair", _SHAPE_SYSTEM, asked,
@@ -2053,6 +2090,10 @@ class PlannerService:
                 stated, audited = self._state_constants(payload, mode, design, outcome, stuck)
                 if audited.passed:
                     return stated, audited
+                if stated is not design:
+                    design, outcome = stated, audited
+                    now = constant_gaps([(f.code, f.message) for f in outcome.findings])
+                    constants = now
             still = unraised_errors([(f.code, f.message) for f in outcome.findings])
             persisting, unraised = still & unraised, still
             wrong = _wrong_cases(design, outcome, cases) if mode == "GREENFIELD" else {}
@@ -2274,22 +2315,28 @@ class PlannerService:
         is asked once about a gap of one spec, unless `again`."""
         findings = [(f.code, f.message) for f in outcome.findings]
         gaps = constant_gaps(findings)
-        if not only_constant_gaps(findings) or not gaps <= tried | self._reported_constants(payload):
+        reported = gaps & self._reported_constants(payload)
+        if only_constant_gaps(findings) and gaps <= tried | reported:
+            target_gaps = gaps
+        elif reported:
+            target_gaps = reported
+        else:
             return design, outcome
         specs = {u.name: u.spec for u in design.units}
         asked = payload.get("constant_asked", [])
-        if not again and all([*gap, specs.get(gap[0], "")] in asked for gap in gaps):
+        pending = {g for g in target_gaps if again or [*g, specs.get(g[0], "")] not in asked}
+        if not pending:
             return design, outcome
-        payload["constant_asked"] = [*asked, *([*gap, specs.get(gap[0], "")] for gap in sorted(gaps))]
+        payload["constant_asked"] = [*asked, *([*gap, specs.get(gap[0], "")] for gap in sorted(pending))]
         request = payload["request"]
         if self.notify:
             self.notify(payload["session_id"], "Asking whether an output that no case could vary has only one value.")
         try:
-            reply = self._contract_call(payload, mode, self._contract_json(design), constant_request(gaps)[:1500])
+            reply = self._contract_call(payload, mode, self._contract_json(design), constant_request(pending)[:1500])
             redrawn = design_from_reply(reply, mode, request[:80])
         except (ProviderError, BudgetExhausted, PreflightError):
             return design, outcome  # the card shows the gap, and offers to confirm it
-        stated = with_constants_stated(design, redrawn, gaps)
+        stated = with_constants_stated(design, redrawn, pending)
         return (design, outcome) if stated is design else (stated, self._audit(payload, stated, drafted=True))
 
     def _confirm_contradiction(self, payload: dict[str, Any], design: BuildSpec,
@@ -2722,7 +2769,9 @@ class PlannerService:
 
     def _review_chunks(self, payload: dict[str, Any], design: BuildSpec, names: list[str], cases: list[dict],
                        impossible: dict[str, Any]) -> list[tuple[list[str], list[dict]]]:
-        """Group review questions into chunks of <= _REVIEW_BATCH_CASES that each fit inside INPUT_CAP_TOKENS."""
+        """Group review questions into chunks of <= _REVIEW_BATCH_CASES that each fit inside planner_input_cap."""
+        cap = context.planner_input_cap()
+        prefix = self._prefix(payload)
         chunks: list[tuple[list[str], list[dict]]] = []
         cur_units: list[str] = []
         cur_qs: list[dict] = []
@@ -2733,8 +2782,8 @@ class PlannerService:
                 _, trial_sections = self._review_job(
                     payload, design, trial_units, trial_qs, list_parts=not chunks)
                 fits_count = len(trial_qs) <= _REVIEW_BATCH_CASES
-                fits_tokens = estimate_tokens(PLANNER_PROTOCOL + self._asked("REVIEW", trial_sections)) \
-                    <= context.INPUT_CAP_TOKENS
+                fits_tokens = estimate_tokens(PLANNER_PROTOCOL + prefix + self._asked("REVIEW", trial_sections)) \
+                    <= cap
                 if cur_qs and not (fits_count and fits_tokens):
                     chunks.append((cur_units, cur_qs))
                     cur_units, cur_qs = [name], [question]
@@ -2761,7 +2810,7 @@ class PlannerService:
         if earlier is not None:
             sections = {**earlier, "READ AGAIN": canonical_jcs(questions)}
             asked = PLANNER_PROTOCOL + self._prefix(payload) + self._asked("REVIEW", sections)
-            if estimate_tokens(asked) <= context.INPUT_CAP_TOKENS:
+            if estimate_tokens(asked) <= context.planner_input_cap():
                 return "REVIEW", sections
         return self._review_job(payload, design, units, questions, list_parts=False)
 
@@ -3047,7 +3096,7 @@ class PlannerService:
         return {"llm_units": llm, "deterministic_units": len(design.units) - llm,
                 "builder_model": builder, "expected_usd": cost(builder, 2 * llm, 4000, 500),
                 "worst_case_usd": cost(builder, 8 * llm, TOTAL_MAX, 4096), "planner_model": planner,
-                "planner_call_worst_case_usd": cost(planner, 1, context.INPUT_CAP_TOKENS, ceiling),
+                "planner_call_worst_case_usd": cost(planner, 1, context.planner_input_cap(), ceiling),
                 "planner_daily_allowance_usd": self.daily_cap_usd}
 
     def _delta_projection(self, design: BuildSpec, lineage: ExtensionLineage, whole: dict[str, Any]

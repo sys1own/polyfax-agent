@@ -135,9 +135,19 @@ def _satisfiable(declarations: str, script: str) -> bool:
     return reply.get("status") != "unsat"
 
 
+def _input_chain(node: ast.AST) -> list[str] | None:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name) and cur.id == "input" and len(parts) >= 2:
+        return list(reversed(parts))
+    return None
+
+
 class _Lengths(ast.NodeTransformer):
-    """len(x) as a number of its own. The solver cannot read a collection, but it can know that a length is never
-    negative."""
+    """Lift len(x) and nested input.a.b paths into single-level input attributes that predicates.to_smt2 accepts."""
 
     def __init__(self):
         self.symbols: set[str] = set()
@@ -150,9 +160,15 @@ class _Lengths(ast.NodeTransformer):
         self.symbols.add(f"input_{name}")
         return ast.Attribute(value=ast.Name(id="input", ctx=ast.Load()), attr=name, ctx=ast.Load())
 
+    def visit_Attribute(self, node: ast.Attribute) -> ast.AST:
+        chain = _input_chain(node)
+        if chain is not None:
+            return ast.Attribute(value=ast.Name(id="input", ctx=ast.Load()), attr="__".join(chain), ctx=ast.Load())
+        return self.generic_visit(node)
+
 
 def _lowered(text: str) -> tuple[str, set[str], set[str]]:
-    """to_smt2 over `text` with its lengths lifted out: the term, its symbols, and those that are lengths."""
+    """to_smt2 over `text` with its lengths and nested input paths lifted: the term, its symbols, and length symbols."""
     lengths = _Lengths()
     try:
         tree = lengths.visit(ast.parse(text.strip(), mode="eval"))
@@ -169,7 +185,7 @@ class _Domain:
         self.terms: list[str] = []
         self.symbols: set[str] = set()
         self.lengths: set[str] = set()
-        self.floats = {f"input_{p}" for p, kind in fields.items() if kind == "float"}
+        self.floats = {f"input_{p.replace('.', '__')}" for p, kind in fields.items() if kind == "float"}
         for text in preconditions:
             try:
                 term, used, lengths = _lowered(text)
@@ -273,6 +289,69 @@ def _input_gaps(fields: dict[str, str], inputs: list[dict], domain: _Domain,
     return gaps
 
 
+def _literal_jcs(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, bool, str)):
+        return canonical_jcs(node.value)
+    if isinstance(node, ast.Name):
+        if node.id == "true":
+            return "true"
+        if node.id == "false":
+            return "false"
+        if node.id == "null":
+            return "null"
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        if isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool):
+            return canonical_jcs(-node.operand.value)
+    return None
+
+
+def _is_fixed_output(spec: Any, path: str, value_jcs: str) -> bool:
+    """Whether `spec` already constrains output `path` to the single value `value_jcs` via postcondition or prose."""
+    target = f"output.{path}"
+    for text in (*spec.postconditions, *spec.invariants):
+        try:
+            body = predicates.parse(text).body
+        except PreflightError:
+            continue
+        conjuncts = body.values if isinstance(body, ast.BoolOp) and isinstance(body.op, ast.And) else [body]
+        for node in conjuncts:
+            if isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.Eq):
+                left, right = node.left, node.comparators[0]
+                if ast.unparse(left) == target and _literal_jcs(right) == value_jcs:
+                    return True
+                if ast.unparse(right) == target and _literal_jcs(left) == value_jcs:
+                    return True
+    val_raw = value_jcs.strip('"')
+    val_pat = re.escape(val_raw)
+    names = [path]
+    if "." in path:
+        names.append(path.rsplit(".", 1)[1])
+    for name in names:
+        npat = re.escape(name)
+        if re.search(rf"\b{npat}\b[^.;\n]*\balways\b|\balways\b[^.;\n]*\b{npat}\b", spec.spec, re.I):
+            return True
+        if re.search(
+            rf"\bonly\s+(?:supported\s+|valid\s+|allowed\s+)?(?:output\.)?{npat}\s*(?:==|=|is\s+)?[\"']?{val_pat}(?!\w|\.\d)",
+            spec.spec,
+            re.I,
+        ):
+            return True
+        if re.search(
+            rf"\b(?:output\.)?{npat}\s+(?:must\s+be|is\s+(?:fixed\s+(?:to|at)|strictly|always|equal\s+to)|"
+            rf"can\s+only\s+be|may\s+only\s+be|supports\s+only)\s+[\"']?{val_pat}(?!\w|\.\d)",
+            spec.spec,
+            re.I,
+        ):
+            return True
+        if re.search(
+            rf"(?<!\w)[\"']?{val_pat}(?!\w|\.\d)\s+is\s+the\s+only\s+(?:supported\s+|valid\s+|allowed\s+)?{npat}\b",
+            spec.spec,
+            re.I,
+        ):
+            return True
+    return False
+
+
 def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], cases: list[dict]) -> list[str]:
     raised = {c["expect"].get("err") for c in cases}
     gaps = [f"a case that expects the error {code}" for code in errors if code not in raised]
@@ -283,10 +362,11 @@ def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], ca
         if not (kind in ("int", "float", "bool") or kind.startswith("enum:")):
             continue
         values = {canonical_jcs(_lookup(a, path)) for a in answers}
-        constant = re.search(rf"\b{re.escape(path)}\b[^.]*\balways\b|\balways\b[^.]*\b{re.escape(path)}\b", spec.spec)
-        if len(values) == 1 and not constant:
-            gaps.append(f"a case where the output {path} is not {next(iter(values))} (if it can only be that, the "
-                        f"spec must say {path} is always {next(iter(values))})")
+        if len(values) == 1:
+            only_val = next(iter(values))
+            if not _is_fixed_output(spec, path, only_val):
+                gaps.append(f"a case where the output {path} is not {only_val} (if it can only be that, the "
+                            f"spec must say {path} is always {only_val})")
     return gaps
 
 

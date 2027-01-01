@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import tempfile
 from dataclasses import dataclass
@@ -24,13 +25,26 @@ from polyfax_agent.storage.sealing import Tag, seal_bytes
 from polyfax_agent.verify_core import leak_scanner
 
 POOL_TOKENS = 6800
-INPUT_CAP_TOKENS = 16000
+INPUT_CAP_TOKENS = 48_000
 # Vaulted repository maps and attached projects share one bounded Plane 1 pool, never entering Plane 2.
 VAULT_POOL_TOKENS = 24_000
 ATTACHED_PROJECT_MAX_TOKENS = 1500
 ATTACHED_PROJECTS_POOL_TOKENS = 6000
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_REPO_FILES = 400
+
+
+def planner_input_cap() -> int:
+    """Maximum estimated input tokens for a single Planner call (overridable via POLYFAX_PLANNER_INPUT_CAP_TOKENS)."""
+    raw = os.environ.get("POLYFAX_PLANNER_INPUT_CAP_TOKENS", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except ValueError:
+            pass
+    return INPUT_CAP_TOKENS
 _SPEC_CAP, _CODE_CAP = 2400, 1400
 _UNIT = 25  # knapsack weight granularity in tokens
 _CODE = {".rs", ".py", ".ts", ".tsx", ".js", ".mjs", ".go", ".cpp", ".cc", ".hpp", ".h", ".c"}
