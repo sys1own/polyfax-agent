@@ -58,6 +58,11 @@ _STAGED = re.compile(r"(?i)\beach\s+stage\s+depends\s+on\b|\bmulti[- ]?wave\b|\b
                      r"|\bdependency[- ]chain\b")
 _WAVES_NAMED = re.compile(r"(?i)\b(two|three|four|five|[2-9])[- ]wave\b")
 _COUNTS = {"two": 2, "three": 3, "four": 4, "five": 5}
+# How a spec says one unit calls another, and what may stand between the verb and the name.
+_CALLING = (r"(?i:call(?:s|ing)?(?:\s+to)?|invok(?:e|es|ing)|run(?:s|ning)?|appl(?:y|ies|ying)|delegat(?:e|es|ing)\s+to"
+            r"|pass(?:es|ing)?\s+(?:it|them|the\s+\w+)\s+to)")
+_NOT_NEGATED = r"(?<![Nn]ot )(?<![Nn]ever )(?<!n't )"
+_ARTICLES = r"(?:(?i:the|unit|function|stage|upstream|previous)\s+){0,3}"
 
 
 @dataclass(frozen=True)
@@ -134,9 +139,25 @@ def find_cycle(edges: dict[str, tuple[str, ...]]) -> list[str]:
     return cyclic
 
 
-def wave_count(design: BuildSpec) -> int:
-    """How many Kahn waves the "callees" edges make: 1 when no unit calls another, 0 with no units or a cycle."""
-    edges = {u.name: u.callees for u in design.units}
+def states_call(spec: str, callee: str) -> bool:
+    """Whether a unit's spec says it calls `callee`: `name(`, or a calling verb and then the name."""
+    name = re.escape(callee)
+    return bool(re.search(
+        rf"(?<![\w.]){name}\(|{_NOT_NEGATED}\b{_CALLING}\s+{_ARTICLES}[`'\"]?{name}\b"
+        rf"|\b{name}[`'\"]?\s+(?:is\s+)?(?i:called|invoked)\b", spec))
+
+
+def uncalled(design: BuildSpec) -> list[tuple[str, str]]:
+    """The "callees" entries the unit's spec never calls. An emitter's calls are generated, so they are all real."""
+    return [(u.name, callee) for u in design.units if not u.emitter_kind
+            for callee in u.callees if not states_call(u.spec, callee)]
+
+
+def wave_count(design: BuildSpec, *, called_only: bool = False) -> int:
+    """How many Kahn waves the "callees" edges make: 1 when no unit calls another, 0 with no units or a cycle.
+    `called_only` counts only the entries a spec calls."""
+    unmade = set(uncalled(design)) if called_only else set()
+    edges = {u.name: [c for c in u.callees if (u.name, c) not in unmade] for u in design.units}
     if find_cycle(edges):
         return 0
     depth: dict[str, int] = {}
@@ -149,26 +170,46 @@ def wave_count(design: BuildSpec) -> int:
     return max(map(of, edges), default=0)
 
 
+def _staged(design: BuildSpec, request: str) -> bool:
+    return design.mode == "GREENFIELD" and len(design.units) >= 2 and bool(_STAGED.search(request))
+
+
+def _listed(edges: list[tuple[str, str]]) -> str:
+    return ", ".join(f"{unit} -> {callee}" for unit, callee in edges[:8])
+
+
 def topology_mismatch(design: BuildSpec, request: str) -> str:
-    """What to send back when the request asks for dependent stages and no unit calls another, or ""."""
-    if design.mode != "GREENFIELD" or len(design.units) < 2 or not _STAGED.search(request) or wave_count(design) != 1:
+    """What to send back when the request asks for dependent stages and a "callees" entry is never called, or no unit
+    calls another; else ""."""
+    if not _staged(design, request):
+        return ""
+    if unmade := uncalled(design):
+        return ("TOPOLOGY_MISMATCH: The request asks for dependent stages, but these \"callees\" entries name a unit "
+                f"the spec never calls: {_listed(unmade)}. A stage that depends on another calls it: write "
+                "\"call <name>\" in its spec, give it an input it can build that call from, and declare every error "
+                "the call can return. Remove an entry the unit has no use for.")
+    if wave_count(design) != 1:
         return ""
     return ("TOPOLOGY_MISMATCH: The request asks for dependent stages / a multi-wave DAG, but all units have empty "
             "callees (Kahn waves = 1). Wire callees edges between dependent stages so Kahn scheduling forms the "
-            "requested waves: each stage calls the one before it, says so in its spec, and declares every error "
-            "that call can return.")
+            "requested waves: each stage calls the one before it, says \"call <name>\" in its spec, and declares "
+            "every error that call can return.")
 
 
 def topology_note(design: BuildSpec, request: str) -> str:
-    """What the approver is told when the design has fewer waves than the request asks for, or ""."""
-    if design.mode != "GREENFIELD" or len(design.units) < 2 or not _STAGED.search(request):
+    """What the approver is told when stages are only listed, not called, or make fewer waves than asked for."""
+    if not _staged(design, request):
         return ""
-    waves = wave_count(design)
+    waves = wave_count(design, called_only=True)
     named = max((_COUNTS.get(n.lower()) or int(n) for n in _WAVES_NAMED.findall(request)), default=2)
+    asked = f"The request asks for dependent stages{f' in {named} waves' if named > 2 else ''}"
+    if unmade := uncalled(design):
+        return (f"{asked}, but these \"callees\" entries are never called in the spec, so they only order the build: "
+                f"{_listed(unmade)}. Counting only the calls the specs state, Kahn waves = {waves}. Check before "
+                "approving.")
     if not 0 < waves < named:
         return ""
-    return (f"The request asks for dependent stages{f' in {named} waves' if named > 2 else ''}, but this design has "
-            f"Kahn waves = {waves}. Check each unit's callees before approving.")
+    return f"{asked}, but this design has Kahn waves = {waves}. Check each unit's callees before approving."
 
 
 def _contradictions(design: BuildSpec, request: str, outcome: AuditOutcome) -> None:
@@ -871,4 +912,5 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
 
 __all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "evaluated_terms", "find_cycle",
-           "topology_mismatch", "topology_note", "unit_needs", "unit_uid", "wave_count"]
+           "states_call", "topology_mismatch", "topology_note", "uncalled", "unit_needs", "unit_uid",
+           "wave_count"]
