@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 from typing import Any
 
+from polyfax_agent.emitters.model import drop_nulls
 from polyfax_agent.schemas.errors import PreflightError
 
 _FUNCTIONS = {"len": len, "abs": abs, "min": min, "max": max, "sum": sum, "sorted": sorted, "set": set,
@@ -20,6 +21,8 @@ _COMPARE = {ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b, ast.Lt:
             ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
             ast.Is: lambda a, b: a is b, ast.IsNot: lambda a, b: a is not b}
 _MAX_NODES = 300
+# An absent optional field and a null one are one value on the wire, and only some sides write the null.
+_BY_VALUE = (ast.Eq, ast.NotEq, ast.In, ast.NotIn)
 
 
 def parse(text: str) -> ast.Expression:
@@ -79,12 +82,14 @@ def _evaluate(node: ast.AST, env: dict[str, Any], check_only: bool = False) -> A
         left, right = recur(node.left), recur(node.right)
         return None if check_only else _BINARY[type(node.op)](left, right)
     if isinstance(node, ast.Compare) and all(type(o) in _COMPARE for o in node.ops):
-        left = recur(node.left)
+        previous, left = node.left, _operand(node.left, node.comparators[0], env, check_only)
         for op, comparator in zip(node.ops, node.comparators, strict=True):
-            right = recur(comparator)
-            if not check_only and not _COMPARE[type(op)](left, right):
-                return False
-            left = right
+            right = _operand(comparator, previous, env, check_only)
+            if not check_only:
+                sides = (drop_nulls(left), drop_nulls(right)) if type(op) in _BY_VALUE else (left, right)
+                if not _COMPARE[type(op)](*sides):
+                    return False
+            previous, left = comparator, right
         return True
     if isinstance(node, ast.IfExp):
         test = recur(node.test)
@@ -99,6 +104,21 @@ def _evaluate(node: ast.AST, env: dict[str, Any], check_only: bool = False) -> A
         args = [recur(a) for a in node.args]
         return None if check_only else _FUNCTIONS[node.func.id](*args)
     raise PreflightError(f"predicate construct not allowed: {type(node).__name__}")
+
+
+def _is_null(node: ast.AST) -> bool:
+    return (isinstance(node, ast.Constant) and node.value is None) or (isinstance(node, ast.Name) and node.id == "null")
+
+
+def _operand(node: ast.AST, other: ast.AST, env: dict[str, Any], check_only: bool) -> Any:
+    """One side of a comparison. A field read as `record["name"]` and compared with null is null when the record
+    leaves it out, as `record.name` is."""
+    if not check_only and _is_null(other) and isinstance(node, ast.Subscript) \
+            and isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+        base = _evaluate(node.value, env)
+        if isinstance(base, dict):
+            return base.get(node.slice.value)
+    return _evaluate(node, env, check_only)
 
 
 def _comprehension(function: str, node: ast.GeneratorExp | ast.ListComp, env: dict[str, Any],

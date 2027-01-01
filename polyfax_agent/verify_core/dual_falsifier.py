@@ -73,7 +73,7 @@ def boundary_probes(schema: dict[str, Any], seeds_inputs: list[Any], constants: 
             return [{**value, k: v} for k, item in value.items() for v in variants(item)]
         return []
 
-    for seed in seeds_inputs[:8]:
+    for seed in map(drop_nulls, seeds_inputs[:8]):
         probes += [seed, *variants(seed)]
     return [p for p in probes if not violations(p, schema)][:600]
 
@@ -103,9 +103,11 @@ def _witness(unit: Unit, source: str, value: Any, reply: dict[str, Any], violate
 
 
 def admitted(ws: Workspace, unit: Unit, inputs: list[Any], preconditions: tuple[str, ...] = ()) -> list[Any]:
-    """The inputs a host check can use: valid for the input type and allowed by the preconditions."""
+    """The inputs a host check can use: valid for the input type and allowed by the preconditions, each in its wire
+    form, where an absent optional field is left out and never written as null."""
     schema = ws.schema(unit.in_type)
-    return [v for v in inputs if not violations(v, schema) and all(predicates.evaluate(p, v) for p in preconditions)]
+    return [v for v in map(drop_nulls, inputs)
+            if not violations(v, schema) and all(predicates.evaluate(p, v) for p in preconditions)]
 
 
 def replay(ws: Workspace, unit: Unit, inputs: list[Any], execute: Execute, source: str,

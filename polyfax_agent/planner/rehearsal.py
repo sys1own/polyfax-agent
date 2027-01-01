@@ -29,7 +29,7 @@ from polyfax_agent.consistency.blueprint_builder import oracle_cases, workspace_
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
 from polyfax_agent.control.deepseek_provider import Provider
 from polyfax_agent.control.inner_wave_loop import Synthesizer
-from polyfax_agent.emitters.model import Unit, Workspace, parse_signature, violations
+from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, parse_signature, violations
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
 from polyfax_agent.overlay.wave_harness import case_passes, describe
 from polyfax_agent.overlay.workspace import (
@@ -102,7 +102,7 @@ def probe_inputs(schema: dict[str, Any], seeds: list[Any], body: str, preconditi
                  count: int = NEAR_INPUTS) -> list[Any]:
     """Inputs the schema and the preconditions admit, most of them a few changes away from a locked case."""
     rng = random.Random(4177)
-    seeds = [s for s in seeds if len(json.dumps(s)) <= MAX_SEED_CHARS]
+    seeds = [drop_nulls(s) for s in seeds if len(json.dumps(s)) <= MAX_SEED_CHARS]  # a case may write a null out
     constants = sorted({int(n) for n in re.findall(r"(?<![\w.])\d{1,12}(?![\w.])", body)})
     pool = sorted({-2, -1, 0, 1, 2, 3} | {n + d for n in [*constants, *(n for s in seeds for n in _numbers(s))]
                                           if abs(n) <= 2**53 - 2 for d in (-1, 0, 1)})
