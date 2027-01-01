@@ -195,7 +195,7 @@ case is written, and one that breaks a rule below is sent back:
 | operators  == != < <= > >=, and, or, not, in, not in, + - * / // %, a if c else b                     |
 | functions  len, abs, min, max, sum, sorted, set, all, any, implies(a, b), and nothing else            |
 | loops      all(cond for x in xs), any(..), sum(x.f for x in xs): one "for", one variable              |
-| never      methods (no .append, .count(x), .startswith), slices such as xs[:-1], range, enumerate, zip |
+| never      methods (.append, .count(x), .startswith), slices (xs[:-1]), range, enumerate, zip, ord   |
 +------------------------------------------------------------------------------------------------------+
 Add a predicate only when it follows from the request.
 A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every

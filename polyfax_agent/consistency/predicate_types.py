@@ -41,7 +41,7 @@ def _length_hint(source: str, name: str) -> str:
 
 
 class _Checker:
-    def __init__(self, workspace: Workspace):
+    def __init__(self, workspace: Workspace | None):  # None: no types are known, only the language is judged
         self.workspace = workspace
         self.found: list[str] = []
 
@@ -225,6 +225,27 @@ def problems(text: str, workspace: Workspace, in_type: str, out_type: str | None
     except RecursionError:
         return ["the predicate is nested too deeply"]
     return checker.found
+
+
+def cannot_run(text: str) -> str:
+    """Why the evaluator cannot run `text`, for a predicate written as code over input or output, such as one that
+    calls ord() or range(). "" for one it can run, and for a sentence, which no redraft would make checkable by
+    being asked again."""
+    written = without_length_methods(text).strip()
+    try:
+        tree = ast.parse(written, mode="eval")
+        over_data = any(isinstance(n, ast.Name) and n.id in ("input", "output") for n in ast.walk(tree)) \
+            and any(isinstance(n, (ast.Attribute, ast.Subscript)) for n in ast.walk(tree))
+        if not over_data:
+            return ""
+        predicates.parse(written)
+    except PreflightError as exc:
+        checker = _Checker(None)
+        checker.infer(tree.body, {"input": None, "output": None})
+        return "; ".join(checker.found[:3]) or str(exc)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return ""
+    return ""
 
 
 class _LengthMethods(ast.NodeTransformer):

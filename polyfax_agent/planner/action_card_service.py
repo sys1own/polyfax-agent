@@ -44,7 +44,7 @@ from polyfax_agent.consistency.extension_merger import (
     settled_units,
     summarize,
 )
-from polyfax_agent.consistency.predicate_types import without_length_methods
+from polyfax_agent.consistency.predicate_types import cannot_run, without_length_methods
 from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_token_count
 from polyfax_agent.control.deepseek_provider import (
     CASES_REASONING_TOKENS,
@@ -246,6 +246,64 @@ def _guarded(text: str) -> str:
     return ast.unparse(tree) if rewrite.changed else text
 
 
+_UNENFORCED = "Not machine-checkable, so not enforced for "
+_REWRITE_REQUEST = ("Rewrite each within the predicate grammar. Where a rule cannot be written that way, repeat the "
+                    "predicate unchanged: it is then listed for the approver as not enforced. Do not delete a rule, "
+                    "and change nothing else for this.")
+
+
+@dataclass(frozen=True)
+class Unrunnable:
+    """A predicate of a reply that is code the evaluator cannot run."""
+    unit: str
+    text: str
+    why: str
+    note: str  # the line that lists it on the card if it stays as it is
+
+
+def _unrunnable(units: Any, types: Any) -> list[Unrunnable]:
+    found: list[Unrunnable] = []
+    for raw in units if isinstance(units, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name"))
+        for key in ("preconditions", "postconditions", "invariants"):
+            success = _output_fields(types, raw.get("signature")) if key == "postconditions" else None
+            for text in raw.get(key) if isinstance(raw.get(key), list) else []:
+                kept, notes = checkable(name, [text], success)
+                if not kept and notes and notes[0]["category"] == "ENV_CONTRACT" and (why := cannot_run(str(text))):
+                    found.append(Unrunnable(name, str(text), why, notes[0]["statement"]))
+    return found
+
+
+def _rewrite_lines(slips: list[Unrunnable]) -> list[str]:
+    return [f"INVALID_PREDICATE_SYNTAX: unit {s.unit}: {s.text[:240]!r} cannot be run. {s.why}" for s in slips]
+
+
+def _predicate_counts(units: Any, assumptions: Any) -> dict[str, int]:
+    """{unit: how many rules it states as predicates, whether they are run or only listed}."""
+    return {u.name: len(u.preconditions) + len(u.postconditions) + len(u.invariants)
+            + sum(a.statement.startswith(f"{_UNENFORCED}{u.name}: ") for a in assumptions) for u in units}
+
+
+def _lost(slips: list[Unrunnable], before: dict[str, int], units: Any, assumptions: Any) -> list[str]:
+    """The notes to keep because a redraft dropped a rule it was asked to rewrite. It is still not enforced, and
+    the approver still has to be told."""
+    after = _predicate_counts(units, assumptions)
+    listed = {a.statement for a in assumptions}
+    lost: list[str] = []
+    for name, count in before.items():
+        missing = [s.note for s in slips if s.unit == name and s.note not in listed]
+        lost += missing[:max(count - after.get(name, 0), 0)]
+    return lost
+
+
+def _with_notes(design: BuildSpec, statements: list[str]) -> BuildSpec:
+    listed = {a.statement for a in design.assumptions}
+    added = tuple(AssumptionDesign(category="ENV_CONTRACT", statement=s) for s in statements if s not in listed)
+    return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
+
+
 def checkable(name: str, texts: Any, success: frozenset[str] | None = None
               ) -> tuple[list[str], list[dict[str, str]]]:
     """Split planner predicates into ones the host can evaluate and notes about the rest.
@@ -272,7 +330,7 @@ def checkable(name: str, texts: Any, success: frozenset[str] | None = None
             kept.append(_guarded(without_length_methods(str(text))))
         except PreflightError:
             notes.append({"category": "ENV_CONTRACT", "value_jcs": "null", "provenance": "PLANNER_INFERRED_APPROVED",
-                          "statement": f"Not machine-checkable, so not enforced for {name}: {str(text)[:200]}"})
+                          "statement": f"{_UNENFORCED}{name}: {str(text)[:200]}"})
     return kept, notes
 
 
@@ -1229,14 +1287,26 @@ class PlannerService:
             previous = canonical_jcs(payload["delta"])
         round_number, limit = 0, MAX_DRAFT_ROUNDS
         escalated: set[tuple[str, str]] = set()
+        rewrite: list[Unrunnable] = []
+        held_rules: dict[str, int] = {}
+        rewriting = False
+        unwritten: list[str] = []
         while round_number < limit:
             round_number += 1
             last = round_number == limit
+            slips: list[Unrunnable] = []
             if merged is None or contract_notes:
-                reply = self._call(payload, "EXTEND_CONTRACT", {
-                    "HOST LANGUAGES": host_languages(), "REQUEST": request,
-                    "CERTIFIED DESIGN": self._contract_json(base), "PREVIOUS DRAFT": previous,
-                    "PROBLEMS TO FIX": contract_notes})
+                try:
+                    reply = self._call(payload, "EXTEND_CONTRACT", {
+                        "HOST LANGUAGES": host_languages(), "REQUEST": request,
+                        "CERTIFIED DESIGN": self._contract_json(base), "PREVIOUS DRAFT": previous,
+                        "PROBLEMS TO FIX": contract_notes})
+                except (ProviderError, BudgetExhausted) as exc:
+                    if not rewriting:
+                        raise
+                    self._say(payload, f"The predicates could not be rewritten: {exc}")
+                    rewriting, contract_notes, round_number = False, "", round_number - 1
+                    continue
                 previous = json.dumps(reply, ensure_ascii=False)[:12000]
                 try:
                     delta = delta_from_reply(reply, base)
@@ -1248,6 +1318,14 @@ class PlannerService:
                     if last and merged is None:
                         raise
                     continue
+                changed_units = (*delta.add_units, *delta.modify_units)
+                if rewriting:
+                    rewriting = False
+                    unwritten = _lost(rewrite, held_rules, changed_units, delta.assumptions)
+                elif not rewrite:
+                    written = [u for key in ("add_units", "modify_units") if isinstance(reply.get(key), list)
+                               for u in reply[key]]
+                    slips = _unrunnable(written, proposed.types)
                 drawn = _still_apply(merged, proposed, drawn)
                 merged = proposed
                 payload["delta"] = delta.model_dump(mode="json")
@@ -1266,6 +1344,14 @@ class PlannerService:
             if early.infeasible:
                 return merged, early
             broken, _ = self._before_cases(merged, request, early, include_parts=False, scope=scope)
+            if slips:
+                rewrite, rewriting = slips, True
+                held_rules = _predicate_counts(changed_units, delta.assumptions)
+                round_number -= 1
+                contract_notes = "\n".join(t for t in (*_rewrite_lines(slips), _REWRITE_REQUEST, broken) if t)[:4000]
+                self._say(payload, "Sending the change back before writing cases. "
+                                   f"{_findings_line(_rewrite_lines(slips))}")
+                continue
             if broken and not last:
                 contract_notes = broken[:4000]
                 self._say(payload, f"Sending the change back before writing cases. {_findings_line(broken)}")
@@ -1298,14 +1384,14 @@ class PlannerService:
                 return BuildSpec.model_validate({**contract.model_dump(mode="json"),
                                                  "cases": _corrected(payload.get("corrections", []), cases)})
 
-            design = with_removals_stated(assembled(drawn), routed)
+            design = _with_notes(with_removals_stated(assembled(drawn), routed), unwritten)
             outcome = self._audit(payload, design)
             if not outcome.passed and not outcome.infeasible:
                 pruned, notes = _prune_invalid_extra_cases(design, outcome, kept, drawn)
                 if notes:
                     drawn = pruned
                     payload["pruned_notes"] += notes
-                    design = with_removals_stated(assembled(drawn), routed)
+                    design = _with_notes(with_removals_stated(assembled(drawn), routed), unwritten)
                     outcome = self._audit(payload, design)
             if outcome.passed or outcome.infeasible:
                 break
@@ -1765,13 +1851,27 @@ class PlannerService:
         limit = MAX_DRAFT_ROUNDS
         payload["recomputed"] = []
         escalated: set[tuple[str, str]] = set()  # postconditions the contract has been sent back for
+        rewrite: list[Unrunnable] = []  # predicates the draft was sent back for, once
+        held_rules: dict[str, int] = {}
+        rewriting = False  # the call now being made is that one
+        unwritten: list[str] = []  # rules its redraft dropped
         while round_number < limit:
             round_number += 1
+            slips: list[Unrunnable] = []
             if design is None or contract_notes:
                 try:
+                    shown = design
+                    if rewriting:  # the notes on what is being rewritten would otherwise be copied into the redraft
+                        dropped = {s.note for s in rewrite}
+                        shown = design.model_copy(update={"assumptions": tuple(
+                            a for a in design.assumptions if a.statement not in dropped)})
                     reply = self._contract_call(payload, mode,
-                                                self._contract_json(design) if design else rejected, contract_notes)
+                                                self._contract_json(shown) if shown else rejected, contract_notes)
                 except (ProviderError, BudgetExhausted) as exc:
+                    if rewriting:  # the draft in hand lists them as not enforced, which is still true
+                        self._say(payload, f"The predicates could not be rewritten: {exc}")
+                        rewriting, contract_notes, round_number = False, "", round_number - 1
+                        continue
                     if design is None or round_number <= MAX_DRAFT_ROUNDS:
                         raise
                     self._say(payload, f"The contract could not be drafted again: {exc}")
@@ -1807,6 +1907,11 @@ class PlannerService:
                             not keeps_stated_terms(_wire_conflicts(*disputed), redrawn, request):
                         return disputed
                     disputed = None
+                if rewriting:
+                    rewriting = False
+                    unwritten = _lost(rewrite, held_rules, redrawn.units, redrawn.assumptions)
+                elif not rewrite:
+                    slips = _unrunnable(reply.get("units"), reply.get("types"))
                 # Cases are written against a contract: those of a unit the redraw left alone still stand.
                 cases = _still_apply(design, redrawn, cases)
                 design = redrawn
@@ -1829,14 +1934,22 @@ class PlannerService:
             # structural errors and every reserved name, unsupported JSON Schema keywords, wire mismatches and range
             # overflow, unparseable or contradictory predicates, and parts the request names that no unit provides.
             broken, unmet = self._before_cases(design, request, early, include_parts=not repaired)
-            if broken and spare:
-                round_number, spare = round_number - 1, spare - 1
+            if slips or (broken and spare):
+                # A predicate that cannot be run is sent back once, without using up a round or a free redraw.
+                if slips:
+                    rewrite, rewriting = slips, True
+                    held_rules = _predicate_counts(design.units, design.assumptions)
+                    round_number -= 1
+                else:
+                    round_number, spare = round_number - 1, spare - 1
                 if unmet:  # they go back in this same call, so no second one is made for them
                     repaired = True
                     asked |= {key.partition(":")[2] for key, _ in unmet if key.startswith("rejection:")}
                     broken = "\n".join([broken, *(message for _, message in unmet)])
-                contract_notes = broken[:4000]
-                self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
+                asked_again = [*_rewrite_lines(slips), _REWRITE_REQUEST] if slips else []
+                contract_notes = "\n".join(t for t in (*asked_again, broken) if t)[:4000]
+                why = "\n".join(t for t in (*_rewrite_lines(slips), broken) if t)
+                self._say(payload, f"Sending the design back before writing cases. {_findings_line(why)}")
                 continue
             if "INVALID_PREDICATE_SYNTAX:" in broken and round_number < limit:
                 # No case can be judged by such a predicate, so none is paid for while the contract can still change.
@@ -1887,6 +2000,7 @@ class PlannerService:
                           "authority": "SPEC_DERIVED_PRE_IMPL"}
                          for t in reply.get("test_files") or [] if isinstance(t, dict)]
             design = with_removals_stated(with_rejections_stated(design, asked), removable)
+            design = _with_notes(design, unwritten)
             design = BuildSpec.model_validate({
                 **design.model_dump(mode="json"), "test_files": tests,
                 "cases": _corrected(payload.get("corrections", []), supplied_cases + cases)})

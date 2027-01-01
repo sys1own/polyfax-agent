@@ -9,16 +9,19 @@ import json
 import re
 
 import pytest
-from support import user_text
+from support import ScriptedTransport, user_text
 from test_complete_blueprints import planner_with
+from test_extension_builds import NOTE_UNIT, Project, add_note_replies
 from test_planner_airgap import planner_replies
 
 from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
-from polyfax_agent.consistency.predicate_types import problems
+from polyfax_agent.consistency.boundaries import coverage_gaps
+from polyfax_agent.consistency.predicate_types import cannot_run, problems
 from polyfax_agent.control.deepseek_provider import Completion, _loop_detail
 from polyfax_agent.planner.action_card_service import checkable, design_from_reply
 from polyfax_agent.planner.card_checks import faulty_cases, with_rejections_stated
+from polyfax_agent.schemas.errors import ProviderError
 from polyfax_agent.verify_core.leak_scanner import scan_text
 from tests.test_card_trust import Reviewer, err, ok
 
@@ -327,3 +330,113 @@ def test_the_excerpt_of_a_looping_reply_does_not_read_as_a_network_path():
     looping = Completion("\\u007f" * 60, 10, 0, 200, "stop", 0, "repetition_cycle")
     detail = _loop_detail(looping)
     assert "u007f" in detail and scan_text(detail) == []
+
+
+# ---- rules the evaluator cannot run are sent back once ----------------------------------------------------
+
+ORD = "output.ledger.entries[-1].checksum == (sum(ord(c) for c in input.data) + len(output.ledger.entries)) % 1000000"
+RANGED = "all(output.ledger.entries[i].sequence == i + 1 for i in range(len(output.ledger.entries)))"
+SENTENCE = "the entries are never reordered"
+UNENFORCED = "Not machine-checkable, so not enforced for append_entry: "
+
+
+def unenforced(card) -> list[str]:
+    return [a["statement"].removeprefix(UNENFORCED) for a in card.assumptions if a["statement"].startswith(UNENFORCED)]
+
+
+@pytest.mark.parametrize(("predicate", "why"), [
+    (ORD, "ord is not a function"), (RANGED, "range is not a function"),
+    ("len(output.ledger.entries[:-1]) == 0", "slices are not allowed"),
+    ("input.data.startswith('a') == False", "predicates have no methods"),
+    (GROWS, ""), (SENTENCE, ""), ("input is valid", ""), ("output.ledger.entries.len() == 1", ""),
+])
+def test_only_code_the_evaluator_cannot_run_is_worth_asking_again_about(predicate, why):
+    found = cannot_run(predicate)
+    assert why in found if why else not found, found
+
+
+@pytest.mark.parametrize("predicate", [ORD, RANGED])
+def test_a_rule_that_cannot_be_run_is_sent_back_and_its_rewrite_is_enforced(tmp_path, predicate):
+    transport, card, said = drafted(tmp_path, lambda user, n: design(LAST) if n else design(predicate))
+    assert transport.steps()[:3] == ["CONTRACT", "CONTRACT", "CASES"], said
+    sent = transport.asked[1][1]
+    assert repr(predicate)[:80] in sent and "Where a rule cannot be written that way" in sent
+    assert UNENFORCED not in sent  # the stale note is not shown to be copied
+    assert unenforced(card) == [] and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
+
+
+def test_a_rule_repeated_unchanged_is_listed_and_not_sent_back_again(tmp_path):
+    transport, card, said = drafted(tmp_path, lambda user, n: design(GROWS, ORD))
+    assert transport.steps().count("CONTRACT") == 2, said
+    assert unenforced(card) == [ORD] and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
+
+
+def test_a_rule_the_redraft_drops_is_still_listed(tmp_path):
+    transport, card, _ = drafted(tmp_path, lambda user, n: design(GROWS) if n else design(GROWS, ORD))
+    assert unenforced(card) == [ORD] and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
+
+
+def test_a_sentence_is_listed_without_a_second_draft(tmp_path):
+    transport, card, _ = drafted(tmp_path, lambda user, n: design(GROWS, SENTENCE))
+    assert transport.steps().count("CONTRACT") == 1 and unenforced(card) == [SENTENCE]
+
+
+def test_asking_again_costs_no_drafting_round(tmp_path):
+    # Sent back for ord(), then the two free redraws and the three rounds for a field that does not exist.
+    transport, _, _ = drafted(tmp_path, lambda user, n: design("output.ledger.nonexistent == 1", *([ORD] if not n
+                                                                                              else [])))
+    assert transport.steps()[:6] == ["CONTRACT"] * 6, transport.steps()
+
+
+def test_a_send_back_that_cannot_be_paid_for_keeps_the_draft(tmp_path):
+    def contract(user, number):
+        if number:
+            raise ProviderError("the planner is unreachable")
+        return design(GROWS, ORD)
+
+    transport, card, said = drafted(tmp_path, contract)
+    assert any("could not be rewritten" in s for s in said), said
+    assert unenforced(card) == [ORD] and card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
+
+
+ASCII_NOTE = "all(ord(c) < 128 for c in output.text)"
+SHORT_NOTE = "len(output.text) == 2"
+
+
+@pytest.mark.parametrize(("redraft", "listed"), [([SHORT_NOTE], []), ([ASCII_NOTE], [ASCII_NOTE]), ([], [ASCII_NOTE])],
+                         ids=["rewritten", "repeated", "dropped"])
+def test_an_extension_is_sent_back_once_in_the_same_way(tmp_path, redraft, listed):
+    project = Project(tmp_path)
+    parent = project.first()
+    first, second = add_note_replies()["EXTEND_CONTRACT"], add_note_replies()["EXTEND_CONTRACT"]
+    first["add_units"] = [{**NOTE_UNIT, "postconditions": [ASCII_NOTE]}]
+    second["add_units"] = [{**NOTE_UNIT, "postconditions": redraft}]
+    transport = ScriptedTransport(planner={**add_note_replies(), "EXTEND_CONTRACT": [first, second]})
+    card = project.planner(transport).draft_extension(parent, "Add a note formatter.")
+    assert [m for m, _ in transport.seen].count("EXTEND_CONTRACT") == 2, card.autospec_audit
+    assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit
+    prefix = "Not machine-checkable, so not enforced for format_note: "
+    statements = [a["statement"] for a in card.assumptions]
+    assert [s.removeprefix(prefix) for s in statements if s.startswith(prefix)] == listed
+
+
+# ---- no case is asked for that cannot exist ------------------------------------------------------------------
+
+@pytest.mark.parametrize("predicate", [
+    "implies(len(input.ledger.entries) > 0, output.ledger.entries[-1].sequence > 1)",
+    "not len(input.ledger.entries) > 0 or output.ledger.entries[-1].sequence > 1",
+    "len(input.data) + len(input.ledger.entries) >= 0",
+])
+def test_no_case_is_demanded_with_a_negative_length(predicate):
+    """The guarded last-element idiom the grammar asks for once demanded a case with len(xs) < 0."""
+    spec = design_from_reply(design(predicate), "GREENFIELD", "ledger").units[0]
+    gaps = coverage_gaps(spec, TYPES, "AppendInput", "AppendOutput", ("E_INVALID_DATA",), CASES)
+    assert not [g for g in gaps if re.search(r"len\(.*\) < 0", g)], gaps
+
+
+def test_a_length_that_can_be_reached_is_still_demanded():
+    spec = design_from_reply(design("implies(len(input.ledger.entries) > 0, output.ledger.entries[0].sequence == 1)"),
+                             "GREENFIELD", "ledger").units[0]
+    filled = [c for c in CASES if c["input"]["ledger"]["entries"]]
+    gaps = coverage_gaps(spec, TYPES, "AppendInput", "AppendOutput", ("E_INVALID_DATA",), filled)
+    assert "a case with len(ledger.entries) == 0" in gaps, gaps

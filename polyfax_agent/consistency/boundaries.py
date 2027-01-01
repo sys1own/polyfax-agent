@@ -135,32 +135,62 @@ def _satisfiable(declarations: str, script: str) -> bool:
     return reply.get("status") != "unsat"
 
 
+class _Lengths(ast.NodeTransformer):
+    """len(x) as a number of its own. The solver cannot read a collection, but it can know that a length is never
+    negative."""
+
+    def __init__(self):
+        self.symbols: set[str] = set()
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if not (isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1):
+            return node
+        name = f"len_{ast.unparse(node.args[0]).encode().hex()}"
+        self.symbols.add(f"input_{name}")
+        return ast.Attribute(value=ast.Name(id="input", ctx=ast.Load()), attr=name, ctx=ast.Load())
+
+
+def _lowered(text: str) -> tuple[str, set[str], set[str]]:
+    """to_smt2 over `text` with its lengths lifted out: the term, its symbols, and those that are lengths."""
+    lengths = _Lengths()
+    try:
+        tree = lengths.visit(ast.parse(text.strip(), mode="eval"))
+    except SyntaxError as exc:
+        raise PreflightError(f"unparseable predicate: {text!r}") from exc
+    term, used = predicates.to_smt2(ast.unparse(tree))
+    return term, used, used & lengths.symbols
+
+
 class _Domain:
     """What the preconditions leave reachable."""
 
     def __init__(self, preconditions: tuple[str, ...], fields: dict[str, str]):
         self.terms: list[str] = []
         self.symbols: set[str] = set()
+        self.lengths: set[str] = set()
         self.floats = {f"input_{p}" for p, kind in fields.items() if kind == "float"}
         for text in preconditions:
             try:
-                term, used = predicates.to_smt2(text)
+                term, used, lengths = _lowered(text)
             except PreflightError:
                 continue
             self.terms.append(term)
             self.symbols |= used
+            self.lengths |= lengths
 
     def allows(self, query: str) -> bool:
         """Whether some input meets the preconditions and `query`, a predicate over input."""
         try:
-            term, used = predicates.to_smt2(query)
+            term, used, lengths = _lowered(query)
         except PreflightError:
             return True
-        if not used & self.symbols:
+        if not used & self.symbols and not lengths:
             return True
         declarations = "".join(f"(declare-const {s} {'Real' if s in self.floats else 'Int'})"
                                for s in sorted(used | self.symbols))
-        return _satisfiable(declarations, "".join(f"(assert {t})" for t in [*self.terms, term]))
+        floor = [f"(>= {s} 0)" for s in sorted(self.lengths | lengths)]
+        return _satisfiable(declarations, "".join(f"(assert {t})" for t in [*floor, *self.terms, term]))
 
 
 def _bare(text: str) -> str:
