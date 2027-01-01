@@ -203,8 +203,9 @@ def _show_card(card: ActionCard, as_json: bool) -> None:
         click.echo(f"  assumption {item['id']} [{item['category']}] {item['statement']}")
     for question in card.open_questions:
         click.echo(f"  open question: {question}")
-    if card.clarification_chips and card.card_state == "NEEDS_CLARIFICATION":
-        click.echo("  suggested answers: " + " | ".join(card.clarification_chips))
+    if card.clarification_chips:
+        label = "suggested answers" if card.card_state == "NEEDS_CLARIFICATION" else "optional refinements"
+        click.echo(f"  {label}: " + " | ".join(card.clarification_chips))
     for finding in card.autospec_audit.get("findings", []):
         click.echo(f"  audit: {finding}")
     for found in card.autospec_audit.get("contradictions", []):

@@ -52,3 +52,15 @@ def require_buildable(request: str) -> None:
         raise LanguageUnavailable(
             f"LANGUAGE_UNAVAILABLE: {'; '.join(blocked[name] for name in refused)}. The request asks for "
             f"{', '.join(refused)}, which this host cannot build, so nothing was sent to a model.")
+
+
+# A verb of building and then a thing: "Build a rate limiter", "make me a cache", "I need a config parser".
+_GOAL = re.compile(r"(?i)\b(?:build|implement|create|make|write|design|develop|code|add|need|want)\b"
+                   r"(?:\s+(?:me|us))?(?:\s+(?:a|an|the|some|my|our))?\s+(?!(?:it|this|that|something|anything)\b)"
+                   r"[a-z][a-z-]{2,}")
+
+
+def names_a_goal(request: str) -> bool:
+    """Whether the words plainly ask for something to be built, however briefly. Such a request is drafted in full,
+    never answered with a question about what to build."""
+    return _GOAL.search(request) is not None

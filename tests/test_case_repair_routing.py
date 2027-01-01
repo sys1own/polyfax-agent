@@ -112,7 +112,7 @@ def test_case_only_contradictions_are_recomputed_and_the_contract_is_not_redrawn
     assert second.count("VACUOUS_ORACLE: unit_a/") == 2 and "BOUNDARY_GAP: unit unit_b" in second
 
     [repair] = [p for p in calls(transport, "CASES") if "## FAILING CASES\n" in user_text(p)]
-    assert repair["model"] == FLASH and repair["thinking"] == {"type": "enabled"} and repair["max_tokens"] == 4096
+    assert repair["model"] == FLASH and repair["thinking"] == {"type": "enabled"} and repair["max_tokens"] == 8192
     failing = section(user_text(repair), "FAILING CASES")
     assert [f["input"]["used"] for f in failing] == [9, 7]
     assert all(f["bad_expect"]["ok"]["allowed"] and "contradicts postcondition" in f["violates"][0] for f in failing)

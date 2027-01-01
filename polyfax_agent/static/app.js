@@ -1067,6 +1067,26 @@
     return row;
   }
 
+  // An output that no case could vary: the approver can state that it has one value, which is then audited and read.
+  function constantRow(c, constants) {
+    const row = el("div", "row constant-outputs");
+    for (const gap of constants) {
+      row.append(el("p", "notice warn", `${gap.unit}: no case shows ${gap.field} as anything but ${gap.value}. If it can only be that, confirm it.`));
+      const confirm = button("ghost-btn confirm-constant", `Confirm "${gap.field}" is always ${gap.value}`,
+        () => draftingCases(`/api/v1/plan/${c.plan_session_id}/confirm-constant`,
+          { project_id: state.projectId, unit: gap.unit, field: gap.field, value: gap.value }));
+      confirm.disabled = state.planning;
+      row.append(confirm);
+    }
+    return row;
+  }
+
+  // Optional changes to a finished draft. Approving does not wait for any of them.
+  function refinements(chips) {
+    return el("div", "refinements", el("span", "micro-label", "Refine this draft (optional)"),
+      el("div", "chips", ...chips.slice(0, 3).map((text) => button("chip", text, () => sendMessage(text)))));
+  }
+
   // What an extension reuses, changes, adds and takes away, before anything is approved.
   function extensionBlock(c) {
     const x = c.extension;
@@ -1176,8 +1196,11 @@
     }
     if (resolved.length) node.append(fold("resolved", `Resolved checks (${resolved.length})`, resolved.map((d) => el("div", "check-row", badge(DECISIONS[d.action] || d.action, "ok"), el("p", "", d.message))), false));
     for (const note of (c.checks && c.checks.notes) || []) node.append(el("p", "notice", note));
+    const constants = (c.checks && c.checks.constants) || [];
+    if (constants.length) node.append(constantRow(c, constants));
     const short = c.checks && c.checks.replace;
-    if (short) {
+    // Where a one-valued output is all that is open, no new case can help, so only confirming is offered.
+    if (short && !c.checks.constants_only) {
       const draft = button("ghost-btn", "Draft replacement case", () => draftingCases(`/api/v1/plan/${c.plan_session_id}/replace`, { project_id: state.projectId }));
       draft.id = "draft-replacement";
       draft.disabled = state.planning;
@@ -1211,6 +1234,8 @@
         ...preview.scenarios.map((s) => caseRow(s, canCorrect && (!enrichment || s.new))));
     });
     node.append(fold("oracles", "Locked oracle ok / nok scenarios", scenarios, enrichment && open));
+
+    if (open && c.clarification_chips && c.clarification_chips.length) node.append(refinements(c.clarification_chips));
 
     const assumptions = c.assumptions.map((a) => {
       const head = el("div", "row", badge(a.category, "warn"), el("span", "muted", provenanceLabel(a.provenance, c.card_state)));

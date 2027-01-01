@@ -125,6 +125,13 @@ class CaseBody(_Body):
     replace_if_needed: bool = False
 
 
+class ConstantBody(_Body):
+    project_id: str
+    unit: str
+    field: str
+    value: str
+
+
 class EscalationBody(_Body):
     project_id: str
     run_id: str
@@ -436,6 +443,11 @@ def create_app(studio: Studio, *, token: str | None = None, hosts: frozenset[str
     def replace_cases(session_id: str, body: SessionBody, request: Request):
         return planned(request, lambda: studio.plans.replace_cases(body.project_id, session_id),
                        project_id=body.project_id)
+
+    @app.post("/api/v1/plan/{session_id}/confirm-constant")
+    def confirm_constant(session_id: str, body: ConstantBody, request: Request):
+        return planned(request, lambda: studio.plans.confirm_constant(
+            body.project_id, session_id, body.unit, body.field, body.value), project_id=body.project_id)
 
     @app.post("/api/v1/plan/{session_id}/reaudit")
     def reaudit(session_id: str, body: SessionBody):

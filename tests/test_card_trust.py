@@ -671,7 +671,7 @@ def test_an_output_that_no_case_can_vary_is_stated_and_listed(tmp_path):
     planner = service(tmp_path, transport)
     card = planner.draft("Add up a batch of amounts.")
     assert card.card_state == "READY_FOR_APPROVAL", card.autospec_audit["findings"]
-    assert _modes(transport) == ["CONTRACT", "CASES", "CASES", "CASES", "CONTRACT", "REVIEW"]
+    assert _modes(transport) == ["CONTRACT", "CASES", "CASES", "CONTRACT", "REVIEW"]  # one try at varying it
     [unit] = planner.design(card.plan_session_id).units
     assert unit.spec == coded()["units"][0]["spec"] + f" {STATED}."
     assert any(f"now says {STATED}" in a["statement"] for a in card.assumptions)

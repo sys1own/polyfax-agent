@@ -239,6 +239,66 @@ def _precondition_contradictions(design: BuildSpec, workspace: Workspace | None,
                 "clauses": [{"id": i, "predicate": lowered[i][1], "smt2": lowered[i][0]} for i in mus]})))
 
 
+_MAX_TERMS = 8
+_TERM_CHARS = 80
+
+
+def _term_nodes(node: ast.AST, found: list[ast.AST]) -> None:
+    """The largest parts of a predicate that stand for a value: each `input.a.b` path, and each computed side of a
+    comparison. Nothing inside a comprehension is listed, since its variable has no value outside it."""
+    if isinstance(node, ast.Attribute):
+        base = node
+        while isinstance(base, ast.Attribute):
+            base = base.value
+        if isinstance(base, ast.Name) and base.id in ("input", "output"):
+            found.append(node)
+            return
+    if isinstance(node, (ast.GeneratorExp, ast.ListComp)):
+        _term_nodes(node.generators[0].iter, found)
+        return
+    if isinstance(node, ast.Compare):
+        for side in (node.left, *node.comparators):
+            names = {n.id for n in ast.walk(side) if isinstance(n, ast.Name)}
+            computed = isinstance(side, (ast.BinOp, ast.Call)) and names & {"input", "output"} \
+                and not any(isinstance(n, (ast.GeneratorExp, ast.ListComp)) for n in ast.walk(side))
+            # len(input.x) is left to the path itself, which is listed as "input.x has len=N".
+            measured = isinstance(side, ast.Call) and getattr(side.func, "id", "") == "len" and len(side.args) == 1 \
+                and isinstance(side.args[0], ast.Attribute)
+            if computed and not measured:
+                found.append(side)
+    for child in ast.iter_child_nodes(node):
+        _term_nodes(child, found)
+
+
+def evaluated_terms(text: str, input_value: Any, output_value: Any) -> str:
+    """What the parts of the predicate `text` are worth on these values, so that whoever has to correct a case sees
+    which number is off. "" when nothing can be said."""
+    try:
+        nodes: list[ast.AST] = []
+        _term_nodes(predicates.parse(text).body, nodes)
+    except PreflightError:
+        return ""
+    said: dict[str, str] = {}
+    for node in nodes:
+        source = ast.unparse(node)
+        if source in said or len(said) >= _MAX_TERMS:
+            continue
+        try:
+            value = predicates._evaluate(node, {"input": input_value, "output": output_value})
+        except (PreflightError, TypeError, KeyError, IndexError, ZeroDivisionError, ValueError, OverflowError,
+                AttributeError):
+            continue
+        if isinstance(value, list):
+            said[source] = f"{source} has len={len(value)}"
+            continue
+        try:
+            written = canonical_jcs(value)
+        except (IntegrityError, TypeError, ValueError):
+            written = str(value)
+        said[source] = f"{source}={written[:_TERM_CHARS]}"
+    return ", ".join(said.values())
+
+
 def _distinct_cases(name: str, found: list[dict[str, Any]],
                     outcome: AuditOutcome) -> tuple[list[dict[str, Any]], list[str]]:
     """A unit is a pure function, so one input has one answer. Returns (distinct cases, notes on exact repeats).
@@ -323,8 +383,10 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                     continue
                 for text in spec.postconditions:
                     if not predicates.evaluate(text, case["input"], expect["ok"]):
+                        seen = evaluated_terms(text, case["input"], expect["ok"])
                         outcome.fail(4, "VACUOUS_ORACLE",
-                                     f"{label}: expected output contradicts postcondition {text!r}")
+                                     f"{label}: expected output contradicts postcondition {text!r}"
+                                     + (f" where {seen}" if seen else ""))
             else:
                 outcome.fail(4, "VACUOUS_ORACLE", f"{label}: expect must be {{\"ok\":..}} or {{\"err\":..}}")
         if unit.lane != "LLM_BLU_NARROW" or name in settled:
@@ -672,5 +734,5 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
     return outcome
 
 
-__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "find_cycle", "unit_needs",
-           "unit_uid"]
+__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "evaluated_terms", "find_cycle",
+           "unit_needs", "unit_uid"]

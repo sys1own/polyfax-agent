@@ -46,6 +46,7 @@ from polyfax_agent.consistency.extension_merger import (
 )
 from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_token_count
 from polyfax_agent.control.deepseek_provider import (
+    CASES_REASONING_TOKENS,
     PLANNER_PRO_TOKENS,
     PRO,
     RECONCILE_TOKENS,
@@ -69,6 +70,7 @@ from polyfax_agent.planner.card_checks import (
     card_flags,
     case_mark,
     constant_gaps,
+    constant_reports,
     constant_request,
     contract_problems,
     faulty_cases,
@@ -83,13 +85,15 @@ from polyfax_agent.planner.card_checks import (
     unraised_request,
     unreachable_reports,
     unreachable_request,
+    with_constant_confirmed,
     with_constants_stated,
+    with_language_stated,
     with_rejections_stated,
     with_removals_stated,
     without_rejection,
     witnesses,
 )
-from polyfax_agent.planner.language_preflight import require_buildable
+from polyfax_agent.planner.language_preflight import names_a_goal, require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.planner.rehearsal import Rehearsal, refuted_gaps, rehearse
 from polyfax_agent.planner.request_parts import required_languages
@@ -147,7 +151,7 @@ _ON_THE_CONTRACT = frozenset({"CASES", "CLARIFY", "TIGHTEN", "REVIEW", "RECONCIL
 _REHEARSAL_FAILURES = (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError)
 _DELTA = ("Reply with only the new cases that fix the problems above, for the units in UNITS, and no fewer than "
           "COVERAGE TARGETS asks for. Do not repeat an existing case. A list of data in an input holds at most 4 "
-          "items.")
+          "items. An output that can only have one value goes in \"constant_outputs\", not in a case.")
 # Faults of a case's expected value alone: its input can still be asked of a second reader.
 _ANSWER_FAULTS = ("contradicts postcondition", "expected output breaks", "is not declared", "expect must be")
 _SHAPE_SYSTEM = "You correct the shape of a JSON document. You never change what it says."
@@ -474,7 +478,8 @@ def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0,
                 if refused is not None:
                     refused.append(f"{raw['unit']}: {str(exc)[:120]}")
                 continue
-            cases.append({"case_id": f"{raw['unit']}-{start + len(cases) + 1}", "unit": raw["unit"],
+            number = start + sum(c["unit"] == raw["unit"] for c in cases) + 1  # each unit is numbered on its own
+            cases.append({"case_id": f"{raw['unit']}-{number}", "unit": raw["unit"],
                           "kind": raw["kind"], "input_jcs": value, "expect_jcs": expect,
                           "authority": "SPEC_DERIVED_PRE_IMPL"})
     return cases
@@ -594,7 +599,7 @@ def _refusal(fault: str) -> str:
         kind = "schema invalid"
     else:
         kind = "refused by the audit"
-    return f"{kind} ({_clip(fault.partition(': ')[2], 200)})"
+    return f"{kind} ({_clip(fault.partition(': ')[2], 360)})"
 
 
 def _answered(case: dict[str, Any], expect_jcs: str, kind: str = "") -> dict[str, Any]:
@@ -1168,6 +1173,7 @@ class PlannerService:
         contract_notes = case_notes = previous = ""
         routed: set[tuple[str, str]] = set()
         payload["unreachable"] = {}
+        payload["constant_reports"], payload["constant_asked"] = [], []
         drawn: list[dict] = []  # the cases written for this extension
         thin: list[str] = []
         wrong: dict[tuple[str, str], list[str]] = {}
@@ -1269,7 +1275,10 @@ class PlannerService:
                     contract_notes = f"{contract_notes}\n{rejection_request(name)}".strip()
         if design is None or outcome is None:
             raise PreflightError(f"the planner could not produce a usable extension: {contract_notes[:400]}")
-        return design, outcome
+        if design.mode != "GREENFIELD" or outcome.infeasible:
+            return design, outcome
+        return self._state_constants(payload, design.mode, design, outcome,
+                                     constant_gaps([(f.code, f.message) for f in outcome.findings]))
 
     # ---- model calls ------------------------------------------------------------------------------------
 
@@ -1352,7 +1361,8 @@ class PlannerService:
             model, ceiling = ROLE_MODEL[role], RECONCILE_TOKENS
         else:
             model = self.cases_model if role == "planner_cases" else self.planner_model
-            ceiling = PLANNER_PRO_TOKENS if model == PRO else 4096
+            ceiling = PLANNER_PRO_TOKENS if model == PRO else \
+                max((how[0].get("max_tokens", 4096) if how else 4096) for _, _, *how in jobs)
         worst = self.pricing.cost(model, prompt + 64, 0, ceiling)
         fits = int(governor.available("planner") / worst) if worst else MAX_PARALLEL_CALLS
         return max(1, min(MAX_PARALLEL_CALLS, len(jobs), fits))
@@ -1445,12 +1455,20 @@ class PlannerService:
 
         targets = "\n".join(t for t in (_targets(design, n, existing) for n in batch) if t) if delta else ""
         roomy = think or not delta
+        # Thought comes out of the same ceiling as the reply, and two cases or more need room for both.
+        if failing:
+            wanted = len(json.loads(failing))
+        elif delta:
+            wanted = sum(unit_needs(design, n, existing).get("min_new_cases", 1) for n in batch)
+        else:
+            wanted = 2
+        ceiling = CASES_REASONING_TOKENS if think and wanted >= 2 else CASE_TOKENS if roomy else DELTA_CASE_TOKENS
         return ("CASES", {
             "REQUEST": payload["request"], **self._on_contract(design),
             "UNITS": ", ".join(batch), "EXISTING CASES": _listed(existing, batch) if held is None else held,
             "FAILING CASES": failing, "COVERAGE TARGETS": targets,
             "PROBLEMS WITH THE PREVIOUS CASES": notes, "DELTA": _DELTA if delta else "",
-        }, {"max_tokens": CASE_TOKENS if roomy else DELTA_CASE_TOKENS, "about": ", ".join(batch),
+        }, {"max_tokens": ceiling, "about": ", ".join(batch),
             "single": len(batch) == 1, "salvage": _Salvage(batch, enough), "reasoning": think})
 
     def _thinks(self, payload: dict[str, Any], design: BuildSpec, names: list[str]) -> bool:
@@ -1493,13 +1511,22 @@ class PlannerService:
         cases: list[dict[str, Any]] = []
         refused: list[str] = []
         for batch, reply in done:
-            cases += cases_from_reply(reply, set(batch), len(cases), refused)
+            cases += cases_from_reply(reply, set(batch), 0, refused)
+            self._note_constants(payload, design, batch, reply)
             reports = unreachable_reports(design, batch, reply)
             if reports:
                 payload["unreachable"] = {**payload.get("unreachable", {}), **reports}
                 self._say(payload, f"The case writer reports no input can cause: {', '.join(sorted(reports))}.")
         self._leave_out(payload, refused)
         return cases
+
+    def _note_constants(self, payload: dict[str, Any], design: BuildSpec, batch: list[str],
+                        reply: dict[str, Any]) -> None:
+        found = constant_reports(design, batch, reply)
+        if found:
+            payload["constant_reports"] = sorted({*map(tuple, payload.get("constant_reports", [])), *found})
+            self._say(payload, "The case writer reports an output with only one value: "
+                               + ", ".join(f"{unit}.{path} = {value}" for unit, path, value in sorted(found)) + ".")
 
     def _case_fault(self, payload: dict[str, Any], design: BuildSpec, others: list[dict[str, Any]],
                     case: dict[str, Any]) -> str:
@@ -1548,15 +1575,17 @@ class PlannerService:
             failing = canonical_jcs([{
                 "case_id": c["case_id"], "kind": c["kind"], "input": json.loads(c["input_jcs"]),
                 "bad_expect": json.loads(c["expect_jcs"]),
-                "violates": [w[:400] for w in wrong[_case_key(c)][:3]]} for c in bad])
+                "violates": [w[:600] for w in wrong[_case_key(c)][:3]]} for c in bad])
             jobs.append(self._case_job(payload, design, [name], "", sound, delta=True, think=True, failing=failing))
         result = list(held)
+        spent: list[str] = []  # ids of further cases already refused, so that no two refusals share one
         corrections = payload.get("corrections", [])
         for (name, bad), reply in zip(by_unit.items(), self._fan_out(payload, jobs, tolerate=True), strict=True):
             if isinstance(reply, Exception):
                 self._say(payload, f"The cases of {name} could not be recomputed: {reply}")
                 continue
             payload["repaired_units"] = sorted({*payload.get("repaired_units", []), name})
+            self._note_constants(payload, design, [name], reply)
             drawn = _corrected(corrections, cases_from_reply(reply, {name}))
             offered = {_case_key(c): c for c in drawn}
             elsewhere = [c for c in drawn if _case_key(c) not in {_case_key(c) for c in [*fixed, *result]}]
@@ -1569,18 +1598,19 @@ class PlannerService:
                 if _case_key(new) in {_case_key(c) for c in others}:  # the input is already answered
                     result = [c for c in result if c is not old]
                     continue
-                candidate = {**new, "case_id": old["case_id"]} if _case_key(new) == _case_key(old) \
-                    else add_cases(others, [new], [*payload.get("retired_ids", []), old["case_id"]])[-1]
+                candidate = {**new, "case_id": old["case_id"]}  # the repair of this case, even with another input
                 if fault := self._case_fault(payload, design, others, candidate):
                     self._rejected(payload, candidate, _refusal(fault))
                     continue
                 result = [candidate if c is old else c for c in result]
             for new in elsewhere:  # further cases it wrote for what COVERAGE TARGETS named
                 beside = [*fixed, *result]
-                grown = add_cases(beside, [new], payload.get("retired_ids", []))
+                grown = add_cases(beside, [new], [*payload.get("retired_ids", []), *spent,
+                                                  *(c["case_id"] for c in held)])
                 if len(grown) == len(beside):
                     continue
                 if fault := self._case_fault(payload, design, beside, grown[-1]):
+                    spent.append(grown[-1]["case_id"])
                     self._rejected(payload, grown[-1], _refusal(fault))
                 else:
                     result = [*result, grown[-1]]
@@ -1666,6 +1696,7 @@ class PlannerService:
         extended = False
         payload["pruned_notes"] = []
         payload["unreachable"] = {}
+        payload["constant_reports"], payload["constant_asked"], payload["no_goal"] = [], [], False
         rejected = ""  # a reply that never became a design: what there is to correct
         mended = False
         round_number, spare = 0, MAX_SHAPE_REPAIRS
@@ -1674,6 +1705,15 @@ class PlannerService:
             if design is None or contract_notes:
                 reply = self._contract_call(payload, mode, self._contract_json(design) if design else rejected,
                                             contract_notes)
+                if design is None and reply.get("no_software_goal") is True and not reply.get("units"):
+                    if not names_a_goal(request):
+                        return self._no_goal(payload, mode, reply)
+                    if spare:  # the request plainly asks for something to be built: it is drafted, not questioned
+                        round_number, spare = round_number - 1, spare - 1
+                        contract_notes = ("The request names software to build. Draft the complete design, deciding "
+                                          "every missing detail yourself and listing each in \"assumptions\".")
+                        self._say(payload, "Asking the planner to draft the request instead of questioning it.")
+                        continue
                 try:
                     redrawn = design_from_reply(reply, mode, request[:80])
                 except PreflightError as exc:
@@ -1788,6 +1828,11 @@ class PlannerService:
                 return design, outcome
             now = constant_gaps([(f.code, f.message) for f in outcome.findings])
             constants, stuck = now, now & constants
+            if mode == "GREENFIELD" and now:
+                # Cases have been asked for the gap once, or their writer says none exists: ask what only the spec says.
+                stated, audited = self._state_constants(payload, mode, design, outcome, stuck)
+                if audited.passed:
+                    return stated, audited
             still = unraised_errors([(f.code, f.message) for f in outcome.findings])
             persisting, unraised = still & unraised, still
             if round_number < MAX_DRAFT_ROUNDS:
@@ -1826,9 +1871,25 @@ class PlannerService:
             return disputed
         if design is None:
             raise PreflightError(f"the planner could not produce a usable design: {contract_notes[:400]}")
-        design, outcome = self._state_constants(payload, mode, design,
-                                                outcome or audit(design, request, drafted=True), stuck)
-        return self._top_up(payload, mode, design, outcome)
+        outcome = outcome or audit(design, request, drafted=True)
+        if mode == "GREENFIELD":
+            design, outcome = self._state_constants(payload, mode, design, outcome, stuck)
+        design, outcome = self._top_up(payload, mode, design, outcome, stuck)
+        # Repairs and coverage calls can leave a one-valued output as the only finding, so it is asked about here too,
+        # however the rounds before went: the top-up has asked for every case it could.
+        if mode != "GREENFIELD":
+            return design, outcome
+        return self._state_constants(payload, mode, design, outcome,
+                                     constant_gaps([(f.code, f.message) for f in outcome.findings]))
+
+    def _no_goal(self, payload: dict[str, Any], mode: str, reply: dict[str, Any]) -> tuple[BuildSpec, AuditOutcome]:
+        """The one case that ends in a question: a request that names nothing to build."""
+        payload["no_goal"] = True
+        payload["chips"] = [str(c)[:120] for c in reply.get("clarification_chips") or []][:3]
+        questions = [str(q) for q in reply.get("open_questions") or []] or ["What should be built?"]
+        design = design_from_reply({"title": payload["request"][:80], "open_questions": questions}, mode,
+                                   payload["request"][:80])
+        return design, audit(design, payload["request"], drafted=True)
 
     @staticmethod
     def _before_cases(design: BuildSpec, request: str, early: AuditOutcome, *, include_parts: bool,
@@ -1899,8 +1960,8 @@ class PlannerService:
                 kept.append(case)
         return kept
 
-    def _top_up(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome
-                ) -> tuple[BuildSpec, AuditOutcome]:
+    def _top_up(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome,
+                tried: frozenset[tuple[str, str, str]] = frozenset()) -> tuple[BuildSpec, AuditOutcome]:
         """When the rounds are used up and all that is left is particular cases at fault or missing coverage, the case
         writer is asked for those alone. The contract stands, no sound case is altered, and a new case is taken only if
         the audit accepts it."""
@@ -1918,10 +1979,16 @@ class PlannerService:
             mended = self._repair_cases(payload, design, mine, wrong, others)
             design = BuildSpec.model_validate({**data, "cases": [*others, *mended]})
             outcome = self._audit(payload, design)
+        asked = set(tried)
         for _ in range(TOP_UP_PASSES):
             units = short_of_cases(design, outcome.findings)
             if not units or not all(is_case_shortfall(f.code, f.message) for f in outcome.findings):
                 break
+            findings = [(f.code, f.message) for f in outcome.findings]
+            open_now = constant_gaps(findings)
+            if only_constant_gaps(findings) and open_now <= asked | self._reported_constants(payload):
+                break  # more cases were asked for these already, or cannot exist: the spec has to answer
+            asked |= open_now
             data = design.model_dump(mode="json")
             existing = data["cases"]
             notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings)[:4000]
@@ -1938,23 +2005,37 @@ class PlannerService:
             outcome = self._audit(payload, design)
         return design, outcome
 
+    @staticmethod
+    def _reported_constants(payload: dict[str, Any]) -> set[tuple[str, str, str]]:
+        return {tuple(item) for item in payload.get("constant_reports", [])}
+
     def _state_constants(self, payload: dict[str, Any], mode: str, design: BuildSpec, outcome: AuditOutcome,
-                         stuck: set[tuple[str, str, str]]) -> tuple[BuildSpec, AuditOutcome]:
-        """One last call when all that is open is a constant output that new cases could not vary: only its spec
-        can say there is no other value. Nothing but that sentence is taken from the reply."""
+                         tried: set[tuple[str, str, str]], *, again: bool = False
+                         ) -> tuple[BuildSpec, AuditOutcome]:
+        """One call when all that is open is a constant output that new cases could not vary: only its spec can say
+        there is no other value. Nothing but that sentence is taken from the reply.
+
+        `tried` are gaps that cases have been asked for; one the case writer reported needs no such try. The planner
+        is asked once about a gap of one spec, unless `again`."""
         findings = [(f.code, f.message) for f in outcome.findings]
-        if not only_constant_gaps(findings) or not constant_gaps(findings) <= stuck:
+        gaps = constant_gaps(findings)
+        if not only_constant_gaps(findings) or not gaps <= tried | self._reported_constants(payload):
             return design, outcome
+        specs = {u.name: u.spec for u in design.units}
+        asked = payload.get("constant_asked", [])
+        if not again and all([*gap, specs.get(gap[0], "")] in asked for gap in gaps):
+            return design, outcome
+        payload["constant_asked"] = [*asked, *([*gap, specs.get(gap[0], "")] for gap in sorted(gaps))]
         request = payload["request"]
         if self.notify:
             self.notify(payload["session_id"], "Asking whether an output that no case could vary has only one value.")
         try:
-            reply = self._contract_call(payload, mode, self._contract_json(design), constant_request(stuck)[:1500])
+            reply = self._contract_call(payload, mode, self._contract_json(design), constant_request(gaps)[:1500])
             redrawn = design_from_reply(reply, mode, request[:80])
         except (ProviderError, BudgetExhausted, PreflightError):
-            return design, outcome  # the card shows the gap, as it did
-        stated = with_constants_stated(design, redrawn, stuck)
-        return (design, outcome) if stated is design else (stated, audit(stated, request, drafted=True))
+            return design, outcome  # the card shows the gap, and offers to confirm it
+        stated = with_constants_stated(design, redrawn, gaps)
+        return (design, outcome) if stated is design else (stated, self._audit(payload, stated, drafted=True))
 
     def _confirm_contradiction(self, payload: dict[str, Any], design: BuildSpec,
                                outcome: AuditOutcome) -> BuildSpec:
@@ -2640,6 +2721,11 @@ class PlannerService:
                   "resolved": payload.get("decisions", [])} if live else {}
         if state == "NEEDS_CLARIFICATION" and payload.get("shortfall"):
             checks["replace"] = {"units": payload["shortfall"]}
+        if state == "NEEDS_CLARIFICATION" and payload.get("constants"):
+            checks["constants"] = [{"unit": unit, "field": path, "value": value}
+                                   for unit, path, value in payload["constants"]]
+            if payload.get("constants_only"):
+                checks["constants_only"] = True
         flagged = {f.get("case_id") for f in checks.get("flags", [])}
         for unit in design.units:
             found = [c for c in design.cases if c.unit == unit.name]
@@ -2696,6 +2782,14 @@ class PlannerService:
         only = all(f.stage == 4 and is_case_shortfall(f.code, f.message) for f in outcome.findings)
         payload["shortfall"] = short if only and "planned" in payload and design.mode == "GREENFIELD" \
             and payload["entry_flow"] != "ORACLE_ENRICHMENT" and self.provider_for is not None else []
+        # A one-valued output that is still open can be confirmed by the approver, with no new case.
+        open_gaps = [] if outcome.infeasible else [(f.code, f.message) for f in outcome.findings]
+        offered = "planned" in payload and design.mode == "GREENFIELD" and self.provider_for is not None \
+            and payload["entry_flow"] != "ORACLE_ENRICHMENT"
+        payload["constants"] = [list(gap) for gap in sorted(constant_gaps(open_gaps))] if offered else []
+        payload["constants_only"] = bool(payload["constants"]) and only_constant_gaps(open_gaps)
+        if payload.get("no_goal"):
+            payload["audit"]["findings"] = []  # nothing was drafted to audit: the card asks what to build
         payload["flags"], payload["notes"] = ([], []) if outcome.infeasible else self._checks(payload, design)
         if outcome.infeasible:
             state = "INFEASIBLE"
@@ -2733,7 +2827,7 @@ class PlannerService:
                        workspace_projects=workspace_projects,
                        acceptance=acceptance or [])
         design, outcome = self._draft_design(payload, payload["mode"], payload["examples"], payload["acceptance"])
-        return self._read_and_settle(payload, design, outcome)
+        return self._read_and_settle(payload, with_language_stated(design, payload["request"]), outcome)
 
     def import_design(self, design: BuildSpec, request: str = "",
                       entry_flow: EntryFlow = "DIRECT_TO_BUILDER") -> ActionCard:
@@ -2769,7 +2863,7 @@ class PlannerService:
             return self._finish_extension(payload, *self._draft_extension_design(payload))
         design, outcome = self._draft_design(payload, payload["mode"], payload.get("examples", []),
                                              payload.get("acceptance", []))
-        return self._read_and_settle(payload, design, outcome)
+        return self._read_and_settle(payload, with_language_stated(design, payload["request"]), outcome)
 
     def edit(self, session_id: str, design: BuildSpec) -> ActionCard:
         """Any edit voids both digests until `reaudit` runs."""
@@ -2880,7 +2974,8 @@ class PlannerService:
         # A hand correction can leave an output with one value left. New cases cannot vary it, so only the spec can
         # close that gap, as it does when the card is first drafted.
         stated, outcome = self._state_constants(
-            payload, design.mode, design, outcome, constant_gaps([(f.code, f.message) for f in outcome.findings]))
+            payload, design.mode, design, outcome, constant_gaps([(f.code, f.message) for f in outcome.findings]),
+            again=True)
         if stated is not design:
             design, outcome = stated, self._audit(payload, stated)
             self._say(payload, "An output could only have one value, so its unit's spec now says so; it is "
@@ -3017,6 +3112,24 @@ class PlannerService:
             return canonical_jcs(expect)
         except (IntegrityError, TypeError, ValueError):
             return ""
+
+    def confirm_constant(self, session_id: str, unit: str, path: str, value: str) -> ActionCard:
+        """The approver states that an output no case could vary has only one value.
+
+        The sentence goes into that unit's spec and onto the ledger, the whole audit runs again, and every locked case
+        of the planner that has had no blind reading is read now. Nothing is approved by this."""
+        state, payload = self._load(session_id)
+        if state != "NEEDS_CLARIFICATION":
+            raise CardError(409, f"card state {state} has nothing to confirm")
+        design = BuildSpec.model_validate(payload["design"])
+        gaps = constant_gaps([(f.code, f.message) for f in self._audit(payload, design).findings])
+        if (unit, path, value) not in gaps:
+            raise CardError(409, "that output is not open on this card")
+        design = with_constant_confirmed(design, unit, path, value)
+        self._say(payload, f"You confirmed that {path} of {unit} is always {value}. Auditing the card again.")
+        outcome = self._audit(payload, design)
+        design, outcome = self._read_unread(payload, design, outcome)
+        return self._settle(payload, design, outcome)
 
     def reaudit(self, session_id: str) -> ActionCard:
         _, payload = self._load(session_id)

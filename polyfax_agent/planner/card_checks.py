@@ -20,6 +20,7 @@ from typing import Any
 
 from polyfax_agent.consistency.satisfiability import no_output_inputs
 from polyfax_agent.emitters.model import drop_nulls, parse_signature
+from polyfax_agent.planner.language_preflight import requested_languages
 from polyfax_agent.planner.request_parts import missing_parts
 from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec, UnitDesign
 from polyfax_agent.schemas.errors import IntegrityError, PreflightError
@@ -311,6 +312,60 @@ def constant_request(gaps: set[tuple[str, str, str]]) -> str:
                      f'the sentence "{path} is always {value}" to its spec and change nothing else; otherwise leave '
                      "the unit as it is."
                      for unit, path, value in sorted(gaps))
+
+
+def constant_reports(design: BuildSpec, batch: list[str], reply: dict[str, Any]) -> set[tuple[str, str, str]]:
+    """(unit, output path, value) for each output that the case writer says can only have one value.
+
+    It is only a reason to ask at once: the planner still has to state it. A unit that was not asked, or a path its
+    output record does not have, is ignored."""
+    named = reply.get("constant_outputs")
+    if not isinstance(named, list):
+        return set()
+    units = {u.name: u for u in design.units if u.name in batch}
+    only = batch[0] if len(batch) == 1 else ""
+    found: set[tuple[str, str, str]] = set()
+    for item in named:
+        if not isinstance(item, dict) or "value" not in item:
+            continue
+        unit = units.get(str(item.get("unit") or only))
+        path = str(item.get("field", "")).removeprefix("output.")
+        value = _canonical(item["value"])
+        if unit is None or value is None or not path:
+            continue
+        try:
+            record = design.types.get(parse_signature(unit.signature)[2], {})
+        except PreflightError:
+            continue
+        if path.split(".")[0] in record:
+            found.add((unit.name, path, value.strip('"')))
+    return found
+
+
+def with_constant_confirmed(design: BuildSpec, name: str, path: str, value: str) -> BuildSpec:
+    """`design` with the approver's own statement that the output `path` of `name` is always `value`."""
+    sentence = f"{path} is always {value}."
+    units = tuple(u.model_copy(update={"spec": f"{u.spec.rstrip()} {sentence}"}) if u.name == name else u
+                  for u in design.units)
+    statement = f"{name}: {sentence} You confirmed that no input it accepts gives another value."
+    added = AssumptionDesign(category="ERROR_SEMANTICS", provenance="USER_EXPLICIT", statement=statement)
+    return design.model_copy(update={"units": units, "assumptions": (*design.assumptions, added)})
+
+
+def with_language_stated(design: BuildSpec, request: str) -> BuildSpec:
+    """A new build from a request that names no language: the planner's choice of one is listed for the approver."""
+    if design.mode != "GREENFIELD" or not design.units or requested_languages(request):
+        return design
+    names = {"rust": "Rust", "python": "Python", "typescript": "TypeScript", "javascript": "JavaScript",
+             "cpp20": "C++20", "go": "Go"}
+    chosen = sorted({names[u.language] for u in design.units})
+    statements = " ".join(a.statement for a in design.assumptions)
+    if all(re.search(rf"(?<![\w+]){re.escape(name)}(?![\w+])", statements) for name in chosen):
+        return design
+    added = AssumptionDesign(category="TOOLCHAIN_PIN", statement=(
+        f"The request names no language, so the planner chose {' and '.join(chosen)}. Ask for another if you want "
+        "one."))
+    return design.model_copy(update={"assumptions": (*design.assumptions, added)})
 
 
 def with_constants_stated(design: BuildSpec, redrawn: BuildSpec, gaps: set[tuple[str, str, str]]) -> BuildSpec:

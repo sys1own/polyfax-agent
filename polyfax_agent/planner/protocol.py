@@ -54,10 +54,16 @@ the current time is an input, never read from a clock. State that several operat
 caller, the Rust units do the work and the boundary itself is a FFI_PYO3_CBINDGEN_GLUE unit, one for each Rust
 unit Python calls, never a model-written ctypes layer. Records that cross that boundary are flat: int, float,
 bool, string and enum fields only.
-Ask only what you cannot settle: a detail with a conventional default (rounding, an initial value, which of two
-errors is checked first) is decided by you and recorded in "assumptions". "open_questions" is for behaviour the
-user says is undecided, or a choice between different results that neither the request, a document nor a
-convention settles.
+COMPLETE DRAFTS. A short, broad or vague request ("Build a rate limiter", "Make a config parser") is still a
+request to build: never answer it with questions first. Decide every missing detail yourself: the language (from
+HOST LANGUAGES), the data records, bounds, the refill, eviction, ordering and tie-break rules, what happens at
+each edge, the error codes and the scope. List each such choice in "assumptions", one per choice, so that the
+approver can read and change every one. When the request was short or broad, also give 1 to 3
+"clarification_chips": short changes the approver may well want instead, each an instruction that overrides one
+of your choices ("Use Go instead of Rust"); they never hold up the draft. A detail with a conventional default
+(rounding, an initial value, which of two errors is checked first) is decided the same way. "open_questions" holds only behaviour the user says is undecided. Only when the
+text names nothing to build at all (random characters, a greeting, a remark with no program in it) reply instead
+{"no_software_goal": true, "open_questions": ["What should be built?"], "clarification_chips": [..]}.
 Data that crosses from one language to another (a unit and a callee in a different language) MUST be one entry in
 "types" that both units use: the same flat field names, types and enum values on the producing and the consuming
 side. Never invent a second, different record for the other side.
@@ -80,7 +86,7 @@ Reply:
    array maximum-length limits in the unit's "spec" and "preconditions" instead.)
  "assumptions": [{"category": "ERROR_SEMANTICS|CONCURRENCY|SCHEMA_VERSION|PERFORMANCE_BOUND|TOOLCHAIN_PIN|ENV_CONTRACT|SECURITY_POSTURE",
                   "statement": str}],
- "open_questions": [str], "clarification_chips": [at most 3 short answer choices]}
+ "open_questions": [str], "clarification_chips": [at most 3 short refinements]}
 Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional. Type names are
 CamelCase. InType and OutType in a signature are always record names declared as top-level keys of "types",
 never a bare scalar or list: a function of one integer takes a record such as {"value": "int"} and returns one.
@@ -137,6 +143,11 @@ WIRE INVARIANTS AND REJECTION RULES (REQUIRED FOR EVERY GREENFIELD UNIT):
 BYTES AND TEXT. A list of integers that stands for bytes states each element's domain in "preconditions":
 0 <= b <= 255, or 0 <= b <= 127 when the bytes are read as ASCII text. Say in "spec" what a unit does with bytes
 that are not valid text. A limit on the length of a string counts Unicode code points, not bytes.
+VERDICT FIELDS. Never give an output a field that can only ever hold one value. A validator or verifier that
+refuses a bad input with an error code returns on success only what it computed (a count, a head, a total), with no
+"valid" or "ok" flag that is always true. Where the request wants a verdict returned, a bad input is not an error:
+the unit answers it with {"valid": false, ..}. A field that has to stay although it is constant is stated in "spec"
+as "<field> is always <value>".
 SIBLING UNITS. Units that implement one behaviour in several languages carry the same "spec" text word for word
 (name no language in it), structurally identical input and output types, and identical errors, preconditions and
 postconditions. The builder compares their answers on the same inputs only then.
@@ -313,7 +324,9 @@ NEVER SEARCH BY TRIAL. Work out from the spec which input gives the result you n
 not write case after case, or item after item, hoping to reach it. When no input of the declared types that meets
 the preconditions can cause a declared error, write no case for it and name it in "unreachable_errors":
 {"cases": [..], "unreachable_errors": [{"unit": name, "error": "E_CODE", "reason": str}]}. When an output a
-problem asks you to vary can only have one value, leave that problem unanswered.
+problem asks you to vary can only have one value (no input of the declared types that meets the preconditions and
+succeeds gives another), write no case for it and say so at once in "constant_outputs":
+{"cases": [..], "constant_outputs": [{"unit": name, "field": "valid", "value": true, "reason": str}]}.
 COMPACTNESS RULE: Write the whole reply as compact JSON on one line. A list of data in a case input holds at most
 12 elements written out, usually 0 to 3: show a sum that overflows with two large values such as
 [9007199254740991, 1]. An argument list is exactly as long as the command line it tests, and no longer. Keep

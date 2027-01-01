@@ -286,16 +286,33 @@ class PlanService:
             return "The design still fails its audit after several rounds, so this card cannot be approved."
         flags = card.get("checks", {}).get("flags", [])
         if state == "NEEDS_CLARIFICATION":
-            questions = (" ".join(card["open_questions"][:3])
-                         or " ".join(card["autospec_audit"].get("findings", [])[:3])
-                         or " ".join(f["message"] for f in flags if f["blocking"]))
-            return f"{head}\n\nI need one decision before this can be locked. {questions}"
+            return PlanService._why_not_yet(head, card)
         if flags:
             return (f"{head}\n\nThe design passed its audit, but {len(flags)} check(s) on the card need your decision "
                     "before it can be approved. Nothing is built until then.")
         if state == "AWAITING_ASSUMPTIONS_APPROVAL":
             return f"{head}\n\nReview the assumptions I inferred. Nothing is built until you approve them."
         return f"{head}\n\nThe design passed its audit. Check the card, then approve it to start the builder."
+
+    @staticmethod
+    def _why_not_yet(head: str, card: dict[str, Any]) -> str:
+        """What a card that cannot be approved yet asks of the person, in words: the audit's own findings stay on the
+        card."""
+        checks, findings = card.get("checks", {}), card["autospec_audit"].get("findings", [])
+        if card["open_questions"] and not findings:
+            return f"{head}\n\nI need one thing before I can draft this. {' '.join(card['open_questions'][:3])}"
+        blocking = " ".join(f["message"] for f in checks.get("flags", []) if f["blocking"])
+        parts = []
+        for gap in checks.get("constants", []):
+            parts.append(f"{gap['unit']} seems to give only {gap['field']} = {gap['value']}. Confirm that with the "
+                         "button on the card, or tell me when it should give another value.")
+        if checks.get("replace") and not checks.get("constants_only"):
+            parts.append(f"{', '.join(checks['replace']['units'])} needs more locked cases: the button on the card "
+                         "drafts them.")
+        if not parts:
+            parts.append(blocking or "The draft did not pass its own checks, which are listed on the card. Tell me "
+                         "what to change, or ask me to try again, and I will redraft it.")
+        return f"{head}\n\nThe draft is on the card but cannot be approved yet. {' '.join(parts)}"
 
     @staticmethod
     def _announce(card: Any, lead: str = "Action card") -> dict[str, Any]:
@@ -487,6 +504,15 @@ class PlanService:
 
         card = self._edit_card(project_id, session_id, work, calls_model=drop and replace_if_needed)
         self.broker.publish(project_id, session_id, "card_ready", self._announce(card, done))
+        return self.view(project_id, card)
+
+    def confirm_constant(self, project_id: str, session_id: str, unit: str, field: str, value: str) -> dict[str, Any]:
+        """The approver states that an output has only one value. Audited again, and read a second time."""
+        self.check_session(project_id, session_id)
+        card = self._edit_card(project_id, session_id,
+                               lambda: self.planner(project_id).confirm_constant(session_id, unit, field, value),
+                               calls_model=True)
+        self.broker.publish(project_id, session_id, "card_ready", self._announce(card))
         return self.view(project_id, card)
 
     def replace_cases(self, project_id: str, session_id: str) -> dict[str, Any]:
