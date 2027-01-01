@@ -46,6 +46,22 @@ def _summary(spec: str) -> str:
     return first if len(first) <= 160 else first[:156].rsplit(" ", 1)[0] + " ..."
 
 
+def enum_record_notes(types: dict[str, dict[str, str]]) -> list[str]:
+    """What a record that only wraps an enum is, for a field typed with one. A builder takes its name for a
+    language enum (`TokenKind::Plus`) and does not compile."""
+    nested = {name for fields in types.values() for text in fields.values() for name in re.findall(r"\w+", text)}
+    notes = []
+    for name, fields in types.items():
+        if name not in nested or len(fields) != 1:
+            continue
+        (field, text), = fields.items()
+        if text.startswith("enum:"):
+            value = text.removeprefix("enum:").rstrip("?").split("|")[0]
+            notes.append(f'{name} is a record with one string field "{field}", not an enum type: a value of it is '
+                         f'compared as value.{field} == "{value}" and built by setting {field}. It has no variants.')
+    return notes
+
+
 def contract_text(design: BuildSpec, uids: dict[str, str],
                   approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
     by_unit: dict[str, list[dict[str, Any]]] = {}
@@ -74,6 +90,8 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
             entry["approved_disputed_resolutions"] = by_unit[unit.name][:6]
         units.append(entry)
     payload: dict[str, Any] = {"title": design.title, "mode": design.mode, "types": design.types, "units": units}
+    if notes := enum_record_notes(design.types):
+        payload["type_notes"] = notes
     assumptions = [a.statement[:240] for a in design.assumptions
                    if not a.statement.startswith(("Not machine-checkable", "Errors are checked by the locked cases"))]
     if assumptions:

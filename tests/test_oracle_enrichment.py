@@ -31,8 +31,10 @@ from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.control.run_model import RunConfig
 from polyfax_agent.governance.budget import ledger_rows
+from polyfax_agent.overlay.wave_harness import separating_input
 from polyfax_agent.planner.action_card_service import add_cases, cases_from_reply, checkable, survivor_summary
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
+from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
 
 needs = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "python3")), reason="needs cargo and python3")
@@ -176,6 +178,10 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     studio.store.project(project).state_db().execute(
         "INSERT INTO dual_witness_pool VALUES (?,?,?,?)", (run_id, "d1", witness["unit_uid"], json.dumps(witness)))
 
+    weak = client.get(f"/api/v1/projects/{project}").json()["run"]["mutation"]["take"]
+    separating = [json.loads(text) for text in weak["separating_inputs"]]
+    assert separating and all(set(v) == {"available", "requested"} for v in separating)
+
     view = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()
     card = view["card"]
     assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
@@ -190,6 +196,9 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     assert "BOUNDARY_RELATIONAL" in asked and "line 2" not in asked and "input." not in asked.split("## SURVIVING")[1]
     told = asked.split("## REFUTED INPUTS")[1]
     assert '"available":-7' in told and "TIMEOUT" in told
+    # It is also given inputs on which a surviving change answers differently, and neither answer.
+    apart = asked.split("## SEPARATING INPUTS")[1].split("##")[0]
+    assert json.loads(apart.strip()) == [{"input": v, "unit": "take"} for v in separating]
     assert "SECRET-ANSWER" not in asked and "return Ok(" not in asked
 
     # Nothing is built against the new pack without its approval.
@@ -368,3 +377,13 @@ def test_a_guarded_division_does_not_condemn_the_cases_it_does_not_apply_to():
     assert not predicates.evaluate(rewritten, {"need": 6, "rate": 2}, {"wait": 4})
     plain = "implies(input.rate == 0, output.wait == -1)"
     assert checkable("wait", [plain]) == ([plain], [])
+
+
+def test_only_an_answered_difference_on_a_constant_free_input_is_handed_on():
+    probes = [{"unit": "u", "input": {"n": n}} for n in (100, 2, 3, 4)]
+    expected = [{"ok": {"r": 0}}] * 4
+    observed = [{"ok": {"r": 1}}, {"crash": "boom"}, {"err": "E_X"}, {"ok": {"r": 0}}]
+    every = {canonical_jcs(p["input"]) for p in probes}
+    assert separating_input(probes, expected, observed, every) == '{"n":3}'  # shortest; not the crash
+    assert separating_input(probes, expected, observed, every - {'{"n":3}'}) == '{"n":100}'
+    assert separating_input(probes[1:2], expected[1:2], observed[1:2], every) is None

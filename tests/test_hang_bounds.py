@@ -113,6 +113,19 @@ def test_a_mutant_that_hangs_on_some_cases_is_still_caught_by_a_wrong_answer_on_
 
 
 @needs_node
+def test_a_copy_that_only_crashed_on_the_cases_is_still_probed_for_a_wrong_answer(tmp_path, monkeypatch):
+    harness = _harness(tmp_path, _number_design(), CANDIDATE["typescript"])
+    # Dies on one locked case (n = 7), and answers wrongly only on an input no case holds.
+    _handmade(monkeypatch, 'if (input.n === 7) { throw new Error("x"); }\n'
+                           "if (input.n === 2) { return { m: 5 }; }\nreturn { m: input.n * 2 };")
+
+    report = harness._mutation("twice", UnitCode(CANDIDATE["typescript"]))
+
+    assert (report.contract_kills, report.crash_only_kills) == (0, 1), report
+    assert '{"n":2}' in harness.separating["twice"]
+
+
+@needs_node
 def test_each_runaway_run_ends_within_five_seconds(tmp_path):
     for source, expected in ((LOOPS["typescript"], "timeout"), (FLOODS["typescript"], "crash")):
         harness = _harness(tmp_path / expected, _number_design(), source)

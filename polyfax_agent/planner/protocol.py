@@ -74,7 +74,7 @@ Reply JSON:
  "open_questions": [str], "clarification_chips": [<=3 short refinements]}
 TYPES & ERRORS. Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional.
 TypeName is CamelCase; every "types" entry is a record (never bare scalar/list/enum), and InType/OutType are always
-declared record names (no dangling types). map<T> has string keys only (never map<K,V>/dict/Record; use [{key,value}]
+declared record names (no dangling types). Never make a record just to name an enum: put enum:a|b on the field. map<T> has string keys only (never map<K,V>/dict/Record; use [{key,value}]
 for non-string keys). Error codes: E_NAME or ERR_NAME after "!" (keep user spelling); response status fields are
 output fields, not signature errors. Declare only reachable errors (enums/bools cannot be invalid; take unknown
 codes as int/string). Max 3 units per module.
@@ -227,7 +227,9 @@ Reply: {"verdicts": [{"id": id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC
 == MODE: ENRICH ==
 Strengthen a weak locked pack from the contract alone against "SURVIVING CHANGES" and "REFUTED INPUTS". Add boundary
 triples, zeros/extremes, branch-telling outputs, and "must exist"/"unique"/"non-empty" cases using repeat markers
-where long. Only new distinct inputs; do not alter existing cases or invent unstated expectations. Reply:
+where long. Only new distinct inputs; do not alter existing cases or invent unstated expectations. On each of the
+"SEPARATING INPUTS" an unnoticed change answers differently from the built program (neither answer is shown): add a
+case for it with the answer the contract gives, or leave it out where the contract gives none. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 
 == MODE: TESTS ==

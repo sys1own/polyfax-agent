@@ -513,7 +513,8 @@ class PlanService:
             return self.planner(project_id).correct_case(session_id, case_id, expect=expect, kind=kind, drop=drop,
                                                          replace_if_needed=replace_if_needed)
 
-        card = self._edit_card(project_id, session_id, work, calls_model=drop and replace_if_needed)
+        calls = (drop and replace_if_needed) or (not drop and self.planner(project_id).rereads(session_id, case_id))
+        card = self._edit_card(project_id, session_id, work, calls_model=calls)
         self.broker.publish(project_id, session_id, "card_ready", self._announce(card, done))
         return self.view(project_id, card)
 
@@ -595,7 +596,9 @@ class PlanService:
                 "text": f"Planner is adding locked cases for {', '.join(sorted(survivors))}. "
                         "Nothing is being built."})
             try:
-                card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors, refuted=refuted)
+                separating = {name: view["mutation"][name].get("separating_inputs", []) for name in survivors}
+                card = planner.enrich(session, run_id, view["blueprint_digest_0x07"], survivors, refuted=refuted,
+                                      separating=separating)
             except Exception as exc:
                 self.broker.publish(project_id, session, "plan_failed", {"text": f"Enrichment stopped: {exc}"[:600]})
                 self._say(project_id, "error", session, {"text": str(exc)[:900]})
