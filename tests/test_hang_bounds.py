@@ -278,8 +278,10 @@ def test_a_large_nested_integer_exposes_a_unit_that_steps_through_time(tmp_path)
     cases = tuple(case("makespan", i, "ok", {"jobs": [{"duration": d} for d in ds], "cap": c},
                        {"ok": {"makespan": m}}) for i, (ds, c, m) in enumerate(rows, 1))
     design = BuildSpec(title="m", types=jobs, units=(unit,), cases=cases)
-    source = ("let t = 0;\nfor (const job of input.jobs) { for (let i = 0; i < job.duration; i++) { t += 1; } }\n"
-              "return { makespan: t };")
+    # One step per unit of time, and 64 exact additions a step: one addition a step finishes 10**9 steps inside the
+    # run limit on a fast machine, and a unit that answers in time has not hung.
+    source = ("let t = 0;\nfor (const job of input.jobs) { for (let i = 0; i < job.duration; i++) {\n"
+              "  for (let k = 0; k < 64; k++) { t += 0.015625; }\n} }\nreturn { makespan: t };")
     harness = _harness(tmp_path, design, source)
     clone_tree(harness.staging, harness.current)
     shutil.copytree(harness.staging / "ts", harness.current / "ts", dirs_exist_ok=True)
