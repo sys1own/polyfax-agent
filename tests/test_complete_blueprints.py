@@ -104,18 +104,19 @@ def assert_stated(planner, card):
 
 
 def test_the_constant_is_asked_about_after_wrong_cases_hid_it(tmp_path):
-    """The live failure: two rounds of wrong arithmetic, a redrawn contract, and only then the one-valued output."""
-    repairs = []
+    """The live failure: wrong arithmetic, a contract sent back, and only then the one-valued output."""
+    repairs, draws = [], []
 
     def cases(user):
         if "## FAILING CASES\n" in user:
             failing = json.loads(re.search(r"^## FAILING CASES\n(.*)$", user, re.M).group(1))
             repairs.append(failing)
-            right = len(repairs) > 2
-            return {"cases": [accepted(f["input"]["seqs"], None if right else 7) for f in failing]}
+            return {"cases": [accepted(f["input"]["seqs"], 7) for f in failing]}
         if "## DELTA\n" in user:
             return {"cases": []}
-        return {"cases": [*[accepted(s, 7) for s in GOOD], *map(refused, BAD)]}
+        draws.append(user)
+        count = None if len(draws) > 1 else 7
+        return {"cases": [*[accepted(s, count) for s in GOOD], *map(refused, BAD)]}
 
     def contract(user, number):
         return confirming(user, number) if number else ledger()
@@ -125,9 +126,10 @@ def test_the_constant_is_asked_about_after_wrong_cases_hid_it(tmp_path):
     card = planner.draft(REQUEST)
 
     assert_stated(planner, card)
-    assert len(repairs) == 3 and "Asking whether an output that no case could vary has only one value." in said
+    assert len(repairs) == 1 and len(draws) == 2
+    assert "Asking whether an output that no case could vary has only one value." in said
     assert "REVIEW" in transport.modes() and transport.modes()[-1] == "REVIEW"
-    assert transport.modes().count("CONTRACT") == 3  # drafted, redrawn, and asked about the constant
+    assert transport.modes().count("CONTRACT") == 3  # drafted, sent the postcondition, asked about the constant
 
 
 def test_a_case_writer_that_reports_a_constant_needs_no_second_try(tmp_path):

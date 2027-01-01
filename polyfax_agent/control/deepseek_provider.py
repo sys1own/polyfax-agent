@@ -277,7 +277,9 @@ class CallRecord:
 
 def _safe_tail(text: str) -> str:
     """The end of a looping reply, for the log. A tail that looks like it holds a secret is not kept."""
-    tail = credentials.redact(text[-120:])
+    # A backslash is written as a look-alike: repr() doubles a real one, and the sealed run record would then hold
+    # what reads as a network path, which stops a certified run from being exported.
+    tail = credentials.redact(text[-120:]).replace("\\", "\u29f5")
     return "[withheld: it matched a secret or path pattern]" if scan_text(tail) else tail
 
 

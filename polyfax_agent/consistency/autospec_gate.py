@@ -16,6 +16,8 @@ from typing import Any
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, unit_uid, workspace_from_design
 from polyfax_agent.consistency.boundaries import coverage_needs
+from polyfax_agent.consistency.predicate_types import judge
+from polyfax_agent.consistency.predicate_types import problems as predicate_problems
 from polyfax_agent.consistency.satisfiability import wire_overflow_witnesses
 from polyfax_agent.contracts.cbir_bridge import lower_linear_constraints_to_smt2
 from polyfax_agent.emitters import logic
@@ -327,8 +329,31 @@ def _distinct_cases(name: str, found: list[dict[str, Any]],
     return distinct, repeats
 
 
+def _predicate_types(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome,
+                     settled: frozenset[str]) -> dict[str, set[str]]:
+    """{unit: its predicates that its declared types rule out}. These are faults of the contract, found before
+    any case exists. A unit taken unchanged from a certified parent was judged with that parent."""
+    designs = {u.name: u for u in design.units}
+    broken: dict[str, set[str]] = {}
+    for name, unit in workspace.units.items():
+        if name in settled:
+            continue
+        spec = designs[name]
+        for role, texts, out_type in (("precondition", spec.preconditions, None),
+                                      ("postcondition", spec.postconditions, unit.out_type),
+                                      ("invariant", spec.invariants, unit.out_type)):
+            for text in texts:
+                found = predicate_problems(text, workspace, unit.in_type, out_type)
+                if found:
+                    broken.setdefault(name, set()).add(text)
+                    outcome.fail(2, "INVALID_PREDICATE_SYNTAX",
+                                 f"unit {name}: {role} {text!r} cannot be used. {'; '.join(found[:4])}",
+                                 {"unit": name, "predicate": text})
+    return broken
+
+
 def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome, coverage: bool,
-                     settled: frozenset[str] = frozenset()) -> None:
+                     settled: frozenset[str] = frozenset(), broken: dict[str, set[str]] | None = None) -> None:
     by_unit: dict[str, list[dict[str, Any]]] = {name: [] for name in workspace.units}
     try:
         readable = []
@@ -350,7 +375,10 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
     designs = {u.name: u for u in design.units}
     for name, unit in workspace.units.items():
         spec = designs[name]
+        unusable = (broken or {}).get(name, set())  # already reported: no case is judged by these
         for text in (*spec.preconditions, *spec.postconditions, *spec.invariants):
+            if text in unusable:
+                continue
             try:
                 predicates.parse(text)
             except PreflightError as exc:
@@ -363,6 +391,7 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
         distinct, repeats = _distinct_cases(name, found, outcome)
         ok = [c for c in distinct if c["kind"] == "ok"]
         nok = [c for c in distinct if c["kind"] == "nok"]
+        raised: set[str] = set()  # predicates already reported as not computable: once each is enough
         for case in found:
             label = f"{name}/{case['case_id']}"
             problems = violations(case["input"], workspace.schema(unit.in_type))
@@ -382,11 +411,22 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                                  f"{label}: expected output breaks {unit.out_type}: {problems[:2]}")
                     continue
                 for text in spec.postconditions:
-                    if not predicates.evaluate(text, case["input"], expect["ok"]):
+                    if text in unusable:
+                        continue
+                    holds, error = judge(text, case["input"], expect["ok"])
+                    if error:
+                        # Not a verdict on the case: the contract has to change, so no case is recomputed for it.
+                        if text not in raised:
+                            raised.add(text)
+                            outcome.fail(2, "PREDICATE_EVAL_ERROR",
+                                         f"unit {name}: postcondition {text!r} cannot be computed on case "
+                                         f"{case['case_id']}: {error}", {"unit": name, "predicate": text})
+                    elif not holds:
                         seen = evaluated_terms(text, case["input"], expect["ok"])
                         outcome.fail(4, "VACUOUS_ORACLE",
                                      f"{label}: expected output contradicts postcondition {text!r}"
-                                     + (f" where {seen}" if seen else ""))
+                                     + (f" where {seen}" if seen else ""),
+                                     {"unit": name, "case_id": case["case_id"], "predicate": text})
             else:
                 outcome.fail(4, "VACUOUS_ORACLE", f"{label}: expect must be {{\"ok\":..}} or {{\"err\":..}}")
         if unit.lane != "LLM_BLU_NARROW" or name in settled:
@@ -407,7 +447,7 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
         if len(answers) < 2:
             outcome.fail(4, "STUB_PASSES_ORACLE", f"{name}: a constant stub would pass every case")
         samples = [c for c in distinct if "ok" in c["expect"]]
-        if spec.postconditions and samples and all(
+        if spec.postconditions and not unusable and samples and all(
                 all(predicates.evaluate(p, c["input"], m) for p in spec.postconditions)
                 for c in samples for m in _output_mutants(c["expect"]["ok"])):
             outcome.fail(4, "TAUTOLOGICAL_ASSERTION", f"{name}: postconditions accept every mutated output")
@@ -499,14 +539,15 @@ def _has_int_arithmetic(postconditions: tuple[str, ...]) -> bool:
     return False
 
 
-def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome) -> None:
+def _wire_range_audit(design: BuildSpec, workspace: Workspace, outcome: AuditOutcome,
+                      broken: dict[str, set[str]] | None = None) -> None:
     """Reject contracts whose postconditions force an integer output outside ±(2^53 - 1) without an overflow branch,
     and numeric kernels whose own expressions do."""
     designs = {u.name: u for u in design.units}
     for name, unit in workspace.units.items():
         if unit.emitter_kind == "NUMERICAL_MATH_KERNEL":
             _kernel_range_audit(design, workspace, unit, designs[name], outcome)
-        if unit.lane != "LLM_BLU_NARROW":
+        if unit.lane != "LLM_BLU_NARROW" or name in (broken or {}):
             continue
         spec = designs[name]
         if not spec.postconditions or handles_wire_overflow(unit, spec):
@@ -708,10 +749,11 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
 
     if workspace is not None or (not greenfield and design.units and not cycle):
         _precondition_contradictions(design, workspace, request, drafted, outcome)
+    broken = _predicate_types(design, workspace, outcome, settled) if workspace is not None else {}
     if workspace is not None and not outcome.contradictions:
-        _wire_range_audit(design, workspace, outcome)
+        _wire_range_audit(design, workspace, outcome, broken)
     if workspace is not None:
-        _oracle_adequacy(design, workspace, outcome, coverage, settled)
+        _oracle_adequacy(design, workspace, outcome, coverage, settled, broken)
 
     if request and not outcome.contradictions:
         body = canonical_jcs(design.model_dump(mode="json"))

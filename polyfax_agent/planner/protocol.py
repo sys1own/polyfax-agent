@@ -109,12 +109,14 @@ already placed, and a total over time only changes where something starts or end
 RESERVED NAMES. The builder refuses a field or unit name that is a keyword or built-in of any target language. Never
 use one of these as either; pick a longer name instead (packet_byte, record_type, default_value):
 <<RESERVED>>.
-BEFORE REPLYING, check these three; a design that breaks one is refused:
+BEFORE REPLYING, check these four; a design that breaks one is refused:
 1. Unit names are unique across all languages. One operation in two languages is two units with two names (for
    example encode_packet_cpp20 and encode_packet_python), never two units both called encode_packet.
 2. No field or unit is called type, byte, match, in, default, class, ref, mod, fn, let, struct, enum, const or
    return, nor any reserved name below: write kind or event_kind, byte_val.
 3. A CLI_ARG_PARSER unit takes {argv}, declares exactly one error code and has exactly one output field per flag.
+4. Every unit whose emitter_kind is "" declares at least one error code or returns an explicit boolean or status
+   rejection field. This holds for a unit that recovers or skips bad data too: name the input it cannot accept.
 JSON TEXT. A unit that returns JSON text inside a string field (a stdout or body field) says in "spec" that it is
 compact canonical JSON, with no spaces after ',' or ':' (as json.dumps with separators=(",", ":") writes it),
 unless the request asks for another layout.
@@ -184,9 +186,18 @@ requirements that look contradictory exactly as given: a solver decides, not you
 producer and a consumer as wire_contracts, and stated version pins as dependencies.
 When the request asks for postconditions, invariants or conservation laws, each model-written unit states at least one
 as a predicate in its "postconditions"; they are properties of a unit, never a unit of their own.
-Predicates use a Python-like subset over input.f and output.f: comparisons, and/or/not, + - * // %, len, abs,
-min, max, sum, all/any with one comprehension of a single "for" (there is no range, enumerate or zip, and no
-second "for"), implies(a, b). Add one only when it follows from the request.
+PREDICATE EXPRESSION GRAMMAR. "preconditions" and "postconditions" are type-checked against "types" before any
+case is written, and one that breaks a rule below is sent back:
++------------------------------------------------------------------------------------------------------+
+| values     input.f, output.f, and only fields the record declares; literals, true, false, null        |
+| length     len(xs) for a list or a string. NEVER xs.length, xs.len(), xs.size, xs.count, xs.is_empty  |
+| elements   xs[i], xs[0]; the last one is xs[-1], guarded: implies(len(xs) > 0, xs[-1].f == ..)        |
+| operators  == != < <= > >=, and, or, not, in, not in, + - * / // %, a if c else b                     |
+| functions  len, abs, min, max, sum, sorted, set, all, any, implies(a, b), and nothing else            |
+| loops      all(cond for x in xs), any(..), sum(x.f for x in xs): one "for", one variable              |
+| never      methods (no .append, .count(x), .startswith), slices such as xs[:-1], range, enumerate, zip |
++------------------------------------------------------------------------------------------------------+
+Add a predicate only when it follows from the request.
 A predicate is code in that subset, never a sentence; never restate a type (no "is an integer"). Every
 postcondition must hold, all of them together, for every input the preconditions allow and the unit accepts, not
 only the usual ones: before writing "after >= before" beside "after <= limit", ask what happens when "before" already

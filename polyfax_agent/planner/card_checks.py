@@ -173,14 +173,33 @@ def rejection_request(name: str) -> str:
             "assumptions.")
 
 
+_TRIGGER_CHARS = 240
+
+
+def _triggers(unit: UnitDesign, codes: tuple[str, ...]) -> str:
+    """The sentences of the spec that say when each code is returned, whole, as many as fit."""
+    sentences = [" ".join(s.split()) for s in re.split(r"(?<=[.;])\s+|\n+", unit.spec)]
+    said: list[str] = []
+    for code in codes:
+        found = next((s for s in sentences if re.search(rf"\b{re.escape(code)}\b", s)), "")
+        if not found or found in said:
+            continue
+        if len(found) > _TRIGGER_CHARS:  # one sentence too long for the card: end at a word, and say it goes on
+            found = found[:_TRIGGER_CHARS].rsplit(" ", 1)[0].rstrip(" ,;:.") + " ..."
+        if said and len(" ".join([*said, found])) > _TRIGGER_CHARS:
+            break
+        said.append(found)
+    return f" When: {' '.join(said)}" if said else ""
+
+
 def with_rejections_stated(design: BuildSpec, asked: set[str]) -> BuildSpec:
     """A rejection added for the audit changes what the program does, so it is listed for the approver."""
     listed = {a.statement for a in design.assumptions}
     added = []
     for unit in design.units:
         codes = _errors(unit) if unit.name in asked else ()
-        statement = (f"{unit.name} refuses some input with {', '.join(codes)}. Its earlier draft refused nothing and "
-                     f"the audit needs rejections to test, so check that you want this. Spec: {unit.spec[:400]}")
+        statement = (f"{unit.name} refuses some input with {', '.join(codes)}; its earlier draft refused nothing "
+                     f"and the audit needs rejections to test, so check that you want this.{_triggers(unit, codes)}")
         if codes and statement not in listed:
             added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=statement))
     return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design

@@ -44,6 +44,7 @@ from polyfax_agent.consistency.extension_merger import (
     settled_units,
     summarize,
 )
+from polyfax_agent.consistency.predicate_types import without_length_methods
 from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_token_count
 from polyfax_agent.control.deepseek_provider import (
     CASES_REASONING_TOKENS,
@@ -125,6 +126,7 @@ from polyfax_agent.verify_core import predicates
 from polyfax_agent.verify_core.mutation_audit import CRASH_ONLY
 
 MAX_DRAFT_ROUNDS = 3
+ESCALATION_ROUNDS = 2  # further rounds when cases still break a postcondition as the rounds run out
 MAX_SHAPE_REPAIRS = 2  # a design the audit cannot read goes back this often without using up a drafting round
 MAX_CLARIFY_ROUNDS = 3
 MAX_PREVIEW_CASES = 60
@@ -267,7 +269,7 @@ def checkable(name: str, texts: Any, success: frozenset[str] | None = None
                               f"{str(text)[:200]}"})
                 continue
         try:
-            kept.append(_guarded(str(text)))
+            kept.append(_guarded(without_length_methods(str(text))))
         except PreflightError:
             notes.append({"category": "ENV_CONTRACT", "value_jcs": "null", "provenance": "PLANNER_INFERRED_APPROVED",
                           "statement": f"Not machine-checkable, so not enforced for {name}: {str(text)[:200]}"})
@@ -618,6 +620,51 @@ def _wrong_cases(design: BuildSpec, outcome: AuditOutcome, drafted: list[dict[st
     mine = {_case_key(c) for c in drafted}
     return {key: why for identifier, why in faulty_cases(outcome.findings).items()
             if identifier in by_id and (key := _case_key(by_id[identifier])) in mine}
+
+
+_BROKEN_POSTCONDITION = re.compile(r"""contradicts postcondition ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")""")
+
+
+def _failed(message: str) -> str:
+    """The postcondition a finding says a case breaks, as it is written there, or ""."""
+    found = _BROKEN_POSTCONDITION.search(message)
+    return found.group(1) if found else ""
+
+
+def _untried(payload: dict[str, Any], held: list[dict[str, Any]],
+             wrong: dict[tuple[str, str], list[str]]) -> dict[tuple[str, str], list[str]]:
+    """The wrong cases that may still be worked out again: each breaks something its unit has not yet been
+    recomputed for. One such try is bought per unit and postcondition, whatever came of it."""
+    tried = {tuple(pair) for pair in payload.get("recomputed", [])}
+    units = {_case_key(c): c["unit"] for c in held}
+    return {key: why for key, why in wrong.items()
+            if key in units and any((units[key], _failed(w)) not in tried for w in why)}
+
+
+def _persisting(payload: dict[str, Any], design: BuildSpec,
+                wrong: dict[tuple[str, str], list[str]]) -> dict[tuple[str, str], tuple[OracleCase, str]]:
+    """{(unit, postcondition): (a case that still breaks it, what was found)} where recomputing is used up."""
+    tried = {tuple(pair) for pair in payload.get("recomputed", [])}
+    left: dict[tuple[str, str], tuple[OracleCase, str]] = {}
+    for case in design.cases:
+        for why in wrong.get(_case_key(case.model_dump(mode="json")), []):
+            if (predicate := _failed(why)) and (case.unit, predicate) in tried:
+                left.setdefault((case.unit, predicate), (case, why))
+    return left
+
+
+def _escalation(stuck: dict[tuple[str, str], tuple[OracleCase, str]]) -> str:
+    """What the contract drafter is told once recomputing the cases did not make them fit."""
+    lines = []
+    for (unit, predicate), (case, why) in sorted(stuck.items())[:4]:
+        terms = why.partition(" where ")[2]
+        lines.append(
+            f"unit {unit}: its cases were worked out again with reasoning and still do not fit the postcondition "
+            f"{predicate[:240]}. Example {case.kind} case: input={case.input_jcs[:240]} "
+            f"expect={case.expect_jcs[:240]}" + (f" where {terms[:240]}" if terms else "") + ". Correct whichever "
+            "of the predicate and the spec is wrong, so that every correct answer satisfies the predicate. Do not "
+            "drop or weaken a rule the request asks for.")
+    return "\n".join(lines)
 
 
 _REFUTED_PER_UNIT = 4
@@ -1177,11 +1224,14 @@ class PlannerService:
         drawn: list[dict] = []  # the cases written for this extension
         thin: list[str] = []
         wrong: dict[tuple[str, str], list[str]] = {}
-        payload["pruned_notes"], payload["repaired_units"], payload["hard_units"] = [], [], []
+        payload["pruned_notes"], payload["recomputed"], payload["hard_units"] = [], [], []
         if payload.get("delta"):
             previous = canonical_jcs(payload["delta"])
-        for round_number in range(1, MAX_DRAFT_ROUNDS + 1):
-            last = round_number == MAX_DRAFT_ROUNDS
+        round_number, limit = 0, MAX_DRAFT_ROUNDS
+        escalated: set[tuple[str, str]] = set()
+        while round_number < limit:
+            round_number += 1
+            last = round_number == limit
             if merged is None or contract_notes:
                 reply = self._call(payload, "EXTEND_CONTRACT", {
                     "HOST LANGUAGES": host_languages(), "REQUEST": request,
@@ -1225,7 +1275,8 @@ class PlannerService:
             kept = [c.model_dump(mode="json") for c in merged.cases]
             have = {c["unit"] for c in drawn}
             thin = [n for n in thin if n in targets]
-            mending = {c["unit"] for c in drawn if _case_key(c) in wrong}
+            open_now = _untried(payload, drawn, wrong)
+            mending = {c["unit"] for c in drawn if _case_key(c) in open_now}
             if mending:
                 drawn = self._repair_cases(payload, merged, drawn, wrong, kept)
             if thin:  # coverage gaps only add to what is there
@@ -1256,13 +1307,18 @@ class PlannerService:
                     payload["pruned_notes"] += notes
                     design = with_removals_stated(assembled(drawn), routed)
                     outcome = self._audit(payload, design)
-            if outcome.passed or outcome.infeasible or last:
+            if outcome.passed or outcome.infeasible:
                 break
-            found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
-            self._say(payload, f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found {len(outcome.findings)} "
-                               f"problem(s); revising. {found}")
             wrong = _wrong_cases(design, outcome, drawn)
             contract_notes = self._contract_notes(payload, design, outcome, wrong)
+            limit, escalated, handed_back = self._escalate(payload, design, wrong, round_number, limit, escalated)
+            if round_number >= limit:
+                break
+            found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
+            self._say(payload, f"Audit round {round_number} of {limit} found {len(outcome.findings)} "
+                               f"problem(s); revising. {found}")
+            if handed_back:
+                self._say(payload, handed_back)
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
             thin = short_of_cases(design, outcome.findings)
@@ -1469,7 +1525,8 @@ class PlannerService:
             "FAILING CASES": failing, "COVERAGE TARGETS": targets,
             "PROBLEMS WITH THE PREVIOUS CASES": notes, "DELTA": _DELTA if delta else "",
         }, {"max_tokens": ceiling, "about": ", ".join(batch),
-            "single": len(batch) == 1, "salvage": _Salvage(batch, enough), "reasoning": think})
+            # A recompute is one try: a reply cut off in thought sends the contract back, not the same call again.
+            "single": len(batch) == 1 and not failing, "salvage": _Salvage(batch, enough), "reasoning": think})
 
     def _thinks(self, payload: dict[str, Any], design: BuildSpec, names: list[str]) -> bool:
         """Whether a delta for these units needs the fast model to think: one has already had a case refused, or its
@@ -1561,12 +1618,18 @@ class PlannerService:
         """`held`, the planner's cases, with each unit's wrong ones worked out again by the fast model, thinking.
         `fixed` are cases that are not the planner's to change. Every other case stays. A new answer is taken only when
         the audit finds no fault with it; otherwise the old case stays for the next audit."""
+        open_now = _untried(payload, held, wrong)
         by_unit: dict[str, list[dict[str, Any]]] = {}
         for case in held:
-            if _case_key(case) in wrong:
+            if _case_key(case) in open_now:
                 by_unit.setdefault(case["unit"], []).append(case)
         if not by_unit:
             return held
+        # Counted before the call, so that a reply that never arrives uses up the try as well.
+        recomputed = {tuple(pair) for pair in payload.get("recomputed", [])}
+        recomputed |= {(name, _failed(why))
+                       for name, bad in by_unit.items() for c in bad for why in wrong[_case_key(c)]}
+        payload["recomputed"] = sorted(list(pair) for pair in recomputed)
         self._say(payload, f"Recomputing {sum(map(len, by_unit.values()))} wrong case(s) of {', '.join(by_unit)} with "
                            "reasoning; every other case is kept.")
         jobs = []
@@ -1584,7 +1647,6 @@ class PlannerService:
             if isinstance(reply, Exception):
                 self._say(payload, f"The cases of {name} could not be recomputed: {reply}")
                 continue
-            payload["repaired_units"] = sorted({*payload.get("repaired_units", []), name})
             self._note_constants(payload, design, [name], reply)
             drawn = _corrected(corrections, cases_from_reply(reply, {name}))
             offered = {_case_key(c): c for c in drawn}
@@ -1700,11 +1762,20 @@ class PlannerService:
         rejected = ""  # a reply that never became a design: what there is to correct
         mended = False
         round_number, spare = 0, MAX_SHAPE_REPAIRS
-        while round_number < MAX_DRAFT_ROUNDS:
+        limit = MAX_DRAFT_ROUNDS
+        payload["recomputed"] = []
+        escalated: set[tuple[str, str]] = set()  # postconditions the contract has been sent back for
+        while round_number < limit:
             round_number += 1
             if design is None or contract_notes:
-                reply = self._contract_call(payload, mode, self._contract_json(design) if design else rejected,
-                                            contract_notes)
+                try:
+                    reply = self._contract_call(payload, mode,
+                                                self._contract_json(design) if design else rejected, contract_notes)
+                except (ProviderError, BudgetExhausted) as exc:
+                    if design is None or round_number <= MAX_DRAFT_ROUNDS:
+                        raise
+                    self._say(payload, f"The contract could not be drafted again: {exc}")
+                    break  # a further round that cannot be paid for leaves the draft as it stands
                 if design is None and reply.get("no_software_goal") is True and not reply.get("units"):
                     if not names_a_goal(request):
                         return self._no_goal(payload, mode, reply)
@@ -1726,7 +1797,7 @@ class PlannerService:
                             contract_notes += "\n" + wire_conflict_note(_wire_conflicts(*disputed))
                         if spare:
                             round_number, spare = round_number - 1, spare - 1
-                        if round_number < MAX_DRAFT_ROUNDS:
+                        if round_number < limit:
                             self._say(payload, "Drafting the contract again with that problem named.")
                         continue
                     reply, redrawn = found
@@ -1749,7 +1820,7 @@ class PlannerService:
                     early = audit(confirmed, request, coverage=False, drafted=True)
             if early.infeasible:
                 wires = _wire_conflicts(design, early)
-                if not wires or round_number == MAX_DRAFT_ROUNDS:
+                if not wires or round_number >= limit:
                     return design, early
                 disputed, contract_notes, cases = (design, early), wire_conflict_note(wires), []
                 self._say(payload, "Sending the design back to check that its contradiction is really required.")
@@ -1764,6 +1835,11 @@ class PlannerService:
                     repaired = True
                     asked |= {key.partition(":")[2] for key, _ in unmet if key.startswith("rejection:")}
                     broken = "\n".join([broken, *(message for _, message in unmet)])
+                contract_notes = broken[:4000]
+                self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
+                continue
+            if "INVALID_PREDICATE_SYNTAX:" in broken and round_number < limit:
+                # No case can be judged by such a predicate, so none is paid for while the contract can still change.
                 contract_notes = broken[:4000]
                 self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
                 continue
@@ -1782,7 +1858,8 @@ class PlannerService:
                 redo = [n for n in wanted if n in case_notes or n not in drawn_for]
                 thin = [n for n in thin if n in drawn_for]  # nothing left to add to: draw the whole set
                 held = carried - numbers_in(self._contract_json(design))
-                mending = {c["unit"] for c in cases if _case_key(c) in wrong}
+                open_now = _untried(payload, cases, wrong)
+                mending = {c["unit"] for c in cases if _case_key(c) in open_now}
                 if mending:
                     # A case at fault is worked out again where it stands; its unit's other cases are not redrawn.
                     cases = self._repair_cases(payload, design, cases, wrong, supplied_cases)
@@ -1835,12 +1912,15 @@ class PlannerService:
                     return stated, audited
             still = unraised_errors([(f.code, f.message) for f in outcome.findings])
             persisting, unraised = still & unraised, still
-            if round_number < MAX_DRAFT_ROUNDS:
-                found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
-                self._say(payload, f"Audit round {round_number} of {MAX_DRAFT_ROUNDS} found "
-                                   f"{len(outcome.findings)} problem(s); revising. {found}")
             wrong = _wrong_cases(design, outcome, cases) if mode == "GREENFIELD" else {}
             contract_notes = self._contract_notes(payload, design, outcome, wrong)
+            limit, escalated, handed_back = self._escalate(payload, design, wrong, round_number, limit, escalated)
+            if round_number < limit:
+                found = _findings_line([f"{f.code}: {f.message}" for f in outcome.findings])
+                self._say(payload, f"Audit round {round_number} of {limit} found "
+                                   f"{len(outcome.findings)} problem(s); revising. {found}")
+            if handed_back:
+                self._say(payload, handed_back)
             # A case that names an undeclared code is wrong, or its signature is: both drafters hear that too.
             case_notes = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings
                                    if f.stage == 4 or f.code == "MISSING_ERROR_TAXONOMY")[:4000]
@@ -1852,7 +1932,7 @@ class PlannerService:
                 removable |= reported
                 persisting = persisting - reported
                 contract_notes = f"{contract_notes}\n{unreachable_request(reported, payload['unreachable'])}".strip()
-                if round_number == MAX_DRAFT_ROUNDS and not extended:  # the change still needs a round to be drawn
+                if round_number == limit and not extended:  # the change still needs a round to be drawn
                     extended, round_number = True, round_number - 1
             if mode == "GREENFIELD" and persisting:  # drawing the cases again did not do it: the contract may be why
                 removable |= persisting
@@ -1932,20 +2012,40 @@ class PlannerService:
 
         What is wrong with particular cases, or missing from them, is for the case writer. A predicate lives in the
         contract even though the oracle stage is what finds it unusable, and a case that breaks a postcondition may
-        mean the postcondition is wrong: it says so only once that unit's cases have been recomputed with thought and
-        one still does not fit."""
+        mean the postcondition is wrong: it says so once that unit's cases have been recomputed for it."""
         hard = {c.case_id: c.unit for c in design.cases if _case_key(c.model_dump(mode="json")) in wrong}
         payload["hard_units"] = sorted({*payload.get("hard_units", []), *hard.values()})
-        tried = set(payload.get("repaired_units", []))
-        recomputable = {f"{unit}/{identifier}:" for identifier, unit in hard.items() if unit not in tried}
+        tried = {tuple(pair) for pair in payload.get("recomputed", [])}
 
         def for_cases(finding: Any) -> bool:
             if finding.stage != 4 or finding.code == "UNBOUND_SPEC_PREDICATE":
                 return False
-            return finding.code == COVERAGE_GAP or "postcondition" not in finding.message \
-                or finding.message.startswith(tuple(recomputable))
+            if finding.code == COVERAGE_GAP or "postcondition" not in finding.message:
+                return True
+            return any(finding.message.startswith(f"{unit}/{identifier}:") and (unit, _failed(finding.message))
+                       not in tried for identifier, unit in hard.items())
 
-        return "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if not for_cases(f))[:1500]
+        stuck = _escalation(_persisting(payload, design, wrong))
+        heard = "\n".join(f"{f.code}: {f.message}" for f in outcome.findings if not for_cases(f))[:1500]
+        return f"{stuck}\n{heard}".strip() if stuck else heard
+
+    def _escalate(self, payload: dict[str, Any], design: BuildSpec, wrong: dict[tuple[str, str], list[str]],
+                  round_number: int, limit: int, escalated: set[tuple[str, str]]
+                  ) -> tuple[int, set[tuple[str, str]], str]:
+        """(how many rounds there are now, the postconditions the contract has been sent back for, what to tell the
+        user). A case that breaks a postcondition gets one recompute and then one look at the contract, even when it
+        shows up in the last round; the number of further rounds is bounded."""
+        stuck = set(_persisting(payload, design, wrong))
+        untried = any(_failed(w) for why in _untried(
+            payload, [c.model_dump(mode="json") for c in design.cases], wrong).values() for w in why)
+        if round_number >= limit and limit < MAX_DRAFT_ROUNDS + ESCALATION_ROUNDS and (stuck - escalated or untried):
+            limit += 1
+        said = ""
+        if stuck - escalated and round_number < limit:
+            names = ", ".join(sorted({unit for unit, _ in stuck - escalated}))
+            said = (f"Recomputing did not make the cases of {names} fit; sending the contract back with the "
+                    "postcondition they break.")
+        return limit, escalated | stuck, said
 
     def _take(self, payload: dict[str, Any], design: BuildSpec, existing: list[dict[str, Any]],
               drawn: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1970,6 +2070,7 @@ class PlannerService:
         planned = set(_written_by_planner(design))
         wrong = _wrong_cases(design, outcome,
                              [c.model_dump(mode="json") for c in design.cases if c.case_id in planned])
+        wrong = _untried(payload, [c.model_dump(mode="json") for c in design.cases], wrong)
         named = tuple(f"{c.unit}/{c.case_id}:" for c in design.cases if _case_key(c.model_dump(mode="json")) in wrong)
         if wrong and all(is_case_shortfall(f.code, f.message) or (named and f.message.startswith(named))
                          for f in outcome.findings):
