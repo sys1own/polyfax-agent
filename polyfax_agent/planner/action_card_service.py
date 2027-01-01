@@ -30,6 +30,7 @@ from polyfax_agent.consistency.autospec_gate import (
     request_numbers,
     topology_mismatch,
     topology_note,
+    uncalled,
     unit_needs,
     with_plain_names,
     without_repeats,
@@ -1926,7 +1927,7 @@ class PlannerService:
         held_rules: dict[str, int] = {}
         rewriting = False  # the call now being made is that one
         unwritten: list[str] = []  # rules its redraft dropped
-        reshaped = False  # the draft was sent back once for stages that call nothing
+        reshaped: set[bool] = set()  # stage faults already sent back: True for entries no spec calls
         while round_number < limit:
             round_number += 1
             slips: list[Unrunnable] = []
@@ -2006,8 +2007,9 @@ class PlannerService:
             # structural errors and every reserved name, unsupported JSON Schema keywords, wire mismatches and range
             # overflow, unparseable or contradictory predicates, and parts the request names that no unit provides.
             broken, unmet = self._before_cases(design, request, early, include_parts=not repaired)
-            # Asked once. A draft that stays flat is still built, and the card says so.
-            flat = "" if reshaped or mode != "GREENFIELD" else topology_mismatch(design, request)
+            # Each fault is asked about once. A draft that keeps it is still built, and the card says so.
+            listed_only = mode == "GREENFIELD" and bool(uncalled(design))
+            flat = "" if listed_only in reshaped or mode != "GREENFIELD" else topology_mismatch(design, request)
             if slips or ((broken or flat) and spare):
                 # A predicate that cannot be run is sent back once, without using up a round or a free redraw.
                 if slips:
@@ -2016,7 +2018,8 @@ class PlannerService:
                     round_number -= 1
                 else:
                     round_number, spare = round_number - 1, spare - 1
-                reshaped = reshaped or bool(flat)
+                if flat:
+                    reshaped.add(listed_only)
                 broken = "\n".join(filter(None, (broken, flat)))
                 if unmet:  # they go back in this same call, so no second one is made for them
                     repaired = True
@@ -2028,7 +2031,7 @@ class PlannerService:
                 self._say(payload, f"Sending the design back before writing cases. {_findings_line(why)}")
                 continue
             if flat and round_number < limit:
-                reshaped = True
+                reshaped.add(listed_only)
                 contract_notes = "\n".join(filter(None, (broken, flat)))[:4000]
                 self._say(payload, f"Sending the design back before writing cases. {_findings_line(contract_notes)}")
                 continue

@@ -41,8 +41,9 @@ recursive functions or dependency cycles, implement them as mutually recursive i
 unit (no cyclic callees), describe both helpers and their depth/recursion guard in "spec", and record that
 single-unit encapsulation in "assumptions".
 Kahn waves come only from "callees" (all [] = 1 wave). When REQUEST asks for dependent stages or an N-wave DAG, each
-stage calls the one before it: list it in "callees", say so in "spec", declare each error that call can return, and keep
-the chain in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE).
+stage calls the one before it: list it in "callees" and write "call NAME" in "spec" (an entry no spec calls does not
+count), give the stage an input it can make that call from, declare each error the call can return, and keep the chain
+in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE).
 Units are pure functions: state and current time are inputs, new state is an output; share common state via one
 record in "types". Rust core + C ABI/ctypes + Python caller uses FFI_PYO3_CBINDGEN_GLUE (one per called Rust unit,
 flat scalar/enum fields only), never model-written ctypes. Cross-language data MUST share ONE record in "types"

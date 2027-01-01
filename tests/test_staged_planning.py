@@ -13,7 +13,13 @@ from test_planner_airgap import CORE, TYPES, planner_replies, raw_cases, service
 from test_state_contract_gap import APPEND, CHECKING, ONE, REFUSING, _entry, _in, _planned, _raw_cases
 from test_state_contract_gap import needs as needs_toolchain
 
-from polyfax_agent.consistency.autospec_gate import topology_mismatch, topology_note, wave_count
+from polyfax_agent.consistency.autospec_gate import (
+    states_call,
+    topology_mismatch,
+    topology_note,
+    uncalled,
+    wave_count,
+)
 from polyfax_agent.control.deepseek_provider import CASES_REASONING_TOKENS, FLASH, Completion, Provider, estimate_tokens
 from polyfax_agent.governance.budget import BudgetGovernor
 from polyfax_agent.planner import action_card_service
@@ -32,13 +38,22 @@ def _contract(chained: bool) -> dict:
     units = []
     for number, name in enumerate(STAGES):
         callees = [STAGES[number - 1]] if chained and 0 < number < 5 else []
+        spec = " ".join([*(f"First call {callee}." for callee in callees), CORE["spec"]])
         units.append({**CORE, "name": name, "signature": CORE["signature"].replace("check_quota", name),
-                      "callees": callees})
+                      "spec": spec, "callees": callees})
     return {"title": "quota", "types": TYPES, "units": units, "open_questions": [], "assumptions": []}
 
 
 def _design(chained: bool):
     return design_from_reply(_contract(chained), "GREENFIELD", "quota")
+
+
+def _listed_only() -> dict:
+    """Every entry the chained contract has, with no spec that calls it."""
+    contract = _contract(True)
+    for unit in contract["units"]:
+        unit["spec"] = CORE["spec"]
+    return contract
 
 
 @pytest.mark.parametrize("request_text", [
@@ -102,6 +117,56 @@ def test_a_draft_that_stays_flat_is_asked_once_and_the_card_says_so(tmp_path):
     card = service(tmp_path, transport).draft(FIVE_WAVES)
     assert _modes(transport).count("CONTRACT") == 2 and card.card_state == "READY_FOR_APPROVAL"
     assert any("Kahn waves = 1" in note for note in card.checks["notes"])
+
+
+@pytest.mark.parametrize("spec", [
+    "Call tokenize(input); if it returns an error, return that error.", "First calls `tokenize` on the source.",
+    "ast = tokenize(input).", "Invoke the upstream unit tokenize.", "Pass the source to tokenize.",
+    "tokenize is called first.", "Apply tokenize to input.source."])
+def test_a_spec_that_states_the_call_counts(spec):
+    assert states_call(spec, "tokenize")
+
+
+@pytest.mark.parametrize("spec", [
+    "Given the tokens produced by tokenize, parse them.", "Do not call tokenize.", "tokenize is never called here.",
+    "Recall tokenize rules.", "Call tokenize_rust first.", "Parse input.tokens by recursive descent."])
+def test_a_spec_that_only_mentions_or_omits_the_unit_does_not(spec):
+    assert not states_call(spec, "tokenize")
+
+
+def test_entries_no_spec_calls_do_not_make_a_chain():
+    design = design_from_reply(_listed_only(), "GREENFIELD", "quota")
+    assert wave_count(design) == 5 and wave_count(design, called_only=True) == 1
+    assert uncalled(design)[0] == ("check_two", "check_one") and len(uncalled(design)) == 4
+    assert "check_two -> check_one" in topology_mismatch(design, FIVE_WAVES)
+    assert "Kahn waves = 1" in topology_note(design, FIVE_WAVES)
+    assert not topology_mismatch(design, "Check five quotas.") and not topology_note(design, "Check five quotas.")
+
+
+def test_one_uncalled_entry_is_enough_even_where_other_calls_are_real():
+    contract = _contract(True)
+    contract["units"][2]["spec"] = CORE["spec"]
+    design = design_from_reply(contract, "GREENFIELD", "quota")
+    assert uncalled(design) == [("check_three", "check_two")]
+    assert "check_three -> check_two" in topology_mismatch(design, FIVE_WAVES)
+    assert "Kahn waves = 3" in topology_note(design, FIVE_WAVES)
+
+
+def test_a_flat_draft_and_then_uncalled_entries_are_each_sent_back_once(tmp_path):
+    transport = Staged(_contract(False), _listed_only(), _contract(True))
+    planner = service(tmp_path, transport)
+    card = planner.draft(FIVE_WAVES)
+    assert _modes(transport)[:4] == ["CONTRACT", "CONTRACT", "CONTRACT", "CASES"], _modes(transport)
+    assert "check_two -> check_one" in user_text(transport.payloads[2])
+    assert not uncalled(planner.design(card.plan_session_id))
+    assert not any("Kahn waves" in note for note in card.checks["notes"])
+
+
+def test_entries_that_stay_uncalled_are_asked_once_and_the_card_says_so(tmp_path):
+    transport = Staged(_listed_only())
+    card = service(tmp_path, transport).draft(FIVE_WAVES)
+    assert _modes(transport).count("CONTRACT") == 2 and card.card_state == "READY_FOR_APPROVAL"
+    assert any("never called in the spec" in note for note in card.checks["notes"])
 
 
 def test_an_oversized_contract_says_by_how_much_and_where():
