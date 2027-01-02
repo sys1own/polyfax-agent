@@ -121,11 +121,11 @@ class Synthesizer:
         self.label = ""  # put before the unit's name where the call is reported
 
     def _send(self, role: str, user: str, label: str, max_tokens: int = 4096,
-              effort: str = "") -> dict[str, Any] | None:
+              effort: str = "", *, reasoning: bool = False) -> dict[str, Any] | None:
         def ask(text: str, ceiling: int, temperature: float = 0.0) -> dict[str, Any] | None:
             return self.provider.call(role, self.compiler.prefix, text, label=label, max_tokens=ceiling,
                                       prefix_digest=self.compiler.prefix_digest, temperature=temperature,
-                                      effort=effort)
+                                      effort=effort, reasoning=reasoning)
 
         reply = ask(user, max_tokens)
         diagnostic = "" if reply is not None else self.provider.calls[-1].diagnostic
@@ -134,7 +134,10 @@ class Synthesizer:
             log.warning("%s: %s", label, why)
             if self.notify:
                 self.notify(label, why)
-            return ask(user, max_tokens, RECOVERY_TEMPERATURE)
+            reply = ask(user, max_tokens, RECOVERY_TEMPERATURE)
+            if reply is not None:
+                return reply
+            diagnostic = self.provider.calls[-1].diagnostic
         if role not in _BODY_ROLES or diagnostic != "TRUNCATED_JSON":
             return reply
         used = self.provider.calls[-1].max_tokens
@@ -150,8 +153,8 @@ class Synthesizer:
         return ask(user + _CUT_OFF_NOTE, ceiling)
 
     def _call(self, role: str, header: str, details: dict[str, str], label: str,
-              max_tokens: int = 4096, effort: str = "") -> dict[str, Any] | None:
-        return self._send(role, self.compiler.task(header, details), label, max_tokens, effort)
+              max_tokens: int = 4096, effort: str = "", *, reasoning: bool = False) -> dict[str, Any] | None:
+        return self._send(role, self.compiler.task(header, details), label, max_tokens, effort, reasoning=reasoning)
 
     def _compile_request(self, unit: Unit, failure: str, previous: str, guidance: str
                          ) -> tuple[str, str, dict[str, str]]:
@@ -171,12 +174,13 @@ class Synthesizer:
         role, header, details = self._compile_request(unit, failure, previous, guidance)
         return role, self.compiler.prefix_digest, self.compiler.task(header, details)
 
-    def compile(self, unit: Unit, *, failure: str = "", previous: str = "", guidance: str = ""
+    def compile(self, unit: Unit, *, failure: str = "", previous: str = "", guidance: str = "",
+                reasoning: bool = False, max_tokens: int = 4096
                 ) -> tuple[UnitCode | None, dict[str, Any] | None]:
         """(code, raw reply). Code is None when the reply is unusable or an escalation."""
         role, header, details = self._compile_request(unit, failure, previous, guidance)
         self.refusal = ""
-        reply = self._call(role, header, details, self.label + unit.name)
+        reply = self._call(role, header, details, self.label + unit.name, max_tokens=max_tokens, reasoning=reasoning)
         if not reply or not isinstance(reply.get("body_code"), str) or not reply["body_code"].strip():
             return None, reply
         imports = reply.get("extra_std_imports") or []

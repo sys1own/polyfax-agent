@@ -27,7 +27,12 @@ from typing import Any
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases, workspace_from_design
 from polyfax_agent.control.context_compiler import SoftwareEpochContextCompiler
-from polyfax_agent.control.deepseek_provider import Provider
+from polyfax_agent.control.deepseek_provider import (
+    CASES_REASONING_FLOOR,
+    CASES_REASONING_TOKENS,
+    Provider,
+    estimate_tokens,
+)
 from polyfax_agent.control.inner_wave_loop import Synthesizer
 from polyfax_agent.emitters.model import Unit, Workspace, drop_nulls, parse_signature, violations
 from polyfax_agent.overlay.cycle0 import build_skeleton, kahn_waves
@@ -68,6 +73,7 @@ class Rehearsal:
     instead: dict[str, str] = field(default_factory=dict)  # and, where a case could hold it, as an expected value
     gaps: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # unit -> inputs its contract does not settle
     broken: dict[str, str] = field(default_factory=dict)  # unit -> why it has no throwaway body
+    written: dict[str, UnitCode] = field(default_factory=dict)  # unit -> verified throwaway body for incremental reuse
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -209,17 +215,33 @@ def _reason(log: str) -> str:
     return " ".join(diagnostic_span(log, 300).split())
 
 
+def _can_think(synthesizer: Synthesizer, unit: Unit, failure: str, previous: str) -> bool:
+    role, header, details = synthesizer._compile_request(unit, failure, previous, "")
+    estimated = estimate_tokens(synthesizer.compiler.prefix + synthesizer.compiler.task(header, details)) + 64
+    return synthesizer.provider.governor.affordable_output(
+        role, synthesizer.provider.model(role), estimated, CASES_REASONING_TOKENS) >= CASES_REASONING_FLOOR
+
+
 def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, name: str, found: Rehearsal,
-           failure: str = "", previous: str = "") -> UnitCode | None:
-    """A body for `name` that is safe to run and builds, with one chance to mend a build error. With none, the stub
-    is left built in its place and `found.broken` says why."""
+           failure: str = "", previous: str = "", *, reasoning: bool = False) -> UnitCode | None:
+    """A body for `name` that is safe to run and builds, with one chance to mend a build error (or escalate once
+    to reasoning Flash on degeneration/truncation). With none, the stub is left built in its place and
+    `found.broken` says why."""
     unit = ws.units[name]
     why = "no body came back"
     kept = None
+    think = reasoning and _can_think(synthesizer, unit, failure, previous)
     try:
         for _ in range(2):
-            code, _reply = synthesizer.compile(unit, failure=failure, previous=previous)
+            ceiling = CASES_REASONING_TOKENS if think else 4096
+            code, _reply = synthesizer.compile(unit, failure=failure, previous=previous,
+                                               reasoning=think, max_tokens=ceiling)
             if code is None:
+                last_diag = synthesizer.provider.calls[-1].diagnostic if synthesizer.provider.calls else ""
+                if not think and last_diag in ("DEGENERATE_LOOP", "TRUNCATED_JSON") \
+                        and _can_think(synthesizer, unit, failure, previous):
+                    think = True
+                    continue
                 break
             relative, content = unit_source(ws, unit, code)
             # The same two checks a build makes before it runs a body.
@@ -234,6 +256,8 @@ def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, 
                 break
             why = f"it does not build: {_reason(built.log)}"
             failure, previous = f"build failed:\n{diagnostic_span(built.log, 1500)}", code.body
+            if not think and _can_think(synthesizer, unit, failure, previous):
+                think = True
     finally:  # a provider error must not leave a body that does not build, or no program, behind
         if kept is None:
             _stub(runner, ws, root, unit)
@@ -276,7 +300,7 @@ def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: 
         if (root / "bin").is_dir():  # callees in other languages are called as built programs
             shutil.copytree(root / "bin", tree / "bin", dirs_exist_ok=True)
         write_text(tree, *unit_source(ws, unit, mutated))
-        if refused is None and not runner.build(ws, tree, (unit.language,)).ok:
+        if refused is None and not runner.build(ws, tree, (unit.language,), ffi_cdylib=False).ok:
             continue
         tried += 1
         replies = runner.run_cases(ws, tree, agreed, timeout=MUTANT_SECONDS, max_hangs=1)
@@ -359,22 +383,24 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
                                   if (answer := _answer(reply, spec, unit, case["input"])) is not None})
         else:
             shown = "\n".join(describe(case, reply, unit=unit) for case, reply in wrong[:4])[:1500]
-            code = _write(synthesizer, runner, ws, root, name, found, shown, code.body)
+            code = _write(synthesizer, runner, ws, root, name, found, shown, code.body, reasoning=True)
     found.broken[name] = "its body contradicts confirmed cases"
     _stub(runner, ws, root, unit)
     return None
 
 
 def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str] = frozenset(),
-             only: frozenset[str] | None = None, notify: Callable[[str], None] | None = None,
+             only: frozenset[str] | None = None, cached: dict[str, UnitCode] | None = None,
+             notify: Callable[[str], None] | None = None,
              seconds: float = SECONDS) -> Rehearsal:
     """Candidate cases for the model-written units of an audited design, none of which contradicts a case named in
     `confirmed`. A unit that cannot be written so is left as it is, with the trap stub standing in for it while the
     others are built and run; nothing here can refuse the design. `only` limits the rehearsal to those units and the
-    ones they call."""
+    ones they call; `cached` reuses already-verified bodies for untouched upstream callees."""
     found = Rehearsal()
     ws = workspace_from_design(design)
     wanted = [name for name, unit in ws.units.items() if unit.lane == "LLM_BLU_NARROW"]
+    targets = set(only) if only is not None else None
     if only is not None:
         asked = set(only)
         for name in reversed([n for wave in kahn_waves(ws) for n in wave]):
@@ -396,6 +422,8 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
         root = scratch / "tree"
         build_skeleton(ws, runner, root)
         written: dict[str, UnitCode] = {}
+        reused: set[str] = set()
+        dirty_langs: set[str] = set()
         dead: set[str] = set()  # units a call to which reaches a trap, generated glue over one included
         for wave in kahn_waves(ws):  # callees first: a body can only be run on callees that have one
             for name in wave:
@@ -406,7 +434,18 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
                     continue
                 if stubbed:  # its calls would only reach a trap, which proves nothing about it
                     found.broken[name] = f"it calls {', '.join(stubbed)}, which has no working throwaway"
+                elif cached and name in cached and (targets is None or name not in targets):
+                    unit = ws.units[name]
+                    write_text(root, *unit_source(ws, unit, cached[name]))
+                    written[name] = cached[name]
+                    reused.add(name)
+                    dirty_langs.add(unit.language)
                 else:
+                    if dirty_langs:
+                        built = runner.build(ws, root, tuple(sorted(dirty_langs)))
+                        dirty_langs.clear()
+                        if not built.ok:
+                            raise PreflightError(f"cached rehearsal bodies do not build: {_reason(built.log)}")
                     if notify:
                         notify(f"Rehearsal: writing a throwaway {name}.")
                     mine = [c for c in cases if c["unit"] == name]
@@ -420,9 +459,15 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
                     dead.add(name)
                 if notify and name in found.broken:
                     notify(f"Rehearsal: {name} is left out: {found.broken[name]}")
+        if dirty_langs:
+            built = runner.build(ws, root, tuple(sorted(dirty_langs)))
+            dirty_langs.clear()
+            if not built.ok:
+                raise PreflightError(f"cached rehearsal bodies do not build: {_reason(built.log)}")
+        found.written = dict(written)
         found.skipped = [n for n in wanted if n not in written]
         for name, code in written.items():
-            if not specs[name].postconditions:
+            if name in reused or not specs[name].postconditions:
                 continue
             if notify:
                 notify(f"Rehearsal: fuzzing the throwaway {name} against its postconditions.")
@@ -431,6 +476,8 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
                 found.gaps[name] = gaps
         deadline = time.monotonic() + seconds
         for name, code in written.items():
+            if name in reused:
+                continue
             mine = [c for c in cases if c["unit"] == name]
             if notify:
                 notify(f"Rehearsal: planting faults in {name} and looking for inputs that expose them.")

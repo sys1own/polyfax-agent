@@ -175,7 +175,8 @@ _ON_THE_CONTRACT = frozenset({"CASES", "CLARIFY", "TIGHTEN", "REVIEW", "RECONCIL
 _REHEARSAL_FAILURES = (BudgetExhausted, PreflightError, ProviderError, ToolchainFault, OSError, ValueError)
 _DELTA = ("Reply with only the new cases that fix the problems above, for the units in UNITS, and no fewer than "
           "COVERAGE TARGETS asks for. Do not repeat an existing case. A list of data in an input holds at most 4 "
-          "items. An output that can only have one value goes in \"constant_outputs\", not in a case.")
+          "items. An error that no valid input can cause goes in \"unreachable_errors\", not in a case. An output "
+          "that can only have one value goes in \"constant_outputs\", not in a case.")
 # Faults of a case's expected value alone: its input can still be asked of a second reader.
 _ANSWER_FAULTS = ("contradicts postcondition", "expected output breaks", "is not declared", "expect must be")
 _SHAPE_SYSTEM = "You correct the shape of a JSON document. You never change what it says."
@@ -1114,8 +1115,8 @@ def _verdict_flags(value: Any, path: str = "") -> list[tuple[str, bool]]:
 
 def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any]) -> dict[str, dict[str, str]]:
     """{case id: {input_jcs, expect_jcs}} for the verdicts that may be tried. A repair keeps the unit, the kind and
-    the outcome the case was written for (ok or the same error code, and every true or false the same): it corrects
-    values, and cannot turn a grant into a refusal or the reverse."""
+    the outcome polarity the case was written for (ok stays ok, err stays a declared err, and every true or false
+    verdict flag stays the same): it corrects values, and cannot turn a grant into a refusal or the reverse."""
     units = {u.name: u for u in design.units}
     taken = {_case_key(c.model_dump(mode="json")) for c in design.cases}
     found: dict[str, dict[str, str]] = {}
@@ -1130,8 +1131,13 @@ def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any
                 continue
             case = disputed[identifier][0]
             locked = json.loads(case.expect_jcs)
-            if set(expect) != set(locked) or ("err" in locked and expect.get("err") != locked["err"]) \
-                    or _verdict_flags(expect) != _verdict_flags(locked):
+            try:
+                declared_errors = parse_signature(units[case.unit].signature)[3]
+            except PreflightError:
+                declared_errors = ()
+            if set(expect) != set(locked) or _verdict_flags(expect) != _verdict_flags(locked):
+                continue
+            if "err" in locked and expect.get("err") not in declared_errors:
                 continue
             try:
                 repaired = {"input_jcs": _wire_jcs(value), "expect_jcs": _wire_jcs(expect)}
@@ -1150,12 +1156,29 @@ def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any
 
 
 def _input_in_doubt(design: BuildSpec, case: dict[str, Any], other_jcs: str) -> dict[str, Any]:
-    """For a locked error that a second reading answers with a result: ask for an input that does cause it, and name
-    the inputs the unit already holds, since a repair may not copy one."""
-    if "err" not in json.loads(case["expect_jcs"]) or "ok" not in (json.loads(other_jcs) or {}):
+    """For a locked error that a second reading answers with ok or a different error: ask for an input that causes
+    it, and name the inputs the unit already holds, since a repair may not copy one. When the locked error is a
+    propagated callee error not required on its own (not an own error of this unit), also allow updating expect to
+    the declared error that the input actually triggers."""
+    locked = json.loads(case["expect_jcs"])
+    other = json.loads(other_jcs) or {}
+    if "err" not in locked:
+        return {}
+    wrong_ok = "ok" in other
+    wrong_err = "err" in other and other["err"] != locked["err"]
+    if not (wrong_ok or wrong_err):
         return {}
     taken = [c.input_jcs for c in design.cases if c.unit == case["unit"] and c.case_id != case["case_id"]]
-    return {"replace_input": True, "taken": [json.loads(text) for text in taken if len(text) <= 200][:16]}
+    out: dict[str, Any] = {"replace_input": True,
+                           "taken": [json.loads(text) for text in taken if len(text) <= 200][:16]}
+    if wrong_err:
+        try:
+            own, _ = error_duties(design, case["unit"])
+        except (PreflightError, KeyError):
+            own = ()
+        if locked["err"] not in own:
+            out["may_update_err"] = True
+    return out
 
 
 def _ambiguous(disputed: dict[str, Any], replies: list[Any]) -> set[str]:
@@ -2611,14 +2634,10 @@ class PlannerService:
             and case.case_id in by_id and case.expect_jcs == item["expect_jcs"]
             and case_mark(case.model_dump(mode="json")) not in seen and case.case_id in found.answers
             and not same_answer(found.answers[case.case_id], case.expect_jcs)]
-        payload["review"]["rehearsed"] = [
-            {"unit": case.unit, "input_jcs": case.input_jcs, "expect_jcs": case.expect_jcs,
-             "other_jcs": found.instead[identifier]}
-            for identifiers in found.unmet.values() for identifier in identifiers[:_REHEARSAL_CHECKS]
-            if identifier in found.instead and (case := by_id.get(identifier)) is not None
-            and case.authority == "SPEC_DERIVED_PRE_IMPL"
-            and not same_answer(found.instead[identifier], case.expect_jcs)]
-        payload["review"]["rehearsed"] += [u for u in unread if u not in payload["review"]["rehearsed"]]
+        # Only unread cases (where the blind Pro second reading produced no valid answer) can be flagged from
+        # rehearsal. When both plan:cases and blind Pro plan:review already agreed on a case, a throwaway body bug
+        # stays as the non-blocking advisory note above and is never promoted into a blocking DISPUTED CASE.
+        payload["review"]["rehearsed"] = list(unread)
         return self._settle_by_rehearsal(payload, design, outcome, disputed, found.answers)
 
     def _close_gaps(self, payload: dict[str, Any], design: BuildSpec, outcome: AuditOutcome,
@@ -2671,7 +2690,7 @@ class PlannerService:
             if not checked.passed:
                 return left("the audit did not accept the tightened contract:")
             trial, checked = self._read_unread(payload, trial, checked)
-            again = rehearse(trial, self._provider(payload), only=frozenset(changes),
+            again = rehearse(trial, self._provider(payload), only=frozenset(changes), cached=found.written,
                              confirmed=_confirmed_ids(trial, payload["review"]),
                              notify=lambda text: self._say(payload, text))
             if set(changes) & (set(again.unmet) | set(again.skipped)):
@@ -2683,6 +2702,7 @@ class PlannerService:
         found.cases = [*(c for c in found.cases if c["unit"] not in changes),
                        *(c for c in again.cases if c["unit"] in changes)]
         found.unmet = {name: cases for name, cases in found.unmet.items() if name not in changes}
+        found.written.update(again.written)
         for name, (added, errors) in changes.items():
             done = [f"precondition(s) {'; '.join(added)}"] if added else []
             done += [f"error code(s) {', '.join(errors)} with the rule in its spec"] if errors else []
@@ -2730,7 +2750,7 @@ class PlannerService:
                 return design, outcome
             trial, checked, disputed_before, disputed_after = self._read_again(payload, trial, checked, readings,
                                                                                changed)
-            again = rehearse(trial, self._provider(payload), only=frozenset(changed),
+            again = rehearse(trial, self._provider(payload), only=frozenset(changed), cached=found.written,
                              confirmed=_confirmed_ids(trial, payload["review"]),
                              notify=lambda text: self._say(payload, text))
             if disputed_after > disputed_before or set(changed) & (set(again.unmet) | set(again.skipped)):
@@ -2746,6 +2766,31 @@ class PlannerService:
         found.cases = [*(c for c in found.cases if c["unit"] not in changed),
                        *(c for c in again.cases if c["unit"] in changed)]
         found.unmet = {name: cases for name, cases in found.unmet.items() if name not in changed}
+        found.written.update(again.written)
+        found.skipped = [n for n in found.skipped if n not in changed]
+        for name in changed:
+            found.broken.pop(name, None)
+        downstream = frozenset(n for n in found.skipped if n not in found.unmet)
+        if downstream:
+            try:
+                more = rehearse(trial, self._provider(payload), only=downstream, cached=found.written,
+                                confirmed=_confirmed_ids(trial, payload["review"]),
+                                notify=lambda text: self._say(payload, text))
+            except _REHEARSAL_FAILURES:
+                more = None
+            if more is not None:
+                found.answers.update(more.answers)
+                found.cases += [c for c in more.cases if c["unit"] in downstream]
+                found.written.update(more.written)
+                found.unmet.update(more.unmet)
+                found.got.update(more.got)
+                found.instead.update(more.instead)
+                for name in downstream:
+                    if name in more.written:
+                        found.broken.pop(name, None)
+                    elif name in more.broken:
+                        found.broken[name] = more.broken[name]
+                found.skipped = [n for n in found.skipped if n not in more.written]
         note = (f"Reworded the spec of {', '.join(changed)}: a body written from the earlier wording could not give a "
                 "confirmed answer, and one written from the new wording does. Read the spec before you approve.")
         payload["repair_notes"] = [*payload.get("repair_notes", []), note]

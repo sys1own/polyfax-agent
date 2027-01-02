@@ -215,7 +215,8 @@ class Runner:
                                 writable=(self.cargo_target,) if self.cargo_target.exists() else (),
                                 output_limit=output_limit)
 
-    def build(self, ws: Workspace, root: Path, languages: tuple[str, ...] | None = None) -> BuildResult:
+    def build(self, ws: Workspace, root: Path, languages: tuple[str, ...] | None = None,
+              *, ffi_cdylib: bool = True) -> BuildResult:
         (root / "bin").mkdir(exist_ok=True)
         self.cargo_target.mkdir(exist_ok=True)
         ordered = sorted(languages or ws.languages, key=lambda name: name != "rust")
@@ -225,7 +226,7 @@ class Runner:
                 for source in (root / "rust").rglob("*.rs"):
                     os.utime(source)
             commands = BACKENDS[language].build_commands(ws)
-            if language == "rust" and uses_ffi(ws):
+            if language == "rust" and uses_ffi(ws) and ffi_cdylib:
                 commands = [*commands, ffi.build_command()]
             for argv in commands:
                 result = self.launch(argv, root, timeout=300)

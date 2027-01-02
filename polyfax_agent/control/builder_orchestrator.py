@@ -93,8 +93,9 @@ RESHAPE = ("Your body passed every locked case but is not accepted yet: with one
            "it fails on a later line with an exception instead of answering wrongly, so the cases cannot tell that "
            "the check matters. Write it again with the same behaviour, so that each change below would show as a "
            "wrong answer: the lines after a check must still run on the input it refuses, with no `!`, `unwrap`, "
-           "`expect` or unchecked indexing on what only an earlier check made safe. Use a neutral default, or skip "
-           "the item. Changes that only crashed:\n")
+           "`expect` or unchecked indexing on what only an earlier check made safe, and replace manual index loops "
+           "(while i < n { i += 1 }) with iterators (for x in ..., .chars(), .split(), .next()) so counter mutations "
+           "cannot panic or hang. Use a neutral default, or skip the item. Changes that only crashed:\n")
 
 
 def _crash_bound(report: mutation_audit.MutationReport) -> bool:
@@ -751,8 +752,8 @@ class BuilderOrchestrator:
             self.emit("retry", label=name, reason=f"EffMS {report.eff_ms:.3f} is below {report.required} only because "
                       f"{len(crashed)} faulty copies crashed instead of answering wrongly; writing the body once more")
             self.emit("unit", unit=name, wave=wave_id, attempt=1, lane=ws.units[name].lane)
-            code, _ = synthesizer.compile(ws.units[name], failure=RESHAPE + "\n".join(f"- {s}" for s in crashed[:12]),
-                                          previous=codes[name].body)
+            failure = RESHAPE + "\n".join(f"- {s}" for s in crashed[:12])
+            code, _ = synthesizer.compile(ws.units[name], failure=failure, previous=codes[name].body)
             if code is None:
                 return False
             rewritten[name] = code

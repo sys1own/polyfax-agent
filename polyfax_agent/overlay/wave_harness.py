@@ -645,6 +645,7 @@ class Harness:
                 shutil.copytree(self.staging / "bin", self.mutants / "bin", dirs_exist_ok=True)
             codes = [UnitCode(mutant.body, code.imports) for mutant in mutants]
             refused = self.runner.unviable_bodies(self.ws, self.mutants, unit, codes)
+            ordered_cases = sorted(cases, key=lambda c: len(canonical_jcs(c["input"])))
             results: list[str] = []
             for number, mutant in enumerate(mutants):
                 progress(number)
@@ -657,16 +658,17 @@ class Harness:
                     continue
                 relative, content = unit_source(self.ws, unit, codes[number])
                 write_text(self.mutants, relative, content)
-                if refused is None and not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+                if refused is None and not self.runner.build(
+                        self.ws, self.mutants, (unit.language,), ffi_cdylib=False).ok:
                     results.append("unviable")
                     continue
-                # Every case is run, so that a copy which hangs on some and answers others wrongly is still caught by
-                # the contract. Only an audit half way through its time stops paying for one that keeps hanging.
+                # Run shortest cases first and cap per-mutant hangs so an infinite-loop mutant on an enriched unit
+                # cannot burn the entire audit window before other mutants are evaluated.
                 patient = time.monotonic() - began < MUTATION_SECONDS / 2
-                replies = self.runner.run_cases(self.ws, self.mutants, cases, timeout=MUTANT_SECONDS,
-                                                max_hangs=len(cases) if patient else 2, deadline=deadline)
+                replies = self.runner.run_cases(self.ws, self.mutants, ordered_cases, timeout=MUTANT_SECONDS,
+                                                max_hangs=4 if patient else 2, deadline=deadline)
                 wrong = dead = ill_typed = False
-                for case, reply in zip(cases, replies, strict=True):
+                for case, reply in zip(ordered_cases, replies, strict=True):
                     if "schema_violation" in reply:
                         ill_typed = True  # a static language would have refused to compile this mutant
                     elif any(k in reply for k in _DEAD):
@@ -710,7 +712,7 @@ class Harness:
                     break
                 relative, content = unit_source(self.ws, unit, UnitCode(mutant.body, code.imports))
                 write_text(self.mutants, relative, content)
-                if not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+                if not self.runner.build(self.ws, self.mutants, (unit.language,), ffi_cdylib=False).ok:
                     continue
                 observed = self.runner.run_cases(self.ws, self.mutants, asked, timeout=MUTANT_SECONDS,
                                                  max_hangs=1, deadline=deadline)

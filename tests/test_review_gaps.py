@@ -126,26 +126,43 @@ def _expect(planner, card, identifier):
                            if c.case_id == identifier).expect_jcs)
 
 
-def test_a_case_the_rehearsal_still_answers_differently_is_a_check_to_decide(tmp_path, monkeypatch):
+def test_a_pro_confirmed_case_that_rehearsal_disagrees_on_only_warns(tmp_path, monkeypatch):
+    """When both plan:cases and blind Pro plan:review agreed, a throwaway body bug never creates a DISPUTED CASE."""
     planner, card, identifier, truth = _wrong_case_both_readings_agree_on(tmp_path, monkeypatch)
+    assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"]
+    assert identifier in " ".join(card.checks["notes"])
+    assert _expect(planner, card, identifier) != truth, "nothing is changed without the approver"
+    approval = _approve(planner, card)
+    assert approval.approval_digest
+
+
+def test_an_unread_case_that_rehearsal_answers_differently_still_requires_decision(tmp_path, monkeypatch):
+    """When blind Pro plan:review gave no readable answer, a rehearsal disagreement still surfaces a check to decide."""
+    cases = raw_cases()
+    at = next(n for n, c in enumerate(cases) if c["input"]["used"] == 8 and c["input"]["amount"] == 2)
+    truth = cases[at]["expect"]
+    cases[at] = {**cases[at], "kind": "nok", "expect": {"ok": {"allowed": False, "remaining": 2}}}
+    identifier = f"check_quota-{at + 1}"
+
+    def reader(unit, value):
+        if (value["used"], value["amount"]) == (8, 2):
+            return {"kind": "ok", "expect": {"ok": {"wrong_shape": True}}}
+        return quota_truth(unit, value)
+
+    found = Rehearsal(answers={identifier: canonical_jcs(truth)})
+    monkeypatch.setattr(action_card_service, "rehearse", lambda design, provider, **how: found)
+    planner = service(tmp_path, Reviewer(reader, planner={**planner_replies(), "CASES": {"cases": cases}}))
+    planner.rehearsal = True
+    card = planner.draft(QUOTA)
     [flag] = card.checks["flags"]
     assert flag["code"] == DISPUTED and flag["case_id"] == identifier and not flag["blocking"]
     assert "a rehearsal body written from the contract alone returns" in flag["message"]
     assert json.loads(flag["other_expect"]) == truth
-    assert _expect(planner, card, identifier) != truth, "nothing is changed without the approver"
-
+    with pytest.raises(CardError, match=flag["id"]):
+        _approve(planner, card)
     used = planner.correct_case(card.plan_session_id, identifier, expect=json.loads(flag["other_expect"]))
     assert not used.checks["flags"] and _expect(planner, used, identifier) == truth
     assert used.checks["resolved"][-1]["action"] == "SECOND_ANSWER"
-
-
-def test_the_rehearsal_check_must_be_decided_before_approval(tmp_path, monkeypatch):
-    planner, card, identifier, _ = _wrong_case_both_readings_agree_on(tmp_path, monkeypatch)
-    [flag] = card.checks["flags"]
-    with pytest.raises(CardError, match=flag["id"]):
-        _approve(planner, card)
-    approval = _approve(planner, card, [flag["id"]])
-    assert [r["unit"] for r in approval.approved_resolutions] == ["check_quota"]
 
 
 def test_a_rehearsal_with_no_usable_answer_only_warns(tmp_path, monkeypatch):

@@ -40,11 +40,11 @@ by single responsibility into an acyclic callee DAG (Kahn waves; no cycles or mo
 recursive functions or dependency cycles, implement them as mutually recursive internal helpers inside ONE single
 unit (no cyclic callees), describe both helpers and their depth/recursion guard in "spec", and record that
 single-unit encapsulation in "assumptions".
-Kahn waves come only from "callees" (all [] = 1 wave). When REQUEST asks for dependent stages or an N-wave DAG, each
-stage calls the one before it: list it in "callees" and write "call NAME" in "spec" (an entry no spec calls does not
-count), give the stage an input it can make that call from, declare each error the call can return, and keep the chain
-in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE). Staged or not, a unit that lists a callee
-says "call NAME" in its "spec".
+Kahn waves come only from "callees" (all [] = 1 wave). When REQUEST asks for dependent stages or an N-wave DAG,
+chain stage_1 <- stage_2 <- ... <- stage_N sequentially (each calling the prior stage, never one orchestrator calling
+all): list it in "callees", write "call NAME" in "spec", give an input it can call from, declare each error the call
+returns, and keep the chain in one language (Python reaches Rust only via FFI_PYO3_CBINDGEN_GLUE). Any listed callee
+must be called in "spec".
 With several units, think briefly: settle types, errors and check order once, and never draft specs, JSON or worked
 examples before the reply (it has to fit in the same output limit).
 Units are pure functions: state and current time are inputs, new state is an output; share common state via one
@@ -80,7 +80,9 @@ TypeName is CamelCase; every "types" entry is a record (never bare scalar/list/e
 declared record names (no dangling types). Never make a record just to name an enum: put enum:a|b on the field. map<T> has string keys only (never map<K,V>/dict/Record; use [{key,value}]
 for non-string keys). Error codes: E_NAME or ERR_NAME after "!" (keep user spelling); response status fields are
 output fields, not signature errors. Declare only reachable errors (enums/bools cannot be invalid; take unknown
-codes as int/string). Max 3 units per module.
+codes as int/string). When unit B calls upstream unit A directly, B must NOT declare defensive errors for malformed A
+outputs (e.g. E_INVALID_AST/E_INVALID_TYPED_AST)—only errors propagated from A plus errors B triggers on valid A outputs.
+Max 3 units per module.
 No recursive types: a tree/AST is a flat index arena (nodes: [ExprNode] with left_index: int?). A field only some
 variants of a tagged record use is optional (name: string?), so no variant needs a dummy value.
 FAST TERMINATION & DETERMINISM. Every accepted input must terminate quickly for arbitrarily large numbers: reject
@@ -93,16 +95,17 @@ default_value):
 <<RESERVED>>.
 PRE-REPLY CHECKS (violations are refused):
 1. Unit names are unique across all languages (e.g. encode_cpp20 and encode_python).
-2. No field/unit uses a reserved name above (type, byte, match, in, default, class, ref, mod, fn, let, struct, enum,
-   const, return, etc.).
+2. No field/unit uses a reserved name above (error, type, byte, input, str, string, map, match, in, default, class,
+   ref, mod, fn, let, struct, enum, const, return) and no type is Value/PolyError/Option/Result/String.
 3. CLI_ARG_PARSER takes {argv}, 1 error code, 1 output field per flag.
 4. Every model unit (emitter_kind == "") has >=2 distinct rejection ("nok") scenarios via >=1 error code after "!"
    or an explicit refusal output (bool/status enum/non-empty errors list).
 WIRE RANGE, ARITHMETIC & SIZES. Wire ints lie in [-9007199254740991, 9007199254740991] and floats are finite (no
 NaN/Inf). Units doing arithmetic, totals, or text-to-number parsing MUST EITHER (a) bound inputs & list lengths in
 "preconditions" so length * largest absolute value <= 9007199254740991 (and products fit 128-bit, e.g. |v|<=1000000000
-for triple products, recorded in "assumptions"), OR (b) declare E_OVERFLOW/E_RANGE/E_INVALID_NUMBER in "!" and
-state it in "spec" (only if bounded inputs can actually exceed wire range; never error on intermediate width).
+for triple products, in "assumptions"), OR (b) declare E_OVERFLOW/E_RANGE/E_INVALID_NUMBER in "!" and "spec" (never
+error on intermediate width). Never leave parsed-string numeric/length limits unenforced: reject values outside
+±9007199254740991 (not i64::MAX) with a declared error, since fuzzers probe arbitrary strings.
 Do not invent length caps unless requested or format-forced; when a cap needs no specific number, keep it small and
 testable (8–16 for record lists, <=64 for buffers/strings, never 1024/4096); if a list-length cap has its own error
 code with no stated number, keep it at most 5 so a 6-item case exceeds it. Prefer structured records/lists over raw
@@ -222,14 +225,14 @@ verification, oracle, bound, or safety phrases ("locked tests", "depth-bounded t
 helpers inside ONE unit (stated in "spec" and "assumptions") satisfy a mutual-recursion request.
 
 == MODE: RECONCILE ==
-Resolve "DISPUTES" between "locked" and "second" readings strictly from "spec" (repeat markers + "sizes" apply; keep
-markers). Recompute every checksum/sum/length/comparison:
+Resolve "DISPUTES" between "locked" and "second" readings strictly from "spec" (trace transitive callees' specs in
+exact check order; repeat markers + "sizes" apply; keep markers). Recompute every checksum/sum/length/comparison:
 - "MECHANICAL_CASE_ERROR": spec settles it, case miscalculated or input fails to exercise intended error/branch;
-  return minimal fix in "input" and "expect" preserving the intended outcome/error code.
+  return minimal fix in "input" and "expect" preserving outcome polarity.
 - "GENUINE_SPEC_AMBIGUITY": spec does not settle it or repair would change what it tests.
-- A dispute with "replace_input" locks an error that "second" does not get. If "spec" accepts that input, the INPUT is
-  the mistake, not a reason to give up or to change "expect" to ok: return MECHANICAL_CASE_ERROR with the locked
-  "expect" and a new minimal "input" that "spec" refuses with that very code, different from each one in "taken".
+- With "replace_input", trace callees in check order: return MECHANICAL_CASE_ERROR with locked "expect" and a minimal
+  new "input" (not in "taken") triggering that code—never change err to ok—OR (only when "may_update_err" is true)
+  update "expect" to the declared error the input actually triggers.
 Reply: {"verdicts": [{"id": id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC_AMBIGUITY", "input": {..},
  "expect": {"ok": {..}} or {"err": "E_CODE"}}]} (omit input/expect for ambiguity).
 

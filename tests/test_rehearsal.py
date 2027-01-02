@@ -222,10 +222,9 @@ def test_a_rewording_that_settles_nothing_is_dropped(tmp_path, why):
         card = planner.draft(QUOTA)
         design = planner.design(card.plan_session_id)
     assert design.units[0].spec == CORE["spec"]
-    # The body may be the one at fault, so the case is put to the approver and not changed.
-    assert card.card_state == "READY_FOR_APPROVAL" and card.checks["flags"]
-    assert all(f["code"] == DISPUTED and not f["blocking"] and "rehearsal body" in f["message"]
-               for f in card.checks["flags"])
+    # Both plan:cases and blind Pro plan:review already agreed; a throwaway bug stays a non-blocking advisory note
+    # and is never promoted into a blocking DISPUTED CASE offering the throwaway's output.
+    assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"]
     notes = " ".join(card.checks["notes"])
     assert "did not give the confirmed answer" in notes and "Reworded" not in notes
     assert [mode for mode, _ in transport.seen].count("CLARIFY") == 1
