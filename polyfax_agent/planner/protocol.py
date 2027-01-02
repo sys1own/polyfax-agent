@@ -227,9 +227,7 @@ Reply: {"verdicts": [{"id": id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC
 == MODE: ENRICH ==
 Strengthen a weak locked pack from the contract alone against "SURVIVING CHANGES" and "REFUTED INPUTS". Add boundary
 triples, zeros/extremes, branch-telling outputs, and "must exist"/"unique"/"non-empty" cases using repeat markers
-where long. Only new distinct inputs; do not alter existing cases or invent unstated expectations. On each of the
-"SEPARATING INPUTS" an unnoticed change answers differently from the built program (neither answer is shown): add a
-case for it with the answer the contract gives, or leave it out where the contract gives none. Reply:
+where long. Only new distinct inputs; do not alter existing cases or invent unstated expectations. Reply:
 {"cases": [{"unit": name, "kind": "ok"|"nok", "input": {..}, "expect": {"ok": {..}} or {"err": "E_CODE"}}]}
 
 == MODE: TESTS ==

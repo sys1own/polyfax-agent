@@ -64,7 +64,7 @@ from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
 from polyfax_agent.control.json_recovery import salvage_items
-from polyfax_agent.emitters.model import parse_signature
+from polyfax_agent.emitters.model import drop_nulls, parse_signature
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.governance.lineage import ParentRun, load_parent
 from polyfax_agent.planner import workspace_context as context
@@ -3801,17 +3801,78 @@ class PlannerService:
             self._say(payload, note)
         return trial, notes, "\n".join(told)
 
+    def _answered_inputs(self, payload: dict[str, Any], design: BuildSpec, cases: list[dict],
+                         apart: list[dict[str, Any]]) -> tuple[list[dict], list[str]]:
+        """A case for each input on which an unnoticed change answers differently, with the answer a blind reading of
+        the contract gives. A case writer handed these inputs may write other cases instead; a reading answers each
+        one it is asked. An input the reading says the contract does not decide, or whose answer does not fit the
+        contract, gets no case. Returns (the cases, the notes the card has to show)."""
+        def meaning(unit: str, value: Any) -> tuple[str, str]:
+            with contextlib.suppress(RepeatError):
+                value = expand(value)
+            return unit, canonical_jcs(drop_nulls(value))
+
+        held = {meaning(c["unit"], json.loads(c["input_jcs"])) for c in cases}
+        asked = [{"case_id": f"input-{n}", "unit": item["unit"], "input_jcs": canonical_jcs(item["input"])}
+                 for n, item in enumerate(apart) if meaning(item["unit"], item["input"]) not in held]
+        if not asked:
+            return [], []
+        names = list(dict.fromkeys(item["unit"] for item in asked))
+
+        def unanswered(why: str) -> tuple[list[dict], list[str]]:
+            note = (f"{len(asked)} input(s) of {', '.join(names)} on which an unnoticed change answers differently "
+                    f"got no case ({why}).")
+            self._say(payload, note)
+            return [], [note]
+
+        if not self.review:
+            return unanswered("the second reading is turned off")
+        self._say(payload, f"Reading {len(asked)} input(s) of {', '.join(names)} on which an unnoticed change answers "
+                           "differently.")
+        try:
+            results = self._readings(payload, design, [
+                self._review_job(payload, design, units, questions, list_parts=False)
+                for units, questions in self._review_chunks(payload, design, names, asked, {})], tolerate=True)
+        except (ProviderError, BudgetExhausted, PreflightError) as exc:
+            return unanswered(str(exc)[:200])
+        replies = [r for r in results if isinstance(r, dict)]
+        if not replies:
+            return unanswered(str(results[0])[:200])
+        answers = {str(a.get("id")): a for r in replies for a in r.get("answers") or [] if isinstance(a, dict)}
+        shapes, units = Shapes(design), {u.name: u for u in design.units}
+        written = []
+        for question in asked:
+            raw = answers.get(question["case_id"], {})
+            expect, fault = shapes.read(question["unit"], raw.get("expect"))
+            if fault or not (isinstance(expect, dict) and len(expect) == 1 and set(expect) <= {"ok", "err"}) \
+                    or cannot_return(units[question["unit"]], expect):
+                continue
+            kind = "nok" if "err" in expect else raw.get("kind") if raw.get("kind") in ("ok", "nok") else "ok"
+            written.append({"unit": question["unit"], "kind": kind, "input": json.loads(question["input_jcs"]),
+                            "expect": expect})
+        refused: list[str] = []
+        proposed = cases_from_reply({"cases": written}, set(names), 0, refused)
+        self._leave_out(payload, refused)
+        accepted, _ = self._sound(design.model_dump(mode="json"), cases, add_cases(cases, proposed)[len(cases):],
+                                  payload["request"])
+        note = (f"{len(accepted)} of {len(asked)} input(s) on which an unnoticed change answers differently became "
+                "case(s) on this card.")
+        if len(accepted) < len(asked):
+            note += " The others got no answer that the contract gives and that passes the audit."
+        self._say(payload, note)
+        return accepted, [note]
+
     def enrich(self, session_id: str, run_id: str, blueprint_digest: str,
                survivors: dict[str, tuple[str, ...]], refuted: list[dict[str, Any]] | None = None,
                separating: dict[str, list[str]] | None = None) -> ActionCard:
         """A card that adds locked cases where a run's mutation gate found the pack too weak.
 
         Plane 1 works from the contract, the locked cases, the kinds of change that went unnoticed, and inputs: those
-        the run's host refuted an earlier body on, and those on which an unnoticed change answers differently. It never
-        sees a body, nor what one answered. Where such an input shows
-        that the contract does not settle a state passed in, the card also proposes a precondition or an error code
-        for it; nothing else of the contract changes. No case is altered or removed, and the card needs a new approval
-        before anything is built against it."""
+        the run's host refuted an earlier body on, and those on which an unnoticed change answers differently, each of
+        which becomes a case with the answer a blind reading gives. It never sees a body, nor what one answered. Where
+        a refuted input shows that the contract does not settle a state passed in, the card also proposes a
+        precondition or an error code for it; nothing else of the contract changes. No case is altered or removed, and
+        the card needs a new approval before anything is built against it."""
         state, payload = self._load(session_id)
         if state == "LOCKED_DISPATCHED":
             payload["dispatched"] = payload["design"]
@@ -3846,6 +3907,9 @@ class PlannerService:
         existing = [c.model_dump(mode="json") for c in design.cases]
         data = design.model_dump(mode="json")
         cases = list(existing)
+        answered, said = self._answered_inputs(payload, design, cases, apart)
+        cases += answered
+        changed = [*changed, *said]
         enriched, outcome = design, self._audit(payload, design)
         lost: dict[str, str] = {}  # a unit no case could be drafted for does not cost the others theirs
         for _ in range(MAX_DRAFT_ROUNDS):
@@ -3861,8 +3925,6 @@ class PlannerService:
                                                        for n in batch if n in survivors),
                         "REFUTED INPUTS": canonical_jcs(seen) if (seen := [
                             item for item in counter if item["unit"] in batch]) else "",
-                        "SEPARATING INPUTS": canonical_jcs(seen) if (seen := [
-                            item for item in apart if item["unit"] in batch]) else "",
                         "PROBLEMS TO FIX": notes}, about=batch[0], salvage=salvage)
                 except ProviderError as exc:
                     if not str(exc).startswith("TRUNCATED_JSON"):
