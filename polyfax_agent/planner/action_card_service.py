@@ -38,7 +38,13 @@ from polyfax_agent.consistency.autospec_gate import (
     without_repeats,
 )
 from polyfax_agent.consistency.autospec_gate import audit as _raw_audit
-from polyfax_agent.consistency.blueprint_builder import Locked, lock_design, oracle_cases, workspace_from_design
+from polyfax_agent.consistency.blueprint_builder import (
+    Locked,
+    lock_design,
+    oracle_cases,
+    unit_uid,
+    workspace_from_design,
+)
 from polyfax_agent.consistency.boundaries import coverage_gaps
 from polyfax_agent.consistency.extension_merger import (
     ExtensionRefused,
@@ -50,8 +56,14 @@ from polyfax_agent.consistency.extension_merger import (
     settled_units,
     summarize,
 )
-from polyfax_agent.consistency.predicate_types import cannot_run, without_length_methods
-from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_shares, block_a_token_count
+from polyfax_agent.consistency.predicate_types import cannot_run, rooted, without_length_methods
+from polyfax_agent.control.context_compiler import (
+    BLOCK_A_MAX,
+    TOTAL_MAX,
+    assumptions_left_out,
+    block_a_shares,
+    block_a_token_count,
+)
 from polyfax_agent.control.deepseek_provider import (
     CASES_REASONING_TOKENS,
     PLANNER_PRO_RETRY_TOKENS,
@@ -107,7 +119,7 @@ from polyfax_agent.planner.card_checks import (
 from polyfax_agent.planner.language_preflight import names_a_goal, require_buildable
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.planner.rehearsal import Rehearsal, refuted_gaps, rehearse
-from polyfax_agent.planner.request_parts import required_languages
+from polyfax_agent.planner.request_parts import required_languages, required_parts
 from polyfax_agent.schemas.action_card import ActionCard, EntryFlow
 from polyfax_agent.schemas.blueprint import ExtensionLineage
 from polyfax_agent.schemas.design import (
@@ -286,6 +298,37 @@ def _unrunnable(units: Any, types: Any) -> list[Unrunnable]:
                 if not kept and notes and notes[0]["category"] == "ENV_CONTRACT" and (why := cannot_run(str(text))):
                     found.append(Unrunnable(name, str(text), why, notes[0]["statement"]))
     return found
+
+
+def _read_bare_names(reply: dict[str, Any]) -> int:
+    """How many predicates of `reply` were given back their "input.", "output." or quotes, in place."""
+    units, types = reply.get("units"), _inline_aliases(reply.get("types"))
+    types = types if isinstance(types, dict) else {}
+    values = frozenset(value for fields in types.values() if isinstance(fields, dict)
+                       for kind in _spelled_types(fields).values() if str(kind).startswith("enum:")
+                       for value in str(kind).removeprefix("enum:").rstrip("?").split("|"))
+
+    def fields_of(pattern: str, signature: str) -> dict[str, str]:
+        named = re.search(pattern, signature)
+        record = types.get(named.group(1)) if named else None
+        return {k: str(v) for k, v in _spelled_types(record).items()} if isinstance(record, dict) else {}
+
+    count = 0
+    for raw in units if isinstance(units, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        signature = str(raw.get("signature"))
+        taken = fields_of(r"\(\s*(\w+)\s*\)", signature)
+        given = fields_of(r"->\s*(\w+)", signature)
+        for key in ("preconditions", "postconditions", "invariants"):
+            texts = raw.get(key)
+            if not isinstance(texts, list):
+                continue
+            found = {"input": taken} if key == "preconditions" else {"input": taken, "output": given}
+            read = [rooted(t, found, values) if isinstance(t, str) else t for t in texts]
+            count += sum(a != b for a, b in zip(texts, read, strict=True))
+            raw[key] = read
+    return count
 
 
 def _rewrite_lines(slips: list[Unrunnable]) -> list[str]:
@@ -1917,15 +1960,21 @@ class PlannerService:
     def _contract_call(self, payload: dict[str, Any], mode: str, previous: str, problems: str) -> dict[str, Any]:
         request = payload["request"]
         languages = required_languages(request) if mode == "GREENFIELD" else []
+        parts = required_parts(request) if mode == "GREENFIELD" else []
         # A contract of several dependent or mixed-language units can think past the usual ceiling before it writes:
         # the larger one costs nothing unused, and a reply cut off at the usual one is paid for twice.
         large = mode == "GREENFIELD" and planner_model() == PRO and (len(languages) > 1 or asks_for_stages(request))
         room = {"max_tokens": PLANNER_PRO_RETRY_TOKENS} if large else {}
-        return self._call(payload, "CONTRACT", {
+        reply = self._call(payload, "CONTRACT", {
             "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
             "REQUIRED LANGUAGE UNITS": (f"The request names these languages to build in. Give each at least one unit "
                                         f"of its own: {', '.join(languages)}.") if languages else "",
+            "REQUIRED PARTS": " ".join(parts),
             "PREVIOUS DRAFT": previous, "PROBLEMS TO FIX": problems}, **room)
+        if read := _read_bare_names(reply):
+            self._say(payload, f"Completed the names in {read} predicate(s) (input., output. or an enum value's "
+                               "quotes) so that they can be run.")
+        return reply
 
     def _mend_shape(self, payload: dict[str, Any], mode: str, reply: dict[str, Any], problem: str
                     ) -> tuple[dict[str, Any], BuildSpec] | None:
@@ -3132,6 +3181,10 @@ class PlannerService:
         notes += [f"Your correction for {c['unit']} input {c['input_jcs'][:200]} is not on this card: the redraft "
                   "no longer has that case." for c in lost]
         notes += list(filter(None, [topology_note(design, payload["request"])]))
+        uids = {u.name: unit_uid(u.name, u.language, u.signature) for u in design.units}
+        if left := assumptions_left_out(design, uids, pinned=self._scope(payload, design).get("pinned", frozenset())):
+            notes.append(f"The contract is at the builder's size limit: {left} of the planner's own assumptions are "
+                         "listed here but not sent to the builder, which works from the specs.")
         notes += list(payload.get("pruned_notes") or [])
         notes += list(payload.get("repair_notes") or [])
         notes += list(payload.get("replace_notes") or [])
