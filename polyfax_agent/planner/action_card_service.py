@@ -64,7 +64,7 @@ from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
 from polyfax_agent.control.json_recovery import salvage_items
-from polyfax_agent.emitters.model import parse_signature
+from polyfax_agent.emitters.model import drop_nulls, parse_signature
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
 from polyfax_agent.governance.lineage import ParentRun, load_parent
 from polyfax_agent.planner import workspace_context as context
@@ -983,6 +983,28 @@ def _decided(payload: dict[str, Any], flag: dict[str, Any], action: str) -> None
     entry = {"flag_id": flag["id"], "case_id": flag.get("case_id"), "message": str(flag.get("message", ""))[:600],
              "action": action}
     payload["decisions"] = [d for d in payload.get("decisions", []) if d["flag_id"] != flag["id"]] + [entry]
+
+
+def _callers(design: BuildSpec, name: str) -> list[str]:
+    """The units that reach `name` through "callees", directly or through another."""
+    found: list[str] = []
+    frontier = {name}
+    while frontier:
+        frontier = {u.name for u in design.units if u.name not in found and set(u.callees) & frontier}
+        found += [u.name for u in design.units if u.name in frontier]
+    return found
+
+
+# An answer longer than this is not quoted to the reader of a calling unit: half of it would say something else.
+_DECISION_CHARS = 1200
+
+
+def _decisions_on(design: BuildSpec, corrections: list[dict[str, Any]], units: list[str]) -> str:
+    """The approver's answers for the units that `units` call, as the reader of those units is told them."""
+    callees = {c for u in design.units if u.name in units for c in u.callees}
+    return "".join(f"\nDecision: unit {c['unit']}, given {c['input_jcs']}, answers {c['expect_jcs']}."
+                   for c in corrections if not c.get("drop") and c["unit"] in callees
+                   and len(c["input_jcs"]) + len(c.get("expect_jcs", "")) <= _DECISION_CHARS)
 
 
 def _corrected(corrections: list[dict[str, Any]], cases: list[dict]) -> list[dict]:
@@ -3307,7 +3329,8 @@ class PlannerService:
     def correct_case(self, session_id: str, case_id: str, *, expect: dict[str, Any] | None = None,
                      kind: str | None = None, drop: bool = False, replace_if_needed: bool = False) -> ActionCard:
         """The approver's answer for one locked case, or its removal. The whole audit runs again and the card gets
-        new digests. No model is involved, unless `replace_if_needed` and the removal leaves its unit short of cases."""
+        new digests. No model is involved, with two exceptions: an answer changed for a unit that others call has their
+        cases read again, and `replace_if_needed` drafts cases when the removal leaves its unit short of them."""
         state, payload = self._load(session_id)
         if state in ("LOCKED_DISPATCHED", "INFEASIBLE"):
             raise CardError(409, f"card state {state} cannot be edited")
@@ -3327,6 +3350,7 @@ class PlannerService:
             for f in payload.get("flags", []))
         asked = next((f for f in payload.get("flags", []) if f.get("case_id") == case_id), None)
         fix = {"unit": case["unit"], "input_jcs": case["input_jcs"], "drop": drop}
+        before = case["expect_jcs"]
         if drop:
             data["cases"] = [c for c in data["cases"] if c["case_id"] != case_id]
             payload["retired_ids"] = [*payload.get("retired_ids", []), case_id]
@@ -3357,7 +3381,10 @@ class PlannerService:
             taken = not drop and asked.get("other_expect") == fix.get("expect_jcs")
             _decided(payload, asked, "REMOVED" if drop else "SECOND_ANSWER" if taken else "CORRECTED")
         design = BuildSpec.model_validate(data)
-        card = self._settle(payload, design, self._audit(payload, design))
+        outcome = self._audit(payload, design)
+        if not drop and case["expect_jcs"] != before:
+            self._read_callers(payload, design, case["unit"])
+        card = self._settle(payload, design, outcome)
         if not (drop and replace_if_needed and payload.get("shortfall")):
             return card
         try:
@@ -3365,6 +3392,67 @@ class PlannerService:
         except (ProviderError, BudgetExhausted, PreflightError) as exc:
             self._say(payload, f"The replacement could not be drafted: {exc}")
             return card
+
+    def rereads(self, session_id: str, case_id: str) -> bool:
+        """Whether correcting this case can call the planner: its unit is one that another calls."""
+        design = BuildSpec.model_validate(self._load(session_id)[1]["design"])
+        return any(c.case_id == case_id and _callers(design, c.unit) for c in design.cases)
+
+    def _read_callers(self, payload: dict[str, Any], design: BuildSpec, unit: str) -> None:
+        """The locked cases of the units calling `unit` were written against its old answer, and no check that runs
+        without a model can tell which depend on it. A blind reading that is told the approver's answer can: where it
+        now differs from a locked case, that case goes on the card as disputed. Cases a person supplied are left."""
+        added = set(payload.get("added_case_ids", []))
+        enriching = payload["entry_flow"] == "ORACLE_ENRICHMENT"  # whose locked cases cannot be altered
+        callers = _callers(design, unit)
+        cases = [c.model_dump(mode="json") for c in design.cases
+                 if c.unit in callers and c.authority == "SPEC_DERIVED_PRE_IMPL"
+                 and (not enriching or c.case_id in added)]
+        names = [u.name for u in design.units if not u.emitter_kind and any(c["unit"] == u.name for c in cases)]
+        cases = [c for c in cases if c["unit"] in names]
+        if not cases:
+            return
+        listed = ", ".join(names)
+
+        def unread(why: str) -> None:
+            note = (f"{unit} is called by {listed}, and their {len(cases)} locked case(s) were not read again "
+                    f"({why}). Check that they agree with your answer for {unit}.")
+            payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+            self._say(payload, note)
+
+        if self.provider_for is None or not self.review:
+            unread("the second reading is not available")
+            return
+        told = payload["request"] + _decisions_on(design, payload.get("corrections", []), [*names, *callers])
+        asked = {**payload, "request": told}
+        self._say(payload, f"{unit} is called by {listed}: reading their {len(cases)} locked case(s) again with your "
+                           "answer.")
+        try:
+            chunks = self._review_chunks(asked, design, names, cases, {})
+            results = self._readings(payload, design, [
+                self._review_job(asked, design, units, questions, list_parts=False)
+                for units, questions in chunks], tolerate=True)
+        except (ProviderError, BudgetExhausted, PreflightError) as exc:
+            unread(str(exc)[:200])
+            return
+        replies = [r for r in results if isinstance(r, dict)]
+        if not replies:
+            unread(str(results[0])[:200])
+            return
+        found = review_results(design, cases, {}, replies, payload["request"])
+        answered = {str(a.get("id")) for r in replies for a in r.get("answers") or [] if isinstance(a, dict)}
+        read = {(c["unit"], c["input_jcs"]) for c in cases if c["case_id"] in answered}
+        review = payload.get("review") or {}
+        review["disputes"] = [d for d in review.get("disputes", [])
+                              if (d["unit"], d["input_jcs"]) not in read] + found["disputes"]
+        review["checked"] = [*review.get("checked", []), *found["checked"]]
+        payload["review"] = review
+        note = (f"You changed an answer of {unit}, so {len(read)} locked case(s) of {listed}, which call it, were read "
+                f"again. Now disagreeing and listed with the checks: {len(found['disputes'])}.")
+        if len(read) < len(cases):
+            note += f" {len(cases) - len(read)} got no second answer; check those yourself."
+        payload["repair_notes"] = [*payload.get("repair_notes", []), note]
+        self._say(payload, note)
 
     def replace_cases(self, session_id: str) -> ActionCard:
         """Draft the cases a unit is short of. Only the new cases are taken, and every other case is left as it is.
@@ -3713,15 +3801,78 @@ class PlannerService:
             self._say(payload, note)
         return trial, notes, "\n".join(told)
 
+    def _answered_inputs(self, payload: dict[str, Any], design: BuildSpec, cases: list[dict],
+                         apart: list[dict[str, Any]]) -> tuple[list[dict], list[str]]:
+        """A case for each input on which an unnoticed change answers differently, with the answer a blind reading of
+        the contract gives. A case writer handed these inputs may write other cases instead; a reading answers each
+        one it is asked. An input the reading says the contract does not decide, or whose answer does not fit the
+        contract, gets no case. Returns (the cases, the notes the card has to show)."""
+        def meaning(unit: str, value: Any) -> tuple[str, str]:
+            with contextlib.suppress(RepeatError):
+                value = expand(value)
+            return unit, canonical_jcs(drop_nulls(value))
+
+        held = {meaning(c["unit"], json.loads(c["input_jcs"])) for c in cases}
+        asked = [{"case_id": f"input-{n}", "unit": item["unit"], "input_jcs": canonical_jcs(item["input"])}
+                 for n, item in enumerate(apart) if meaning(item["unit"], item["input"]) not in held]
+        if not asked:
+            return [], []
+        names = list(dict.fromkeys(item["unit"] for item in asked))
+
+        def unanswered(why: str) -> tuple[list[dict], list[str]]:
+            note = (f"{len(asked)} input(s) of {', '.join(names)} on which an unnoticed change answers differently "
+                    f"got no case ({why}).")
+            self._say(payload, note)
+            return [], [note]
+
+        if not self.review:
+            return unanswered("the second reading is turned off")
+        self._say(payload, f"Reading {len(asked)} input(s) of {', '.join(names)} on which an unnoticed change answers "
+                           "differently.")
+        try:
+            results = self._readings(payload, design, [
+                self._review_job(payload, design, units, questions, list_parts=False)
+                for units, questions in self._review_chunks(payload, design, names, asked, {})], tolerate=True)
+        except (ProviderError, BudgetExhausted, PreflightError) as exc:
+            return unanswered(str(exc)[:200])
+        replies = [r for r in results if isinstance(r, dict)]
+        if not replies:
+            return unanswered(str(results[0])[:200])
+        answers = {str(a.get("id")): a for r in replies for a in r.get("answers") or [] if isinstance(a, dict)}
+        shapes, units = Shapes(design), {u.name: u for u in design.units}
+        written = []
+        for question in asked:
+            raw = answers.get(question["case_id"], {})
+            expect, fault = shapes.read(question["unit"], raw.get("expect"))
+            if fault or not (isinstance(expect, dict) and len(expect) == 1 and set(expect) <= {"ok", "err"}) \
+                    or cannot_return(units[question["unit"]], expect):
+                continue
+            kind = "nok" if "err" in expect else raw.get("kind") if raw.get("kind") in ("ok", "nok") else "ok"
+            written.append({"unit": question["unit"], "kind": kind, "input": json.loads(question["input_jcs"]),
+                            "expect": expect})
+        refused: list[str] = []
+        proposed = cases_from_reply({"cases": written}, set(names), 0, refused)
+        self._leave_out(payload, refused)
+        accepted, _ = self._sound(design.model_dump(mode="json"), cases, add_cases(cases, proposed)[len(cases):],
+                                  payload["request"])
+        note = (f"{len(accepted)} of {len(asked)} input(s) on which an unnoticed change answers differently became "
+                "case(s) on this card.")
+        if len(accepted) < len(asked):
+            note += " The others got no answer that the contract gives and that passes the audit."
+        self._say(payload, note)
+        return accepted, [note]
+
     def enrich(self, session_id: str, run_id: str, blueprint_digest: str,
-               survivors: dict[str, tuple[str, ...]], refuted: list[dict[str, Any]] | None = None) -> ActionCard:
+               survivors: dict[str, tuple[str, ...]], refuted: list[dict[str, Any]] | None = None,
+               separating: dict[str, list[str]] | None = None) -> ActionCard:
         """A card that adds locked cases where a run's mutation gate found the pack too weak.
 
-        Plane 1 works from the contract, the locked cases, the kinds of change that went unnoticed and the inputs the
-        run's host refuted an earlier body on. It never sees a body, nor what one answered. Where such an input shows
-        that the contract does not settle a state passed in, the card also proposes a precondition or an error code
-        for it; nothing else of the contract changes. No case is altered or removed, and the card needs a new approval
-        before anything is built against it."""
+        Plane 1 works from the contract, the locked cases, the kinds of change that went unnoticed, and inputs: those
+        the run's host refuted an earlier body on, and those on which an unnoticed change answers differently, each of
+        which becomes a case with the answer a blind reading gives. It never sees a body, nor what one answered. Where
+        a refuted input shows that the contract does not settle a state passed in, the card also proposes a
+        precondition or an error code for it; nothing else of the contract changes. No case is altered or removed, and
+        the card needs a new approval before anything is built against it."""
         state, payload = self._load(session_id)
         if state == "LOCKED_DISPATCHED":
             payload["dispatched"] = payload["design"]
@@ -3744,6 +3895,9 @@ class PlannerService:
         by_name = {u.name: u for u in design.units}
         counter = [item for item in counter
                    if all(_usable(p, [item["input"]]) for p in by_name[item["unit"]].preconditions)]
+        apart = [{"unit": name, "input": value} for name in weak if name not in rewritten
+                 for value in map(json.loads, (separating or {}).get(name, []))
+                 if all(_usable(p, [value]) for p in by_name[name].preconditions)]
         workspace = workspace_from_design(design)
         locked = oracle_cases(design)
         thin = {n for n in llm if n not in settled and coverage_gaps(
@@ -3753,6 +3907,9 @@ class PlannerService:
         existing = [c.model_dump(mode="json") for c in design.cases]
         data = design.model_dump(mode="json")
         cases = list(existing)
+        answered, said = self._answered_inputs(payload, design, cases, apart)
+        cases += answered
+        changed = [*changed, *said]
         enriched, outcome = design, self._audit(payload, design)
         lost: dict[str, str] = {}  # a unit no case could be drafted for does not cost the others theirs
         for _ in range(MAX_DRAFT_ROUNDS):

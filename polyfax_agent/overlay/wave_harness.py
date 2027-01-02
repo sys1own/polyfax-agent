@@ -52,6 +52,24 @@ TIMEOUT_GUIDANCE = (f" TIMEOUT: the unit did not answer within {RUN_SECONDS:g}s.
                     "error when nothing can change any more.")
 
 
+# What is kept for the case writer from a unit that fell short: so many inputs, none longer, so many crashing copies.
+SEPARATING_INPUTS, SEPARATING_CHARS, SEPARATING_CRASHED = 6, 600, 8
+SEPARATING_PROBES, SEPARATING_SECONDS = 80, 10.0  # what the copies that crashed may cost between them
+
+
+def separating_input(probes: list[dict[str, Any]], expected: list[dict[str, Any]], observed: list[dict[str, Any]],
+                     shown: set[str]) -> str | None:
+    """The shortest input among `shown` that the candidate and a changed copy both answered, and differently."""
+    found = []
+    for probe, a, b in zip(probes, expected, observed, strict=True):
+        if any(k in reply for reply in (a, b) for k in (*_DEAD, "not_run", "schema_violation")):
+            continue
+        text = canonical_jcs(probe["input"])
+        if text in shown and len(text) <= SEPARATING_CHARS and not dual_falsifier.same_reply(a, b):
+            found.append(text)
+    return min(found, key=lambda t: (len(t), t), default=None)
+
+
 class _Hang(Exception):
     """The unit under test did not answer one input in time."""
 
@@ -239,6 +257,8 @@ class Harness:
         self.committed: list[str] = []
         self.locked_hashes: dict[str, str] = {}
         self.specs = {u.name: u for u in design.units}
+        # Per unit whose mutation score fell short: inputs on which a change nothing caught answers differently.
+        self.separating: dict[str, list[str]] = {}
 
     # ---- setup -----------------------------------------------------------------------------------------
 
@@ -591,6 +611,12 @@ class Harness:
             if all(predicates.evaluate(p, v) for p in spec.preconditions)]
 
         unevaluated: list[str] = []
+        # Made without the constants read out of the body, so an input handed on says nothing about its text.
+        shown = {canonical_jcs(v) for v in dual_falsifier.boundary_probes(
+            self.ws.schema(unit.in_type), [c["input"] for c in cases], [])}
+        separating: set[str] = set()
+        crashed: list[mutation_audit.Mutant] = []
+        answers: list[dict[str, Any]] = []
 
         def evaluate(mutants: list[mutation_audit.Mutant]) -> list[str]:
             began = time.monotonic()
@@ -612,6 +638,7 @@ class Harness:
                     raise _Hang(probe["input"])
             # A faulty copy is only called equivalent when the candidate answered every probe it is compared on.
             complete = bool(probes) and not any("not_run" in reply for reply in expected)
+            answers[:] = expected
             clone_tree(self.staging, self.mutants)
             # Callees in other languages are called as built programs, which the clone leaves out.
             if (self.staging / "bin").is_dir():
@@ -649,6 +676,9 @@ class Harness:
                         wrong = True
                 if wrong or dead:
                     results.append("contract_kill" if wrong else "crash_kill")
+                    # One that died on every case has no answer to tell apart from the candidate's.
+                    if not wrong and any(not any(k in reply for k in (*_DEAD, "not_run")) for reply in replies):
+                        crashed.append(mutant)
                     continue
                 if ill_typed:
                     results.append("unviable")
@@ -659,6 +689,8 @@ class Harness:
                     "not_run" not in b and dual_falsifier.same_reply(a, b)
                     for a, b in zip(expected, observed, strict=True))
                 results.append("equivalent" if identical else "survived")
+                if not identical and (found := separating_input(probes, expected, observed, shown)):
+                    separating.add(found)
             progress(len(mutants))
             return results
 
@@ -666,4 +698,23 @@ class Harness:
                                       security_boundary=spec.security_boundary)
         if unevaluated and not report.adequate:  # an unfinished audit may pass a unit, never fail its code
             raise _out_of_time("mutation_audit", name)
+        self.separating.pop(name, None)
+        if not report.adequate:
+            # A copy a case noticed only because it crashed may still answer some other input wrongly.
+            deadline = time.monotonic() + SEPARATING_SECONDS
+            few = sorted((i for i, p in enumerate(probes[:len(answers)]) if canonical_jcs(p["input"]) in shown),
+                         key=lambda i: len(canonical_jcs(probes[i]["input"])))[:SEPARATING_PROBES]
+            asked, answered = [probes[i] for i in few], [answers[i] for i in few]
+            for mutant in crashed[:SEPARATING_CRASHED]:
+                if time.monotonic() > deadline:
+                    break
+                relative, content = unit_source(self.ws, unit, UnitCode(mutant.body, code.imports))
+                write_text(self.mutants, relative, content)
+                if not self.runner.build(self.ws, self.mutants, (unit.language,)).ok:
+                    continue
+                observed = self.runner.run_cases(self.ws, self.mutants, asked, timeout=MUTANT_SECONDS,
+                                                 max_hangs=1, deadline=deadline)
+                if found := separating_input(asked, answered, observed, shown):
+                    separating.add(found)
+            self.separating[name] = sorted(separating, key=lambda t: (len(t), t))[:SEPARATING_INPUTS]
         return report

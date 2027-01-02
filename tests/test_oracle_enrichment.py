@@ -15,6 +15,7 @@ from support import (
     TAKE_UNIT,
     TAKE_WEAK_CASES,
     ScriptedTransport,
+    _took,
     body,
     case,
     quota_cases,
@@ -31,8 +32,10 @@ from polyfax_agent.consistency.autospec_gate import audit
 from polyfax_agent.consistency.blueprint_builder import workspace_from_design
 from polyfax_agent.control.run_model import RunConfig
 from polyfax_agent.governance.budget import ledger_rows
+from polyfax_agent.overlay.wave_harness import separating_input
 from polyfax_agent.planner.action_card_service import add_cases, cases_from_reply, checkable, survivor_summary
 from polyfax_agent.schemas.design import BuildSpec, UnitDesign
+from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.verify_core import predicates
 
 needs = pytest.mark.skipif(not all(shutil.which(t) for t in ("cargo", "python3")), reason="needs cargo and python3")
@@ -134,9 +137,41 @@ def test_added_cases_never_replace_one_and_survivors_carry_no_line_of_the_body()
 
 # ---- enrichment, end to end -------------------------------------------------------------------------------
 
+def _take_answer(value: dict) -> dict:
+    """What TAKE_UNIT's spec says about one input."""
+    if value["requested"] < 0:
+        return {"err": "E_NEG"}
+    if value["requested"] > 100:
+        return {"err": "E_BIG"}
+    have = max(value["available"], 0)
+    if value["requested"] > have:
+        return _took(False, have)
+    return _took(True, have - value["requested"])
+
+
+class TakeReader(WebTransport):
+    """Answers a blind reading from the take spec. `odd` replaces the answers to the inputs that got no case yet."""
+
+    odd: tuple = ()
+
+    def complete(self, payload):
+        user = user_text(payload)
+        if re.search(r"^MODE: REVIEW$", user, re.M):
+            section = user.rsplit("## INPUTS", 1)[1].split("\n##")[0]
+            answers = []
+            for n, q in enumerate(json.JSONDecoder().raw_decode(section.strip())[0]):
+                expect = _take_answer(q["input"])
+                if self.odd and q["id"].startswith("input-"):
+                    expect = self.odd[n % len(self.odd)]
+                answers.append({"id": q["id"], "kind": "nok" if expect and "err" in expect else "ok",
+                                "expect": expect})
+            self.scripts["REVIEW"] = {"planner": {"answers": answers, "parts": []}}
+        return super().complete(payload)
+
+
 def _weak_run(tmp_path, compile_replies, enriched=None):
     replies = take_replies() if enriched is None else take_replies(enriched)
-    transport = WebTransport(planner=replies, compile={"take": compile_replies})
+    transport = TakeReader(planner=replies, compile={"take": compile_replies})
     studio, client = make(tmp_path, transport)
     project = new_project(client)
     card, run_id = build(studio, client, project)
@@ -176,12 +211,15 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     studio.store.project(project).state_db().execute(
         "INSERT INTO dual_witness_pool VALUES (?,?,?,?)", (run_id, "d1", witness["unit_uid"], json.dumps(witness)))
 
+    weak = client.get(f"/api/v1/projects/{project}").json()["run"]["mutation"]["take"]
+    separating = [json.loads(text) for text in weak["separating_inputs"]]
+    assert separating and all(set(v) == {"available", "requested"} for v in separating)
+
     view = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()
     card = view["card"]
     assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
     assert card["entry_flow"] == "ORACLE_ENRICHMENT" and card["blueprint_digest"] != first["blueprint_digest"]
     assert card["autospec_audit"]["receipt"]["stage4_oracle_adequacy"] == "PASS"
-    assert card["oracle_preview"]["take"]["added"] == len(TAKE_BOUNDARY_CASES)
     enriched = studio.plans.planner(project).design(card["plan_session_id"])
     assert enriched.units == locked.units and enriched.types == locked.types
     assert enriched.cases[:len(locked.cases)] == locked.cases, "a locked case is neither altered nor removed"
@@ -191,6 +229,12 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
     told = asked.split("## REFUTED INPUTS")[1]
     assert '"available":-7' in told and "TIMEOUT" in told
     assert "SECRET-ANSWER" not in asked and "return Ok(" not in asked
+    # Each input on which a surviving change answers differently is a locked case, with the blind reading's answer.
+    held = {canonical_jcs(json.loads(c.input_jcs)): json.loads(c.expect_jcs) for c in enriched.cases}
+    assert all(held[canonical_jcs(v)] == _take_answer(v) for v in separating)
+    readings = [t for t in _users(transport, "REVIEW") if '"id":"input-0"' in t]
+    assert len(readings) == 1 and "SECRET-ANSWER" not in readings[0] and "return Ok(" not in readings[0]
+    assert card["oracle_preview"]["take"]["added"] == len(enriched.cases) - len(locked.cases)
 
     # Nothing is built against the new pack without its approval.
     assert client.post("/api/v1/runs", json=_resume(project, run_id)).status_code == 409
@@ -214,8 +258,37 @@ def test_a_weak_pack_is_enriched_approved_and_verified_without_buying_the_body_a
 
 
 @needs
+def test_the_inputs_alone_make_a_card_when_the_case_writer_adds_nothing(tmp_path):
+    transport, studio, client, project, first, run_id = _weak_run(tmp_path, body(TAKE_RUST), enriched=[])
+    weak = client.get(f"/api/v1/projects/{project}").json()["run"]["mutation"]["take"]
+    separating = [json.loads(text) for text in weak["separating_inputs"]]
+    card = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()["card"]
+    assert card["card_state"] == "READY_FOR_APPROVAL", card["autospec_audit"]["findings"]
+    assert card["oracle_preview"]["take"]["added"] == len({canonical_jcs(v) for v in separating})
+    launched = client.post("/api/v1/runs", json=_resume(project, run_id, card))
+    assert launched.status_code == 200, launched.text
+    studio.runs.wait(run_id)
+    done = client.get(f"/api/v1/projects/{project}").json()["run"]
+    assert done["mutation"]["take"]["eff_ms"] > weak["eff_ms"], done["message"]
+    studio.close()
+
+
+@needs
+@pytest.mark.parametrize("odd", [(None,), ({"ok": {"granted": "yes"}}, {"err": "E_OTHER"})])
+def test_an_input_a_reading_cannot_answer_from_the_contract_gets_no_case(tmp_path, odd):
+    transport, studio, client, project, first, run_id = _weak_run(tmp_path, body(TAKE_RUST), enriched=[])
+    transport.odd = odd  # the spec is silent, or the answer is not one the unit can return
+    card = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()["card"]
+    assert card["card_state"] == "NEEDS_CLARIFICATION"
+    assert any(f.startswith("ENRICHMENT_EMPTY") for f in card["autospec_audit"]["findings"])
+    assert "got no answer that the contract gives" in json.dumps(card)
+    studio.close()
+
+
+@needs
 def test_enrichment_that_adds_nothing_cannot_be_approved_and_the_weak_pack_cannot_be_bought_again(tmp_path):
     transport, studio, client, project, _, run_id = _weak_run(tmp_path, body(TAKE_RUST), enriched=[])
+    transport.odd = (None,)
     card = client.post(f"/api/v1/projects/{project}/enrich-oracles", json={}).json()["card"]
     assert card["card_state"] == "NEEDS_CLARIFICATION"
     assert any(f.startswith("ENRICHMENT_EMPTY") for f in card["autospec_audit"]["findings"])
@@ -368,3 +441,13 @@ def test_a_guarded_division_does_not_condemn_the_cases_it_does_not_apply_to():
     assert not predicates.evaluate(rewritten, {"need": 6, "rate": 2}, {"wait": 4})
     plain = "implies(input.rate == 0, output.wait == -1)"
     assert checkable("wait", [plain]) == ([plain], [])
+
+
+def test_only_an_answered_difference_on_a_constant_free_input_is_handed_on():
+    probes = [{"unit": "u", "input": {"n": n}} for n in (100, 2, 3, 4)]
+    expected = [{"ok": {"r": 0}}] * 4
+    observed = [{"ok": {"r": 1}}, {"crash": "boom"}, {"err": "E_X"}, {"ok": {"r": 0}}]
+    every = {canonical_jcs(p["input"]) for p in probes}
+    assert separating_input(probes, expected, observed, every) == '{"n":3}'  # shortest; not the crash
+    assert separating_input(probes, expected, observed, every - {'{"n":3}'}) == '{"n":100}'
+    assert separating_input(probes[1:2], expected[1:2], observed[1:2], every) is None

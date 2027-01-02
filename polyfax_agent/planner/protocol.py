@@ -74,7 +74,7 @@ Reply JSON:
  "open_questions": [str], "clarification_chips": [<=3 short refinements]}
 TYPES & ERRORS. Types: int, float, string, bool, enum:a|b, TypeName, [T], map<T>, trailing ? for optional.
 TypeName is CamelCase; every "types" entry is a record (never bare scalar/list/enum), and InType/OutType are always
-declared record names (no dangling types). map<T> has string keys only (never map<K,V>/dict/Record; use [{key,value}]
+declared record names (no dangling types). Never make a record just to name an enum: put enum:a|b on the field. map<T> has string keys only (never map<K,V>/dict/Record; use [{key,value}]
 for non-string keys). Error codes: E_NAME or ERR_NAME after "!" (keep user spelling); response status fields are
 output fields, not signature errors. Declare only reachable errors (enums/bools cannot be invalid; take unknown
 codes as int/string). Max 3 units per module.

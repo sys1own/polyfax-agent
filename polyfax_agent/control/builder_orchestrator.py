@@ -671,7 +671,9 @@ class BuilderOrchestrator:
             outcome = harness.verify_wave(names, codes, self._witness_pool(), fuzz_seeds=self.config.fuzz_seeds)
             self.emit("gates", wave=wave_id, stages_passed=outcome.stages_passed, ok=outcome.ok,
                       detail=failure_line(outcome))
-            self.result.mutation.update({n: asdict(r) for n, r in outcome.mutation.items()})
+            self.result.mutation.update({
+                n: {**asdict(r), **({"separating_inputs": harness.separating[n]} if harness.separating.get(n) else {})}
+                for n, r in outcome.mutation.items()})
             if outcome.ok:
                 outcome.wave_root = harness.commit(outcome, codes)
                 self.evidence.update(outcome.evidence)
