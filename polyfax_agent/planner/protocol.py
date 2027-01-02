@@ -122,8 +122,8 @@ dots; never mutually exclusive tiers/bands—put those in "spec" and implies(...
 contradictory user bounds verbatim (solver decides). When invariants/conservation laws are requested, express at
 least one in "postconditions" (not as a separate unit).
 PREDICATE EXPRESSION GRAMMAR (type-checked before cases):
-  values:    input.f, output.f (declared fields only), literals, true, false, null
-  length:    len(xs) ONLY (NEVER xs.length, xs.len(), xs.size, xs.count, xs.is_empty)
+  values:    input.f, output.f (declared fields only, never a bare field), literals, true, false, null
+  length:    len(xs) ONLY (NEVER xs.length, xs.len(), xs.size, xs.count, xs.is_empty or "x is non-empty")
   elements:  xs[i], xs[0], xs[-1] guarded by implies(len(xs) > 0, ...)
   enums:     quoted strings (kind == "Eof", never bare Eof)
   operators: == != < <= > >=, and, or, not, in, not in, + - * / // %, a if c else b (parenthesize: a == (x if c else y))

@@ -11,6 +11,7 @@ The second half of this module tells a predicate that is false on a case from on
 from __future__ import annotations
 
 import ast
+import copy
 from typing import Any
 
 from polyfax_agent.emitters.model import TypeRef, Workspace
@@ -246,6 +247,87 @@ def cannot_run(text: str) -> str:
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return ""
     return ""
+
+
+def _runs(text: str) -> bool:
+    try:
+        predicates.parse(without_length_methods(text))
+    except (PreflightError, SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+class _Rooted(ast.NodeTransformer):
+    """Puts back what a bare name leaves out: "input." or "output.", or the quotes of an enum value. Only where the
+    name can mean one thing; anything else is left as written, to be sent back."""
+
+    def __init__(self, fields: dict[str, dict[str, str]], values: frozenset[str]):
+        self.fields, self.values = fields, values  # {"input" or "output": {field: type}}
+        self.bound: list[str] = []
+        self.iterated: list[ast.expr] = []  # what the enclosing comprehensions loop over
+
+    def _comprehension(self, node: ast.GeneratorExp | ast.ListComp) -> ast.AST:
+        added = 0
+        for generator in node.generators:
+            generator.iter = self.visit(generator.iter)
+            self.iterated.append(generator.iter)
+            if isinstance(generator.target, ast.Name):
+                self.bound.append(generator.target.id)
+                added += 1
+            generator.ifs = [self.visit(c) for c in generator.ifs]
+        node.elt = self.visit(node.elt)
+        del self.iterated[len(self.iterated) - len(node.generators):]
+        del self.bound[len(self.bound) - added:]
+        return node
+
+    visit_GeneratorExp = visit_ListComp = _comprehension
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        if not isinstance(node.func, ast.Name):
+            node.func = self.visit(node.func)
+        node.args = [self.visit(a) for a in node.args]
+        return node
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        def side(value: ast.expr) -> ast.expr:
+            if isinstance(value, (ast.Tuple, ast.List, ast.Set)):
+                value.elts = [side(v) for v in value.elts]
+                return value
+            # A name that is also a field is that field, not the value of the same spelling.
+            if isinstance(value, ast.Name) and value.id in self.values and value.id not in self.bound \
+                    and not any(value.id in found for found in self.fields.values()):
+                return ast.Constant(value.id)
+            return self.visit(value)
+
+        node.left, node.comparators = side(node.left), [side(c) for c in node.comparators]
+        return node
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        name = node.id
+        if name in ("input", "output", "true", "false", "null") or name in self.bound:
+            return node
+        # "nodes[i]" inside a loop over input.nodes means that list, whatever else holds one of the same name.
+        looped = {ast.dump(i): i for i in self.iterated if isinstance(i, ast.Attribute) and i.attr == name}
+        if len(looped) == 1:
+            return copy.deepcopy(next(iter(looped.values())))
+        roots = [root for root, found in self.fields.items() if name in found]
+        # Inside a loop a bare scalar is more likely a field of the item than of the whole record.
+        if not looped and len(roots) == 1 and (not self.bound or self.fields[roots[0]][name].startswith("[")):
+            return ast.Attribute(ast.Name(roots[0], ast.Load()), name, ast.Load())
+        return node
+
+
+def rooted(text: str, fields: dict[str, dict[str, str]], values: frozenset[str]) -> str:
+    """`text` as the evaluator can run it, when all it lacks is "input.", "output." or an enum value's quotes;
+    otherwise `text` unchanged. A predicate that already runs is never touched."""
+    if _runs(text):
+        return text
+    try:
+        tree = ast.parse(text.strip(), mode="eval")
+        written = ast.unparse(_Rooted(fields, values).visit(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return text
+    return written if _runs(written) else text
 
 
 class _LengthMethods(ast.NodeTransformer):

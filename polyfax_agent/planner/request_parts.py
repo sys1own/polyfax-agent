@@ -25,8 +25,9 @@ _LANGUAGES = (
 )
 _ABI = re.compile(r"\bC[- ]ABI\b|\bctypes\b|\bcbindgen\b|\bPyO3\b|\bFFI\b|extern \"C\"", re.I)
 _CLI = re.compile(r"\bCLI\b|\bcommand[- ]line\b|\bargv\b", re.I)
-_PYTHON_CLI = re.compile(r"\bPython\b[^.;\n]{0,24}?(?:\bCLI\b|\bcommand[- ]line\b)"
-                         r"|(?:\bCLI\b|\bcommand[- ]line\b)[^.;\n]{0,24}?\bin Python\b", re.I)
+_BETWEEN = r"(?:(?!\b(?:no|not|without)\b)[^.;\n]){0,24}?"  # "a Python library, not a CLI" asks for no CLI
+_PYTHON_CLI = re.compile(rf"\bPython\b{_BETWEEN}(?:\bCLI\b|\bcommand[- ]line\b)"
+                         rf"|(?:\bCLI\b|\bcommand[- ]line\b){_BETWEEN}\bin Python\b", re.I)
 _REFUSED_BEFORE = re.compile(r"\b(?:no|not|without|never|don't|do not|instead of|rather than|drop|skip|remove)\b"
                              r"[^.;:,\n]{0,24}$", re.I)
 _REFUSED_AFTER = re.compile(r"^[^.;,\n]{0,24}?\b(?:(?:is|are) not (?:needed|required|wanted)|unnecessary)\b", re.I)
@@ -56,6 +57,20 @@ def required_languages(request: str) -> list[str]:
     pass both readings: the one that refuses unbuildable requests and the one that later looks for missing units."""
     targets = requested_languages(request)
     return [language for language, _, pattern in _LANGUAGES if language in targets and _asked(pattern, request)]
+
+
+def required_parts(request: str) -> list[str]:
+    """What the drafter is told, before it starts, about the parts missing_parts() will look for."""
+    said = []
+    python = bool(_asked(_PYTHON_CLI, request))
+    if python or _asked(_CLI, request):
+        said.append(f"The request asks for a {'Python ' if python else ''}command line: give the "
+                    f"{'Python ' if python else ''}unit the user runs a field argv: [string] in its input, and say in "
+                    "its spec how it reads it. Where other units do the work it calls them itself, so it is an "
+                    "ordinary unit: a CLI_ARG_PARSER only parses flags and calls nothing.")
+    if _asked(_ABI, request):
+        said.append("It asks for a C ABI boundary: give that a unit with emitter_kind FFI_PYO3_CBINDGEN_GLUE.")
+    return said
 
 
 def _reads_arguments(design: BuildSpec, unit: UnitDesign) -> bool:

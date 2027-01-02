@@ -12,7 +12,7 @@ from typing import Any
 
 from polyfax_agent.control.deepseek_provider import estimate_tokens
 from polyfax_agent.control.protocol import POLYFAX_IMMUTABLE_COMPILER_PROTOCOL
-from polyfax_agent.schemas.design import BuildSpec
+from polyfax_agent.schemas.design import AssumptionDesign, BuildSpec
 from polyfax_agent.schemas.errors import PreflightError
 from polyfax_agent.schemas.repeats import marked_sizes
 from polyfax_agent.storage.sealing import Tag, seal_bytes
@@ -63,7 +63,8 @@ def enum_record_notes(types: dict[str, dict[str, str]]) -> list[str]:
 
 
 def contract_text(design: BuildSpec, uids: dict[str, str],
-                  approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
+                  approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset(),
+                  left_out: int = 0) -> str:
     by_unit: dict[str, list[dict[str, Any]]] = {}
     for item in approved_resolutions:
         name = str(item.get("unit", ""))
@@ -92,21 +93,50 @@ def contract_text(design: BuildSpec, uids: dict[str, str],
     payload: dict[str, Any] = {"title": design.title, "mode": design.mode, "types": design.types, "units": units}
     if notes := enum_record_notes(design.types):
         payload["type_notes"] = notes
-    assumptions = [a.statement[:240] for a in design.assumptions
-                   if not a.statement.startswith(("Not machine-checkable", "Errors are checked by the locked cases"))]
-    if assumptions:
-        payload["approved_assumptions"] = assumptions[:8]
+    assumptions = _shown_assumptions(design)
+    # `left_out` of them, the planner's own first from the end, are not sent; the card still lists every one.
+    dropped = [i for i in reversed(range(len(assumptions)))
+               if assumptions[i].provenance == "PLANNER_INFERRED_APPROVED"][:left_out]
+    if kept := [a.statement[:240] for i, a in enumerate(assumptions) if i not in dropped]:
+        payload["approved_assumptions"] = kept
     if any(unit.name in pinned for unit in design.units):
         payload["frozen_units"] = FROZEN_NOTE
     return _compact(payload)
 
 
-def block_a_text(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
-                 approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
-    contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions, pinned)
+def _shown_assumptions(design: BuildSpec) -> list[AssumptionDesign]:
+    """The assumptions a builder is shown when there is room."""
+    return [a for a in design.assumptions
+            if not a.statement.startswith(("Not machine-checkable", "Errors are checked by the locked cases"))][:8]
+
+
+def assumptions_left_out(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
+                         approved_resolutions: tuple[dict[str, str], ...] = (),
+                         pinned: frozenset[str] = frozenset()) -> int:
+    """How many of the planner's own assumptions Block A goes without to stay within BLOCK_A_MAX. The specs and
+    cases are what a unit is built and checked against, so these go before a contract a few tokens over is sent
+    back to be drafted again."""
+    spare = sum(a.provenance == "PLANNER_INFERRED_APPROVED" for a in _shown_assumptions(design))
+    for left_out in range(spare + 1):
+        text = _block(design, uids, repo_context, approved_resolutions, pinned, left_out)
+        if estimate_tokens(text) <= BLOCK_A_MAX:
+            return left_out
+    return spare  # still too large: the drafter is told what is over after all of them
+
+
+def _block(design: BuildSpec, uids: dict[str, str], repo_context: str,
+           approved_resolutions: tuple[dict[str, str], ...], pinned: frozenset[str], left_out: int) -> str:
+    contract = "\n=== LOCKED CONTRACT ===\n" + contract_text(design, uids, approved_resolutions, pinned, left_out)
     if repo_context:
         contract += "\n=== REPOSITORY CONTEXT ===\n" + repo_context
     return POLYFAX_IMMUTABLE_COMPILER_PROTOCOL + contract
+
+
+def block_a_text(design: BuildSpec, uids: dict[str, str], *, repo_context: str = "",
+                 approved_resolutions: tuple[dict[str, str], ...] = (), pinned: frozenset[str] = frozenset()) -> str:
+    left_out = assumptions_left_out(design, uids, repo_context=repo_context,
+                                    approved_resolutions=approved_resolutions, pinned=pinned)
+    return _block(design, uids, repo_context, approved_resolutions, pinned, left_out)
 
 
 def block_a_shares(design: BuildSpec, uids: dict[str, str], *, pinned: frozenset[str] = frozenset()
