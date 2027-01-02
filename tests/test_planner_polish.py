@@ -417,3 +417,55 @@ def test_browser_shows_decisions_before_ready_and_labels_the_builder_spend(tmp_p
         server.should_exit = True
         thread.join(timeout=5)
         studio.close()
+
+
+# ---- a locked error whose input does not cause it ---------------------------------------------------------------
+
+PARSE = {"name": "parse", "language": "python", "signature": "parse(Src) -> Parsed ! E_EMPTY|E_MISSING_SEMICOLON",
+         "spec": "Split text at whitespace into statements; none -> E_EMPTY. Every statement but the last must end "
+                 "with ';' else E_MISSING_SEMICOLON. The last may omit it. count is the number of statements."}
+
+
+def _parse_truth(_unit, value):
+    statements = value["text"].split()
+    if not statements:
+        return err("E_EMPTY")
+    if not all(s.endswith(";") for s in statements[:-1]):
+        return err("E_MISSING_SEMICOLON")
+    return ok({"count": len(statements)})
+
+
+def _parse_replies(reconcile) -> dict:
+    rows = [("ok", "a=1;", {"ok": {"count": 1}}), ("ok", "a=1; b=2", {"ok": {"count": 2}}),
+            ("nok", "x=1", {"err": "E_MISSING_SEMICOLON"}), ("nok", " ", {"err": "E_EMPTY"}),
+            ("nok", "a=1 b=2;", {"err": "E_MISSING_SEMICOLON"})]
+    return {"CONTRACT": {"title": "parse", "types": {"Src": {"text": "string"}, "Parsed": {"count": "int"}},
+                         "units": [PARSE]},
+            "CASES": {"cases": [{"unit": "parse", "kind": kind, "input": {"text": text}, "expect": expect}
+                                for kind, text, expect in rows]},
+            "RECONCILE": reconcile}
+
+
+def test_a_locked_error_the_input_does_not_cause_gets_an_input_that_does(tmp_path):
+    repair = verdict({"text": "x=1 y=2"}, {"err": "E_MISSING_SEMICOLON"}, case="parse-3")
+    transport = Reviewer(_parse_truth, planner=_parse_replies(repair))
+    planner = service(tmp_path, transport)
+    card = planner.draft("Parse statements.")
+
+    [question] = section(asked(transport, "RECONCILE")[0], "DISPUTES")
+    assert question["replace_input"] is True and question["second"] == {"ok": {"count": 1}}
+    assert {"text": "a=1 b=2;"} in question["taken"] and {"text": "x=1"} not in question["taken"]
+    _, again = asked(transport, "REVIEW")
+    [reread] = section(again, "READ AGAIN")
+    assert (reread["id"], reread["input"]) == ("parse-3", {"text": "x=1 y=2"}) and "expect" not in reread
+    held = {c.case_id: c for c in planner.design(card.plan_session_id).cases}["parse-3"]
+    assert (held.kind, json.loads(held.input_jcs), json.loads(held.expect_jcs)) \
+        == ("nok", {"text": "x=1 y=2"}, {"err": "E_MISSING_SEMICOLON"})
+    assert card.card_state == "READY_FOR_APPROVAL" and not disputes(card), card.checks
+
+
+def test_a_disputed_result_is_not_offered_a_new_input(tmp_path):
+    transport = Reviewer(quota_truth, planner=replies(quota_cases_with_a_miscalculated_input(), REPAIR))
+    service(tmp_path, transport).draft(QUOTA)
+    [question] = section(asked(transport, "RECONCILE")[0], "DISPUTES")
+    assert "replace_input" not in question and "taken" not in question

@@ -20,12 +20,21 @@ from polyfax_agent.consistency.autospec_gate import (
     uncalled,
     wave_count,
 )
-from polyfax_agent.control.deepseek_provider import CASES_REASONING_TOKENS, FLASH, Completion, Provider, estimate_tokens
+from polyfax_agent.control.deepseek_provider import (
+    CASES_REASONING_TOKENS,
+    FLASH,
+    PLANNER_PRO_RETRY_TOKENS,
+    PLANNER_PRO_TOKENS,
+    Completion,
+    Provider,
+    estimate_tokens,
+)
 from polyfax_agent.governance.budget import BudgetGovernor
 from polyfax_agent.planner import action_card_service
 from polyfax_agent.planner.action_card_service import audit, design_from_reply
 from polyfax_agent.planner.protocol import PLANNER_PROTOCOL
 from polyfax_agent.planner.rehearsal import Rehearsal
+from polyfax_agent.planner.request_parts import missing_parts
 from polyfax_agent.storage.sealing import canonical_jcs
 from polyfax_agent.storage.state_db import StateDB
 
@@ -264,3 +273,89 @@ def test_new_and_disputed_cases_share_one_review_after_a_rehearsal(tmp_path, mon
     assert card.card_state == "READY_FOR_APPROVAL" and not card.checks["flags"], card.checks
     notes = " ".join(card.checks["notes"])
     assert "found 4 input(s)" in notes and "Settled 2 disputed case(s)" in notes
+
+
+STAGED_WITH_CLI = ("Implement a five-stage quota pipeline where each stage depends on the previous, plus a Python CLI "
+                   "finalizer, so the planner must schedule a five-wave DAG.")
+
+
+def _with_cli() -> dict:
+    """The chained contract, plus the Python unit that reads the command line."""
+    contract = _contract(True)
+    contract["types"] = {**contract["types"], "Argv": {"argv": "[string]"}, "Line": {"text": "string"}}
+    contract["units"].append({
+        "name": "cli_finalize", "language": "python", "signature": "cli_finalize(Argv) -> Line ! E_USAGE",
+        "spec": "Read argv. Fewer than two arguments -> E_USAGE; else text is the second.", "callees": []})
+    return contract
+
+
+def test_a_missing_part_goes_back_in_the_same_repair_as_the_structural_findings(tmp_path):
+    flawed = _contract(False)
+    flawed["units"][0]["postconditions"] = ["all(output.remaining >= 0 for i in range(0, 1))"]
+    transport = Staged(flawed, _with_cli())
+    said: list[str] = []
+    planner = service(tmp_path, transport)
+    planner.notify = lambda _session, text: said.append(text)
+    planner.draft(STAGED_WITH_CLI)
+    assert _modes(transport)[:3] == ["CONTRACT", "CONTRACT", "CASES"], _modes(transport)
+    asked = user_text(transport.payloads[1]).split("## PROBLEMS TO FIX\n")[1]
+    assert "range" in asked and "TOPOLOGY_MISMATCH" in asked and "no Python command line unit" in asked, asked
+    assert sum("REQUESTED_PART_MISSING" in line for line in said) == 1, said
+
+
+def test_a_missing_part_is_quoted_in_whole_words():
+    design = _design(True)
+    [(label, quote)] = [found for found in missing_parts(STAGED_WITH_CLI, design) if "Python" in found[0]
+                        and "command" in found[0]]
+    assert label == "a Python command line unit" and "Python CLI" in quote
+    words = STAGED_WITH_CLI.split()
+    assert all(word in words for word in quote.split()), quote
+    assert quote in " ".join(words)
+
+
+def test_a_contract_of_dependent_units_gets_the_larger_ceiling_on_its_first_try(tmp_path):
+    for number, (request, ceiling) in enumerate(((FIVE_WAVES, PLANNER_PRO_RETRY_TOKENS),
+                                                 ("Check one quota.", PLANNER_PRO_TOKENS))):
+        transport = Staged(_contract(True))
+        service(tmp_path / str(number), transport).draft(request)
+        first = transport.payloads[0]
+        assert first["max_tokens"] == ceiling and first["reasoning_effort"] == "low"
+
+
+def test_a_reply_cut_off_at_the_larger_ceiling_is_still_asked_for_again(tmp_path):
+    class Cut:
+        def __init__(self):
+            self.payloads = []
+
+        def complete(self, payload):
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                return Completion("", 100, 0, payload["max_tokens"], "length", payload["max_tokens"])
+            return Completion('{"ok":1}', 100, 0, 5)
+
+    transport = Cut()
+    provider = Provider(BudgetGovernor(StateDB(tmp_path / "ledger.sqlite"), "s", "planner", 1.0), transport)
+    assert provider.call_json("planner", "system", "MODE: CONTRACT", max_tokens=PLANNER_PRO_RETRY_TOKENS) == {"ok": 1}
+    assert [p["max_tokens"] for p in transport.payloads] == [PLANNER_PRO_RETRY_TOKENS, PLANNER_PRO_RETRY_TOKENS + 8192]
+
+
+def _fanned() -> dict:
+    """Five stages that stand alone, all called by one sixth unit: two waves, not five."""
+    contract = _contract(False)
+    contract["units"][5] |= {"callees": list(STAGES[:5]),
+                             "spec": " ".join([*(f"Call {c}." for c in STAGES[:5]), CORE["spec"]])}
+    return contract
+
+
+def test_fewer_waves_than_the_request_names_are_sent_back_once(tmp_path):
+    design = design_from_reply(_fanned(), "GREENFIELD", "quota")
+    assert wave_count(design, called_only=True) == 2 and not uncalled(design)
+    assert "5-wave DAG, but these callees make 2" in topology_mismatch(design, FIVE_WAVES)
+    assert not topology_mismatch(design, "Each stage depends on the one before it."), "no count is named"
+    transport = Staged(_fanned(), _contract(True))
+    planner = service(tmp_path, transport)
+    card = planner.draft(FIVE_WAVES)
+    assert _modes(transport)[:3] == ["CONTRACT", "CONTRACT", "CASES"], _modes(transport)
+    assert "callees make 2" in user_text(transport.payloads[1])
+    assert wave_count(planner.design(card.plan_session_id)) == 5
+    assert not any("Kahn waves" in note for note in card.checks["notes"])

@@ -170,17 +170,27 @@ def wave_count(design: BuildSpec, *, called_only: bool = False) -> int:
     return max(map(of, edges), default=0)
 
 
+def asks_for_stages(request: str) -> bool:
+    """Whether the request says its units build on one another."""
+    return bool(_STAGED.search(request))
+
+
 def _staged(design: BuildSpec, request: str) -> bool:
-    return design.mode == "GREENFIELD" and len(design.units) >= 2 and bool(_STAGED.search(request))
+    return design.mode == "GREENFIELD" and len(design.units) >= 2 and asks_for_stages(request)
 
 
 def _listed(edges: list[tuple[str, str]]) -> str:
     return ", ".join(f"{unit} -> {callee}" for unit, callee in edges[:8])
 
 
+def _named_waves(request: str) -> int:
+    """How many waves the request names ("five-wave"), or 2 where it only asks for dependent stages."""
+    return max((_COUNTS.get(n.lower()) or int(n) for n in _WAVES_NAMED.findall(request)), default=2)
+
+
 def topology_mismatch(design: BuildSpec, request: str) -> str:
-    """What to send back when the request asks for dependent stages and a "callees" entry is never called, or no unit
-    calls another; else ""."""
+    """What to send back when the request asks for dependent stages and a "callees" entry is never called, or the
+    calls make one wave or fewer waves than the request names; else ""."""
     if not _staged(design, request):
         return ""
     if unmade := uncalled(design):
@@ -188,8 +198,14 @@ def topology_mismatch(design: BuildSpec, request: str) -> str:
                 f"the spec never calls: {_listed(unmade)}. A stage that depends on another calls it: write "
                 "\"call <name>\" in its spec, give it an input it can build that call from, and declare every error "
                 "the call can return. Remove an entry the unit has no use for.")
-    if wave_count(design) != 1:
+    waves, named = wave_count(design), _named_waves(request)
+    if not 0 < waves < named:
         return ""
+    if waves > 1:
+        return (f"TOPOLOGY_MISMATCH: The request names a {named}-wave DAG, but these callees make {waves}. A stage "
+                "that depends on the previous one calls it itself: chain the stages, each saying \"call <name>\" of "
+                "the one before it and declaring every error that call can return, rather than having one unit call "
+                "them all.")
     return ("TOPOLOGY_MISMATCH: The request asks for dependent stages / a multi-wave DAG, but all units have empty "
             "callees (Kahn waves = 1). Wire callees edges between dependent stages so Kahn scheduling forms the "
             "requested waves: each stage calls the one before it, says \"call <name>\" in its spec, and declares "
@@ -201,7 +217,7 @@ def topology_note(design: BuildSpec, request: str) -> str:
     if not _staged(design, request):
         return ""
     waves = wave_count(design, called_only=True)
-    named = max((_COUNTS.get(n.lower()) or int(n) for n in _WAVES_NAMED.findall(request)), default=2)
+    named = _named_waves(request)
     asked = f"The request asks for dependent stages{f' in {named} waves' if named > 2 else ''}"
     if unmade := uncalled(design):
         return (f"{asked}, but these \"callees\" entries are never called in the spec, so they only order the build: "
@@ -574,10 +590,35 @@ def _oracle_adequacy(design: BuildSpec, workspace: Workspace, outcome: AuditOutc
                      coverage and not any(f.stage in (2, 4) and name in f.message for f in outcome.findings))
 
 
+# A spec that raises a code itself writes it after an arrow or "return": "-> E_X". "returns an error E_X" names what
+# a callee hands back.
+_RAISED_HERE = r"(?:->|=>|\u2192|\breturn\b)\s*(?:error\s+|err\s+)?[\"'`(]*{code}\b"
+
+
+def error_duties(design: BuildSpec, name: str) -> tuple[tuple[str, ...], tuple[tuple[str, tuple[str, ...]], ...]]:
+    """(the codes a case of `name` must return one by one, (callee, codes) of which one case must return one).
+
+    A code a callee also declares reaches `name` through that call, and the callee's own cases pin it. The caller has
+    to show once per callee that it hands an error on, not repeat every case of the whole chain below it. A code the
+    caller's spec says it raises itself is its own."""
+    units = {u.name: u for u in design.units}
+    spec = units[name]
+    errors = parse_signature(spec.signature)[3]
+    shared = [(callee, [code for code in errors if code in parse_signature(units[callee].signature)[3]
+                        and not re.search(_RAISED_HERE.format(code=code), spec.spec)])
+              for callee in spec.callees if callee in units and callee != name]
+    passed = {code for _, codes in shared for code in codes}
+    return (tuple(code for code in errors if code not in passed),
+            tuple((callee, tuple(codes)) for callee, codes in shared if codes))
+
+
 def _report_gaps(design: BuildSpec, spec: UnitDesign, unit: Unit, distinct: list[dict[str, Any]],
                  outcome: AuditOutcome, wanted: bool) -> None:
     """What the cases leave untested. `wanted` is false while a case is itself wrong: it would not count."""
-    needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct) if wanted else {}
+    needs = {}
+    if wanted:
+        own, passed_on = error_duties(design, unit.name)
+        needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, own, distinct, passed_on)
     if needs:
         outcome.fail(4, COVERAGE_GAP, f"unit {unit.name} still needs " + "; ".join(needs["gaps"][:10]),
                      {"unit": unit.name, **needs})
@@ -593,7 +634,8 @@ def unit_needs(design: BuildSpec, name: str, cases: list[dict[str, Any]]) -> dic
             {**design.model_dump(mode="json"), "cases": [c for c in cases if c["unit"] == name]})
         distinct, _ = _distinct_cases(name, oracle_cases(held), AuditOutcome())
         spec = next(u for u in design.units if u.name == name)
-        needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, unit.errors, distinct)
+        own, passed_on = error_duties(design, name)
+        needs = coverage_needs(spec, design.types, unit.in_type, unit.out_type, own, distinct, passed_on)
     except (PreflightError, ValueError, KeyError, TypeError):
         return {}
     counts = {kind: sum(c["kind"] == kind for c in distinct) for kind in ("ok", "nok")}
@@ -911,6 +953,6 @@ def audit(design: BuildSpec, request: str = "", *, coverage: bool = True, drafte
     return outcome
 
 
-__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "audit", "evaluated_terms", "find_cycle",
-           "states_call", "topology_mismatch", "topology_note", "uncalled", "unit_needs", "unit_uid",
-           "wave_count"]
+__all__ = ["COVERAGE_GAP", "AuditOutcome", "Contradiction", "Finding", "asks_for_stages", "audit", "error_duties",
+           "evaluated_terms", "find_cycle", "states_call", "topology_mismatch", "topology_note", "uncalled",
+           "unit_needs", "unit_uid", "wave_count"]

@@ -352,9 +352,14 @@ def _is_fixed_output(spec: Any, path: str, value_jcs: str) -> bool:
     return False
 
 
-def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], cases: list[dict]) -> list[str]:
+def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], cases: list[dict],
+                 passed_on: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> list[str]:
     raised = {c["expect"].get("err") for c in cases}
     gaps = [f"a case that expects the error {code}" for code in errors if code not in raised]
+    for callee, codes in passed_on:  # the callee's own cases pin each code: this unit shows only that it hands one on
+        if not raised.intersection(codes):
+            others = f" (or another that {callee} passes on: {', '.join(codes[1:])})" if codes[1:] else ""
+            gaps.append(f"a case that expects the error {codes[0]}{others}")
     answers = [c["expect"]["ok"] for c in cases if "ok" in c["expect"]]
     if len(answers) < 2:
         return gaps
@@ -371,20 +376,23 @@ def _output_gaps(spec: Any, outputs: dict[str, str], errors: tuple[str, ...], ca
 
 
 def _all_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str, errors: tuple[str, ...],
-              cases: list[dict[str, Any]], short: dict[str, list[float]] | None = None) -> list[str]:
+              cases: list[dict[str, Any]], short: dict[str, list[float]] | None = None,
+              passed_on: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> list[str]:
     fields = _fields(types, in_type)
     inputs = [c["input"] for c in cases]
     domain = _Domain(spec.preconditions, fields)
     gaps = _comparison_gaps(spec, fields, inputs, domain) + _input_gaps(fields, inputs, domain, short) \
         + _zero_everywhere(_element_fields(types, in_type), inputs) \
-        + _output_gaps(spec, _fields(types, out_type), errors, cases)
+        + _output_gaps(spec, _fields(types, out_type), errors, cases, passed_on)
     return list(dict.fromkeys(gaps))
 
 
 def coverage_gaps(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
-                  errors: tuple[str, ...], cases: list[dict[str, Any]]) -> list[str]:
-    """What the cases of one model-written unit leave untested, each as the thing to add. Empty when complete."""
-    return _all_gaps(spec, types, in_type, out_type, errors, cases)[:_MAX_GAPS]
+                  errors: tuple[str, ...], cases: list[dict[str, Any]],
+                  passed_on: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> list[str]:
+    """What the cases of one model-written unit leave untested, each as the thing to add. Empty when complete.
+    `errors` are the codes a case must return one by one; `passed_on` is (callee, codes) of which one is enough."""
+    return _all_gaps(spec, types, in_type, out_type, errors, cases, passed_on=passed_on)[:_MAX_GAPS]
 
 
 _COMPARISON_GAP = re.compile(r"a case with (.+) (?:<|==|!=|>) (.+)")
@@ -405,11 +413,12 @@ def _min_new_cases(gaps: list[str], short: dict[str, list[float]]) -> int:
 
 
 def coverage_needs(spec: Any, types: dict[str, dict[str, str]], in_type: str, out_type: str,
-                   errors: tuple[str, ...], cases: list[dict[str, Any]]) -> dict[str, Any]:
+                   errors: tuple[str, ...], cases: list[dict[str, Any]],
+                   passed_on: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> dict[str, Any]:
     """Every open gap, none left out, with what a drafter needs to close them in one reply: the values each short
     number already has, and the fewest cases that can do it. Empty when complete."""
     short: dict[str, list[float]] = {}
-    gaps = _all_gaps(spec, types, in_type, out_type, errors, cases, short)
+    gaps = _all_gaps(spec, types, in_type, out_type, errors, cases, short, passed_on)
     if not gaps:
         return {}
     return {"gaps": gaps, "used_values": short, "min_new_cases": _min_new_cases(gaps, short)}

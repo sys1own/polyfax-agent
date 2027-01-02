@@ -43,7 +43,10 @@ single-unit encapsulation in "assumptions".
 Kahn waves come only from "callees" (all [] = 1 wave). When REQUEST asks for dependent stages or an N-wave DAG, each
 stage calls the one before it: list it in "callees" and write "call NAME" in "spec" (an entry no spec calls does not
 count), give the stage an input it can make that call from, declare each error the call can return, and keep the chain
-in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE).
+in one language (Python reaches Rust only through FFI_PYO3_CBINDGEN_GLUE). Staged or not, a unit that lists a callee
+says "call NAME" in its "spec".
+With several units, think briefly: settle types, errors and check order once, and never draft specs, JSON or worked
+examples before the reply (it has to fit in the same output limit).
 Units are pure functions: state and current time are inputs, new state is an output; share common state via one
 record in "types". Rust core + C ABI/ctypes + Python caller uses FFI_PYO3_CBINDGEN_GLUE (one per called Rust unit,
 flat scalar/enum fields only), never model-written ctypes. Cross-language data MUST share ONE record in "types"
@@ -125,7 +128,8 @@ PREDICATE EXPRESSION GRAMMAR (type-checked before cases):
   enums:     quoted strings (kind == "Eof", never bare Eof)
   operators: == != < <= > >=, and, or, not, in, not in, + - * / // %, a if c else b (parenthesize: a == (x if c else y))
   functions: len, abs, min, max, sum, sorted, set, all, any, implies(a, b) ONLY
-  loops:     all/any/sum(expr for x in xs) — one "for", one variable
+  loops:     all/any/sum(expr for x in xs) — one "for", one variable, over a list itself (for s in output.items),
+             never over range()
   forbidden: methods (.append/.startswith/.count), slices (xs[:-1]), range, enumerate, zip, ord
 Write code predicates only when justified (no prose/type restatements). Postconditions judge successful `output`
 directly (never output.ok.* or output.err) and must hold for ALL accepted inputs. Decision flags/statuses get a
@@ -177,7 +181,8 @@ Coverage to kill off-by-one/operator/swap mutants:
   values including 0 (plus min/max allowed unless excluded by preconditions).
 - Boundary triple (k-1, k, k+1) for every comparison, threshold, limit, capacity, and length check (with subsequent
   check distinguishable), omitting sides preconditions forbid.
-- Every declared error, enum value, bool value, spec branch, "must exist"/"unique"/"non-empty" rule, and invalid-state
+- Every error the unit raises itself (of those a callee passes on, ONE case per callee; the callee's cases pin the
+  rest), every enum value, bool value, spec branch, "must exist"/"unique"/"non-empty" rule, and invalid-state
   failure mode (bad checksum, gap, repeat, out-of-range); empty collections/strings where allowed; multi-rule inputs
   to pin error check order.
 - Output diversity: every bool/enum/numeric output takes >=2 values across "ok" cases; every clamp/cap/fallback has
@@ -194,6 +199,7 @@ REPEAT MARKERS (expanded by host, count 1..70000, <=256 KiB expanded; $repeat in
   {"$repeat": {"x1": 0, "y1": 0, "x2": 9, "y2": 9}, "count": 2000}
   {"$repeat_str": "a", "count": 1001}
   {"$repeat_join": "1", "sep": ",", "count": 101}
+A long expression is a marker too, never typed term by term: {"$repeat_join": "a", "sep": "+", "count": 200}.
 Use markers for length/depth limits (e.g. {"$repeat_str": "(", "count": N}); never let a short list stand for a long
 limit.
 With "EXISTING CASES"/"DELTA": return ONLY new cases for "UNITS" fixing listed problems (no duplicates). With
@@ -221,6 +227,9 @@ markers). Recompute every checksum/sum/length/comparison:
 - "MECHANICAL_CASE_ERROR": spec settles it, case miscalculated or input fails to exercise intended error/branch;
   return minimal fix in "input" and "expect" preserving the intended outcome/error code.
 - "GENUINE_SPEC_AMBIGUITY": spec does not settle it or repair would change what it tests.
+- A dispute with "replace_input" locks an error that "second" does not get. If "spec" accepts that input, the INPUT is
+  the mistake, not a reason to give up or to change "expect" to ok: return MECHANICAL_CASE_ERROR with the locked
+  "expect" and a new minimal "input" that "spec" refuses with that very code, different from each one in "taken".
 Reply: {"verdicts": [{"id": id, "verdict": "MECHANICAL_CASE_ERROR"|"GENUINE_SPEC_AMBIGUITY", "input": {..},
  "expect": {"ok": {..}} or {"err": "E_CODE"}}]} (omit input/expect for ambiguity).
 

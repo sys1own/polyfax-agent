@@ -25,6 +25,8 @@ from pydantic import ValidationError
 from polyfax_agent.consistency.autospec_gate import (
     COVERAGE_GAP,
     AuditOutcome,
+    asks_for_stages,
+    error_duties,
     name_problems,
     numbers_in,
     request_numbers,
@@ -52,6 +54,7 @@ from polyfax_agent.consistency.predicate_types import cannot_run, without_length
 from polyfax_agent.control.context_compiler import BLOCK_A_MAX, TOTAL_MAX, block_a_shares, block_a_token_count
 from polyfax_agent.control.deepseek_provider import (
     CASES_REASONING_TOKENS,
+    PLANNER_PRO_RETRY_TOKENS,
     PLANNER_PRO_TOKENS,
     PRO,
     RECONCILE_TOKENS,
@@ -63,6 +66,7 @@ from polyfax_agent.control.deepseek_provider import (
 from polyfax_agent.control.deepseek_provider import (
     cases_model as resolve_cases_model,
 )
+from polyfax_agent.control.degeneration import case_ceilings
 from polyfax_agent.control.json_recovery import salvage_items
 from polyfax_agent.emitters.model import drop_nulls, parse_signature
 from polyfax_agent.governance.budget import Pricing, planner_daily_cap
@@ -532,6 +536,20 @@ def delta_from_reply(reply: dict[str, Any], parent: BuildSpec) -> ExtensionDelta
         raise PreflightError(f"planner reply does not fit the schema: {exc.errors()[0]['msg']}") from exc
 
 
+def _without_nulls(value: Any) -> Any:
+    """`value` as the wire carries it: an absent optional field is left out, not written as null. A repeat marker
+    keeps its own keys, so that one repeating null still does."""
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None or k.startswith("$")}
+    if isinstance(value, list):
+        return [_without_nulls(v) for v in value]
+    return value
+
+
+def _wire_jcs(value: Any) -> str:
+    return canonical_jcs(_without_nulls(value))
+
+
 def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0,
                      refused: list[str] | None = None) -> list[dict[str, Any]]:
     """The reply's well-formed cases. One whose values cannot be written canonically (an integer past the wire range,
@@ -541,7 +559,7 @@ def cases_from_reply(reply: dict[str, Any], known: set[str], start: int = 0,
         if isinstance(raw, dict) and raw.get("unit") in known and raw.get("kind") in ("ok", "nok") \
                 and isinstance(raw.get("input"), dict) and isinstance(raw.get("expect"), dict):
             try:
-                value, expect = canonical_jcs(raw["input"]), canonical_jcs(raw["expect"])
+                value, expect = _wire_jcs(raw["input"]), _wire_jcs(raw["expect"])
             except (IntegrityError, TypeError, ValueError) as exc:
                 if refused is not None:
                     refused.append(f"{raw['unit']}: {str(exc)[:120]}")
@@ -1073,7 +1091,7 @@ def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any
                     or _verdict_flags(expect) != _verdict_flags(locked):
                 continue
             try:
-                repaired = {"input_jcs": canonical_jcs(value), "expect_jcs": canonical_jcs(expect)}
+                repaired = {"input_jcs": _wire_jcs(value), "expect_jcs": _wire_jcs(expect)}
                 expanded, _ = expand(value), expand(expect)
                 broken = any(not predicates.evaluate(p, expanded) for p in units[case.unit].preconditions)
             except (IntegrityError, PreflightError, KeyError, TypeError, ValueError):
@@ -1086,6 +1104,15 @@ def _case_repairs(design: BuildSpec, disputed: dict[str, Any], replies: list[Any
             taken.add(key)
             found[identifier] = repaired
     return found
+
+
+def _input_in_doubt(design: BuildSpec, case: dict[str, Any], other_jcs: str) -> dict[str, Any]:
+    """For a locked error that a second reading answers with a result: ask for an input that does cause it, and name
+    the inputs the unit already holds, since a repair may not copy one."""
+    if "err" not in json.loads(case["expect_jcs"]) or "ok" not in (json.loads(other_jcs) or {}):
+        return {}
+    taken = [c.input_jcs for c in design.cases if c.unit == case["unit"] and c.case_id != case["case_id"]]
+    return {"replace_input": True, "taken": [json.loads(text) for text in taken if len(text) <= 200][:16]}
 
 
 def _ambiguous(disputed: dict[str, Any], replies: list[Any]) -> set[str]:
@@ -1706,7 +1733,9 @@ class PlannerService:
             "PROBLEMS WITH THE PREVIOUS CASES": scoped_notes, "DELTA": _DELTA if delta else "",
         }, {"max_tokens": ceiling, "about": ", ".join(batch),
             # A recompute is one try: a reply cut off in thought sends the contract back, not the same call again.
-            "single": len(batch) == 1 and not failing, "salvage": _Salvage(batch, enough), "reasoning": think})
+            "single": len(batch) == 1 and not failing, "salvage": _Salvage(batch, enough), "reasoning": think,
+            "case_ceilings": case_ceilings([len(parse_signature(u.signature)[3]) for u in design.units
+                                            if u.name in batch])})
 
     def _thinks(self, payload: dict[str, Any], design: BuildSpec, names: list[str]) -> bool:
         """Whether a delta for these units needs the fast model to think: one has already had a case refused, or its
@@ -1888,11 +1917,15 @@ class PlannerService:
     def _contract_call(self, payload: dict[str, Any], mode: str, previous: str, problems: str) -> dict[str, Any]:
         request = payload["request"]
         languages = required_languages(request) if mode == "GREENFIELD" else []
+        # A contract of several dependent or mixed-language units can think past the usual ceiling before it writes:
+        # the larger one costs nothing unused, and a reply cut off at the usual one is paid for twice.
+        large = mode == "GREENFIELD" and planner_model() == PRO and (len(languages) > 1 or asks_for_stages(request))
+        room = {"max_tokens": PLANNER_PRO_RETRY_TOKENS} if large else {}
         return self._call(payload, "CONTRACT", {
             "BUILD MODE": mode, "HOST LANGUAGES": host_languages(), "REQUEST": request,
             "REQUIRED LANGUAGE UNITS": (f"The request names these languages to build in. Give each at least one unit "
                                         f"of its own: {', '.join(languages)}.") if languages else "",
-            "PREVIOUS DRAFT": previous, "PROBLEMS TO FIX": problems})
+            "PREVIOUS DRAFT": previous, "PROBLEMS TO FIX": problems}, **room)
 
     def _mend_shape(self, payload: dict[str, Any], mode: str, reply: dict[str, Any], problem: str
                     ) -> tuple[dict[str, Any], BuildSpec] | None:
@@ -2032,37 +2065,26 @@ class PlannerService:
             # Each fault is asked about once. A draft that keeps it is still built, and the card says so.
             listed_only = mode == "GREENFIELD" and bool(uncalled(design))
             flat = "" if listed_only in reshaped or mode != "GREENFIELD" else topology_mismatch(design, request)
-            if slips or ((broken or flat) and spare):
+            if slips or ((broken or flat) and (spare or round_number < limit)):
                 # A predicate that cannot be run is sent back once, without using up a round or a free redraw.
                 if slips:
                     rewrite, rewriting = slips, True
                     held_rules = _predicate_counts(design.units, design.assumptions)
                     round_number -= 1
-                else:
+                elif spare:
                     round_number, spare = round_number - 1, spare - 1
                 if flat:
                     reshaped.add(listed_only)
-                broken = "\n".join(filter(None, (broken, flat)))
                 if unmet:  # they go back in this same call, so no second one is made for them
                     repaired = True
                     asked |= {key.partition(":")[2] for key, _ in unmet if key.startswith("rejection:")}
-                    broken = "\n".join([broken, *(message for _, message in unmet)])
+                found = "\n".join(filter(None, (*(message for _, message in unmet), broken, flat)))
                 asked_again = [*_rewrite_lines(slips), _REWRITE_REQUEST] if slips else []
-                contract_notes = "\n".join(t for t in (*asked_again, broken) if t)[:4000]
-                why = "\n".join(t for t in (*_rewrite_lines(slips), broken) if t)
+                contract_notes = "\n".join(t for t in (*asked_again, found) if t)[:4000]
+                why = "\n".join(t for t in (*_rewrite_lines(slips), found) if t)
                 self._say(payload, f"Sending the design back before writing cases. {_findings_line(why)}")
                 continue
-            if flat and round_number < limit:
-                reshaped.add(listed_only)
-                contract_notes = "\n".join(filter(None, (broken, flat)))[:4000]
-                self._say(payload, f"Sending the design back before writing cases. {_findings_line(contract_notes)}")
-                continue
-            if broken:
-                # Hard pre-cases gate: never pay for plan:cases while S1/S2/S3 structural errors remain.
-                if round_number < limit:
-                    contract_notes = broken[:4000]
-                    self._say(payload, f"Sending the design back before writing cases. {_findings_line(broken)}")
-                    continue
+            if broken:  # never pay for plan:cases while S1/S2/S3 structural errors remain
                 return design, early
             if mode == "GREENFIELD" and not repaired and not broken:
                 repaired = True
@@ -2216,8 +2238,6 @@ class PlannerService:
 
         wrong = [f for f in found if f.stage in (1, 2, 3) or f.code in _PRE_CASE_CONTRACT_CODES]
         lines = name_problems(design) + [drafted(f"{f.code}: {f.message}") for f in wrong]
-        if not lines:
-            return "", []
         for wire in design.wire_contracts:
             if any(wire.contract_id in f.message for f in wrong if f.stage in (2, 3)):
                 differs = schema_diff(json.loads(wire.producer_schema_jcs), json.loads(wire.consumer_schema_jcs))
@@ -2902,7 +2922,7 @@ class PlannerService:
         if not disputed:
             return design, outcome
         jobs = self._reconcile_jobs(payload, design, [
-            (c.model_dump(mode="json"), item["other_jcs"]) for c, item in disputed.values()])
+            (c.model_dump(mode="json"), item["other_jcs"]) for c, item in disputed.values()], replace_inputs=True)
         self._say(payload, f"Reconciling {len(disputed)} disputed case(s): recomputing their values from the "
                            "contract.")
         replies = self._fan_out(payload, jobs, tolerate=True)
@@ -2955,9 +2975,10 @@ class PlannerService:
             f"second reading that was not shown its expected value: {', '.join(sorted(agreed))}."]
         return repaired, self._audit(payload, repaired)
 
-    def _reconcile_jobs(self, payload: dict[str, Any], design: BuildSpec,
-                        disputed: list[tuple[dict[str, Any], str]]) -> list[tuple[str, dict[str, str]]]:
-        """(case, the other reading's answer) pairs as RECONCILE calls, two units to a call."""
+    def _reconcile_jobs(self, payload: dict[str, Any], design: BuildSpec, disputed: list[tuple[dict[str, Any], str]],
+                        *, replace_inputs: bool = False) -> list[tuple[str, dict[str, str]]]:
+        """(case, the other reading's answer) pairs as RECONCILE calls, two units to a call. `replace_inputs` is set
+        where a repair may come with a new input, which is then read again before it is taken."""
         names = list(dict.fromkeys(case["unit"] for case, _ in disputed))
         jobs = []
         for start in range(0, len(names), 2):
@@ -2968,7 +2989,8 @@ class PlannerService:
                 "DISPUTES": canonical_jcs([
                     {"id": c["case_id"], "unit": c["unit"], "kind": c["kind"], "input": json.loads(c["input_jcs"]),
                      **({"sizes": sizes} if (sizes := marked_sizes(json.loads(c["input_jcs"]))) else {}),
-                     "locked": json.loads(c["expect_jcs"]), "second": json.loads(other)}
+                     "locked": json.loads(c["expect_jcs"]), "second": json.loads(other),
+                     **(_input_in_doubt(design, c, other) if replace_inputs else {})}
                     for c, other in disputed if c["unit"] in batch])}))
         return jobs
 
@@ -3625,7 +3647,7 @@ class PlannerService:
             if "input" in verdict and _case_key({"unit": case["unit"], "input_jcs": canonical_jcs(verdict["input"])}) \
                     != _case_key(case):
                 return ""  # a changed input is not the one the blind reading answered
-            return canonical_jcs(expect)
+            return _wire_jcs(expect)
         except (IntegrityError, TypeError, ValueError):
             return ""
 
@@ -3900,9 +3922,12 @@ class PlannerService:
                  if all(_usable(p, [value]) for p in by_name[name].preconditions)]
         workspace = workspace_from_design(design)
         locked = oracle_cases(design)
-        thin = {n for n in llm if n not in settled and coverage_gaps(
-            by_name[n], design.types, workspace.units[n].in_type, workspace.units[n].out_type,
-            workspace.units[n].errors, [c for c in locked if c["unit"] == n])}
+        thin = set()
+        for n in (n for n in llm if n not in settled):
+            own, passed_on = error_duties(design, n)
+            if coverage_gaps(by_name[n], design.types, workspace.units[n].in_type, workspace.units[n].out_type, own,
+                             [c for c in locked if c["unit"] == n], passed_on):
+                thin.add(n)
         targets = [n for n in llm if n in weak or n in thin]
         existing = [c.model_dump(mode="json") for c in design.cases]
         data = design.model_dump(mode="json")

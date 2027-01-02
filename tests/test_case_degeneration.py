@@ -27,7 +27,7 @@ from test_web_api_and_sse import TOKEN
 
 from polyfax_agent.consistency.blueprint_builder import oracle_cases
 from polyfax_agent.control.deepseek_provider import FLASH, LOOPED, Completion, DeepSeekTransport, Provider
-from polyfax_agent.control.degeneration import DegenerationGuard
+from polyfax_agent.control.degeneration import DegenerationGuard, case_ceilings
 from polyfax_agent.control.json_recovery import salvage_items
 from polyfax_agent.governance.budget import BudgetGovernor, ledger_rows
 from polyfax_agent.planner.action_card_service import cases_from_reply, design_from_reply
@@ -398,3 +398,37 @@ def test_a_failed_plan_is_shown_once(tmp_path):
         assert "plan:cases for take" in shown and not errors
         browser.close()
     studio.close()
+
+
+def _fed(guard: DegenerationGuard, counts: dict[str, int]) -> str:
+    cases = [{"unit": unit, "kind": "ok", "input": {"x": n}, "expect": {"ok": {"y": n}}}
+             for unit, count in counts.items() for n in range(count)]
+    text = dumped({"cases": cases})
+    for start in range(0, len(text), 5):
+        guard.feed(text[start:start + 5])
+    return guard.reason
+
+
+@pytest.mark.parametrize("errors,counts", [
+    ([6], {"parse": 12}), ([6, 8], {"parse": 10, "type_check": 10}), ([30], {"lex": 34}),
+    ([12, 12], {"a": 16, "b": 16}),
+])
+def test_the_case_ceilings_leave_room_for_what_a_batch_is_asked_to_cover(errors, counts):
+    assert _fed(DegenerationGuard(cases=True, ceilings=case_ceilings(errors)), counts) == ""
+
+
+def test_the_case_ceilings_never_go_below_the_floor_and_still_stop_a_runaway():
+    assert case_ceilings([0]) == case_ceilings([]) == (32, 24)
+    for errors in ([3], [6, 8]):
+        ceilings = case_ceilings(errors)
+        assert _fed(DegenerationGuard(cases=True, ceilings=ceilings), {"parse": ceilings[1] + 1}) == "runaway_cases"
+        both = {"a": ceilings[0] // 2 + 1, "b": ceilings[0] // 2 + 1}
+        assert _fed(DegenerationGuard(cases=True, ceilings=ceilings), both) == "runaway_cases"
+
+
+def test_a_wider_ceiling_reaches_the_stream_guard(tmp_path):
+    reply = '{"cases":[' + ",".join(_case(n) for n in range(30)) + "]}"
+    for number, (ceilings, stopped) in enumerate(((None, True), (case_ceilings([20, 20]), False))):
+        _, provider = _provider(tmp_path / str(number), _streaming(reply, []))
+        provider.call("planner_cases", "system", "MODE: CASES", case_ceilings=ceilings)
+        assert (provider.calls[-1].diagnostic == "DEGENERATE_LOOP") is stopped

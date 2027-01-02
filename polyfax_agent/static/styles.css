@@ -301,6 +301,8 @@ progress::-moz-progress-bar { background: var(--violet-hover); }
 .scenario { display: flex; gap: 8px; align-items: baseline; }
 .scenario span:last-child, .scenario .case-text { min-width: 0; }
 .scenario .link-btn { flex: none; white-space: nowrap; }
+/* Case values are exact: a doubled or trailing space inside a string is what can tell two of them apart. */
+.scenario .case-text, .assumption > span, .check-row p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .assumption { display: flex; flex-direction: column; gap: 4px; border-left: 2px solid var(--warn-line); padding-left: 8px; }
 .assumption textarea, .unit textarea { resize: vertical; min-height: 34px; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }

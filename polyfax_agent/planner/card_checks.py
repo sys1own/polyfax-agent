@@ -296,19 +296,29 @@ def unreachable_request(errors: set[tuple[str, str]], reasons: dict[str, str]) -
         f"the spec exactly which input returns {code}." for unit, code in sorted(errors))
 
 
+_SAYS_REMOVED = re.compile(r"(?i)\b(?:unreachable|omit\w*|remov\w*|drop\w*|no longer)\b")
+
+
 def with_removals_stated(design: BuildSpec, asked: set[tuple[str, str]]) -> BuildSpec:
-    """An error taken out of a contract changes what the program does, so it is listed for the approver."""
-    listed = {a.statement for a in design.assumptions}
+    """An error taken out of a contract changes what the program does, so it is listed for the approver: one entry a
+    unit, and none for a code that an assumption of the contract's own already says the unit dropped."""
     units = {u.name: u for u in design.units}
-    added = []
+    gone: dict[str, list[str]] = {}
     for name, code in sorted(asked):
-        if name not in units or code in _errors(units[name]):
-            continue
-        statement = (f"{name} no longer declares {code}: no drafted case could cause it with an input of its declared "
-                     "types. Check that you do not need it.")
-        if statement not in listed:
-            added.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=statement))
-    return design.model_copy(update={"assumptions": (*design.assumptions, *added)}) if added else design
+        if name in units and code not in _errors(units[name]):
+            gone.setdefault(name, []).append(code)
+    ours = tuple(f"{name} no longer declares " for name in gone)
+    kept = [a for a in design.assumptions if not (ours and a.statement.startswith(ours))]
+    own = [a.statement for a in kept if _SAYS_REMOVED.search(a.statement)]
+    for name, codes in gone.items():
+        codes = [c for c in codes if not any(re.search(rf"\b{name}\b", s) and re.search(rf"\b{c}\b", s) for s in own)]
+        if codes:
+            them = "them" if len(codes) > 1 else "it"
+            kept.append(AssumptionDesign(category="ERROR_SEMANTICS", statement=(
+                f"{name} no longer declares {', '.join(codes)}: no drafted case could cause {them} with an input of "
+                f"its declared types. Check that you do not need {them}.")))
+    return design if tuple(kept) == design.assumptions \
+        else design.model_copy(update={"assumptions": tuple(kept)})
 
 
 def constant_gaps(findings: list[tuple[str, str]]) -> set[tuple[str, str, str]]:

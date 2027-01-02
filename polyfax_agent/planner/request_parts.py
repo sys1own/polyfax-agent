@@ -40,8 +40,14 @@ def _asked(pattern: re.Pattern[str], request: str) -> str:
         if _REFUSED_BEFORE.search(request[:match.start()]) or _REFUSED_AFTER.search(request[match.end():]):
             return ""
         if not found:
-            start = max(0, request.rfind(" ", 0, max(0, match.start() - 24)) + 1)
-            found = " ".join(request[start:match.end() + 24].split())
+            # The words around it, up to 24 characters either way, never cut inside one of them.
+            start, end = max(0, match.start() - 24), min(len(request), match.end() + 24)
+            while start and not request[start - 1].isspace():
+                start -= 1
+            while end < len(request) and end > match.end() and not request[end].isspace() \
+                    and not request[end - 1].isspace():
+                end -= 1
+            found = " ".join(request[start:end].split())
     return found
 
 

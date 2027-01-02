@@ -67,6 +67,7 @@ class Rehearsal:
     got: dict[str, str] = field(default_factory=dict)  # for each of those cases, what that body returned
     instead: dict[str, str] = field(default_factory=dict)  # and, where a case could hold it, as an expected value
     gaps: dict[str, list[dict[str, Any]]] = field(default_factory=dict)  # unit -> inputs its contract does not settle
+    broken: dict[str, str] = field(default_factory=dict)  # unit -> why it has no throwaway body
 
 
 def _near(value: Any, pool: list[int], rate: float, rng: random.Random) -> Any:
@@ -193,26 +194,52 @@ def _answer(reply: dict[str, Any], spec: UnitDesign, unit: Unit, value: Any) -> 
         return None
 
 
-def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, name: str, failure: str = "",
-           previous: str = "") -> UnitCode | None:
-    """A body for `name` that is safe to run and builds, with one chance to mend a build error."""
-    unit = ws.units[name]
-    for _ in range(2):
-        code, _reply = synthesizer.compile(unit, failure=failure, previous=previous)
-        if code is None:
-            return None
-        relative, content = unit_source(ws, unit, code)
-        # The same two checks a build makes before it runs a body.
-        if leak_scanner.scan_text("\n".join([code.body, *code.imports]), relative) \
-                or ast_guard.purity_violations(unit.language, code.body, code.imports):
-            return None
-        write_text(root, relative, content)
-        built = runner.build(ws, root, (unit.language,))
-        if built.ok:
-            return code
-        failure, previous = f"build failed:\n{diagnostic_span(built.log, 1500)}", code.body
+def _stub(runner: Runner, ws: Workspace, root: Path, unit: Unit) -> None:
+    """The trap stub back in place of `unit`, and its language built again with it. A build that failed leaves no
+    program behind, so without this every unit that shares one with `unit` could no longer be run."""
     write_text(root, *unit_source(ws, unit, None))
-    return None
+    built = runner.build(ws, root, (unit.language,))
+    if not built.ok:
+        raise PreflightError(f"the {unit.language} workspace does not build even with {unit.name} stubbed: "
+                             f"{_reason(built.log)}")
+
+
+def _reason(log: str) -> str:
+    """A compiler log as one short line: its first diagnostic and where that points."""
+    return " ".join(diagnostic_span(log, 300).split())
+
+
+def _write(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: Path, name: str, found: Rehearsal,
+           failure: str = "", previous: str = "") -> UnitCode | None:
+    """A body for `name` that is safe to run and builds, with one chance to mend a build error. With none, the stub
+    is left built in its place and `found.broken` says why."""
+    unit = ws.units[name]
+    why = "no body came back"
+    kept = None
+    try:
+        for _ in range(2):
+            code, _reply = synthesizer.compile(unit, failure=failure, previous=previous)
+            if code is None:
+                break
+            relative, content = unit_source(ws, unit, code)
+            # The same two checks a build makes before it runs a body.
+            if leak_scanner.scan_text("\n".join([code.body, *code.imports]), relative) \
+                    or ast_guard.purity_violations(unit.language, code.body, code.imports):
+                why = "its body was refused by the safety checks"
+                break
+            write_text(root, relative, content)
+            built = runner.build(ws, root, (unit.language,))
+            if built.ok:
+                kept = code
+                break
+            why = f"it does not build: {_reason(built.log)}"
+            failure, previous = f"build failed:\n{diagnostic_span(built.log, 1500)}", code.body
+    finally:  # a provider error must not leave a body that does not build, or no program, behind
+        if kept is None:
+            _stub(runner, ws, root, unit)
+    if kept is None:
+        found.broken[name] = why
+    return kept
 
 
 def _probe_unit(runner: Runner, ws: Workspace, root: Path, scratch: Path, spec: UnitDesign, code: UnitCode,
@@ -310,7 +337,7 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
     written without having seen any case."""
     name = spec.name
     unit = ws.units[name]
-    code = _write(synthesizer, runner, ws, root, name)
+    code = _write(synthesizer, runner, ws, root, name, found)
     for attempt in range(2):
         if code is None:
             return None
@@ -332,8 +359,9 @@ def _consistent(synthesizer: Synthesizer, runner: Runner, ws: Workspace, root: P
                                   if (answer := _answer(reply, spec, unit, case["input"])) is not None})
         else:
             shown = "\n".join(describe(case, reply, unit=unit) for case, reply in wrong[:4])[:1500]
-            code = _write(synthesizer, runner, ws, root, name, shown, code.body)
-    write_text(root, *unit_source(ws, unit, None))
+            code = _write(synthesizer, runner, ws, root, name, found, shown, code.body)
+    found.broken[name] = "its body contradicts confirmed cases"
+    _stub(runner, ws, root, unit)
     return None
 
 
@@ -341,8 +369,9 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
              only: frozenset[str] | None = None, notify: Callable[[str], None] | None = None,
              seconds: float = SECONDS) -> Rehearsal:
     """Candidate cases for the model-written units of an audited design, none of which contradicts a case named in
-    `confirmed`. A unit that cannot be written so is left as it is; nothing here can refuse the design. `only` limits
-    the rehearsal to those units and the ones they call."""
+    `confirmed`. A unit that cannot be written so is left as it is, with the trap stub standing in for it while the
+    others are built and run; nothing here can refuse the design. `only` limits the rehearsal to those units and the
+    ones they call."""
     found = Rehearsal()
     ws = workspace_from_design(design)
     wanted = [name for name, unit in ws.units.items() if unit.lane == "LLM_BLU_NARROW"]
@@ -367,19 +396,30 @@ def rehearse(design: BuildSpec, provider: Provider, *, confirmed: frozenset[str]
         root = scratch / "tree"
         build_skeleton(ws, runner, root)
         written: dict[str, UnitCode] = {}
-        for wave in kahn_waves(ws):
+        dead: set[str] = set()  # units a call to which reaches a trap, generated glue over one included
+        for wave in kahn_waves(ws):  # callees first: a body can only be run on callees that have one
             for name in wave:
-                if name not in wanted or any(c in wanted and c not in written for c in ws.units[name].callees):
+                stubbed = [c for c in ws.units[name].callees if c in dead]
+                if name not in wanted:
+                    if stubbed:
+                        dead.add(name)
                     continue
-                if notify:
-                    notify(f"Rehearsal: writing a throwaway {name}.")
-                mine = [c for c in cases if c["unit"] == name]
-                try:
-                    code = _consistent(synthesizer, runner, ws, root, specs[name], mine, confirmed, found)
-                except ProviderError:
-                    code = None
-                if code is not None:
-                    written[name] = code
+                if stubbed:  # its calls would only reach a trap, which proves nothing about it
+                    found.broken[name] = f"it calls {', '.join(stubbed)}, which has no working throwaway"
+                else:
+                    if notify:
+                        notify(f"Rehearsal: writing a throwaway {name}.")
+                    mine = [c for c in cases if c["unit"] == name]
+                    try:
+                        code = _consistent(synthesizer, runner, ws, root, specs[name], mine, confirmed, found)
+                    except ProviderError as exc:
+                        code, found.broken[name] = None, str(exc)[:200]
+                    if code is not None:
+                        written[name] = code
+                if name not in written:
+                    dead.add(name)
+                if notify and name in found.broken:
+                    notify(f"Rehearsal: {name} is left out: {found.broken[name]}")
         found.skipped = [n for n in wanted if n not in written]
         for name, code in written.items():
             if not specs[name].postconditions:

@@ -18,7 +18,7 @@ STRING_CYCLE_SPAN = 1024
 CHECK_EVERY = 256
 MAX_LITERAL_ITEMS = 60  # in one list of a case's input or expected value
 # The case writer is asked for at most 12 cases of a unit, two units to a call.
-MAX_CASES, MAX_CASES_PER_UNIT = 32, 24
+MAX_CASES, MAX_CASES_PER_UNIT = 32, 24  # the least either ceiling is ever set to
 TAIL_CHARS = 120
 EXPLAINED = {
     "whitespace_flood": "it was writing only whitespace",
@@ -26,6 +26,13 @@ EXPLAINED = {
     "runaway_array": f"a list was being written item by item past {MAX_LITERAL_ITEMS} items",
     "runaway_cases": "case after case was being written",
 }
+
+
+def case_ceilings(error_counts: list[int]) -> tuple[int, int]:
+    """(cases in one reply, cases of one unit) past which the case writer is running away, for a batch whose units
+    declare that many error codes each. Both grow with what the batch has to cover and neither goes below the floor."""
+    asked = [max(8, count + 4) for count in error_counts]
+    return max(MAX_CASES, sum(asked) + 6), max(MAX_CASES_PER_UNIT, max(asked, default=0) + 6)
 
 
 @dataclass
@@ -60,8 +67,9 @@ def _repeats(text: str) -> bool:
 class DegenerationGuard:
     """One per attempt. `cases` adds the two rules that only make sense for a reply holding test cases."""
 
-    def __init__(self, *, cases: bool = False):
+    def __init__(self, *, cases: bool = False, ceilings: tuple[int, int] | None = None):
         self.cases = cases
+        self.max_cases, self.max_per_unit = ceilings or (MAX_CASES, MAX_CASES_PER_UNIT)
         self.text = ""
         self.reason = ""
         self._blank = 0
@@ -133,7 +141,7 @@ class DegenerationGuard:
             unit = ""
         self._count += 1
         self._per_unit[unit] = self._per_unit.get(unit, 0) + 1
-        if self._count > MAX_CASES or self._per_unit[unit] > MAX_CASES_PER_UNIT:
+        if self._count > self.max_cases or self._per_unit[unit] > self.max_per_unit:
             self.reason = "runaway_cases"
 
     def tail(self) -> str:

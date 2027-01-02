@@ -124,7 +124,8 @@ class PlanService:
                     f"cached, {record['completion_tokens']} completion tokens "
                     f"({record['reasoning_tokens']} reasoning), {record['usd']:.6f} USD")
             if record.get("diagnostic") == "DEGENERATE_LOOP":
-                text += f". DEGENERATE_LOOP: stopped early, {record['detail'].partition('; ended')[0]}"
+                text += (f". DEGENERATE_LOOP: stopped early, {record['detail'].partition('; ended')[0]}. A stopped "
+                         "stream reports no usage, so the prompt count is an estimate, all of it charged as uncached")
             elif record.get("diagnostic"):
                 text += f". {record['diagnostic']}: cut off at the {record['max_tokens']} token output ceiling"
             self.broker.publish(project_id, session_id, "planner_call", {"text": text, "phase": phase, **record})

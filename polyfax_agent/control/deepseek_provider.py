@@ -49,6 +49,7 @@ PREFIX_TOKENS = 16  # the output ceiling of a call made only to fill the prefix 
 # less when the budget left cannot reserve that much, but never less than the floor: below it the call is refused.
 PLANNER_PRO_TOKENS = 16384
 PLANNER_PRO_RETRY_TOKENS = 24576
+TRUNCATION_RETRY_STEP = 8192  # a reply cut off at that ceiling or above is asked for again with this much more
 PLANNER_PRO_FLOOR_TOKENS = 6144
 # Recomputing the check values of disputed cases takes thought. The fast model with thinking on does it in seconds;
 # the planner model needs most of a minute and several times the price for the same answers.
@@ -66,7 +67,7 @@ TRUNCATED_NOTE = ("\nThe previous reply was cut off at the output token limit. R
                   "and give only the distinct cases "
                   "required, never a series that only steps one number.")
 RECOVERY_NOTE = ("\nThe previous reply did not finish: it ran to its limit or repeated itself and was stopped. Do not "
-                 "search by trial. Write each case once, on one line, write no long list of data out (use a $repeat "
+                 "search by trial. Write each case once, on one line, write no long list or string out (use a $repeat "
                  "marker), and name any error that no input can cause in \"unreachable_errors\".")
 # Every request is streamed, so the idle limit is between chunks, not for the whole reply. DeepSeek's keep-alive
 # comments reset it while a request is queued, hence the separate limit on one whole attempt.
@@ -393,7 +394,8 @@ class Provider:
 
     def call(self, role: str, system: str, user: str, *, label: str = "", max_tokens: int = 4096,
              prefix_digest: str = "", temperature: float = 0.0, reasoning: bool = False,
-             shared: str = "", effort: str = "") -> dict[str, Any] | None:
+             shared: str = "", effort: str = "",
+             case_ceilings: tuple[int, int] | None = None) -> dict[str, Any] | None:
         """One JSON call. Returns None when the reply does not decode (costed, no credit).
 
         `shared` is context that several calls hold in common. It goes as a message of its own, ahead of `user`:
@@ -442,7 +444,7 @@ class Provider:
             self._observe("reserve", role=role, model=model, label=label, hold_usd=hold.usd, call_id=call_id)
             self._observe("start", role=role, model=model, label=label, call_id=call_id)
             guard = None if model == PRO else \
-                (lambda: DegenerationGuard(cases=role == "planner_cases"))
+                (lambda: DegenerationGuard(cases=role == "planner_cases", ceilings=case_ceilings))
             done = self._complete(payload, label, guard, call_id)
         except BaseException:
             self.governor.release(hold)
@@ -516,7 +518,8 @@ class Provider:
 
     def call_json(self, role: str, system: str, user: str, *, label: str = "",
                   max_tokens: int = 4096, shared: str = "", salvage: Any = None, about: str = "",
-                  single: bool = True, reasoning: bool = False, effort: str = "") -> dict[str, Any] | None:
+                  single: bool = True, reasoning: bool = False, effort: str = "",
+             case_ceilings: tuple[int, int] | None = None) -> dict[str, Any] | None:
         """A reply that decodes, within a bounded number of further tries.
 
         None when a complete reply still does not decode. A reply that stays cut off or looping, or a budget that
@@ -528,21 +531,22 @@ class Provider:
         prompt, ceiling, reworded, raised, temperature = user, max_tokens, False, False, 0.0
         while True:
             value = self.call(role, system, prompt, label=label, max_tokens=ceiling, temperature=temperature,
-                              shared=shared, reasoning=reasoning, effort=effort)
+                              shared=shared, reasoning=reasoning, effort=effort, case_ceilings=case_ceilings)
             if value is not None:
                 return value
             diagnostic = self.calls[-1].diagnostic
             if diagnostic and ladder:
                 return self._climb(role, system, user, label=label, max_tokens=max_tokens, shared=shared,
-                                   salvage=salvage, about=about, single=single, reasoning=reasoning)
+                                   salvage=salvage, about=about, single=single, reasoning=reasoning,
+                                   case_ceilings=case_ceilings)
             if diagnostic:
                 used, looped = self.calls[-1].max_tokens, diagnostic == "DEGENERATE_LOOP"
                 cut = f"TRUNCATED_JSON: the {label or role} reply {self._ending(self.calls[-1])}"
                 if raised:
                     raise ProviderError(f"{cut}, even when asked to be compact; ask for fewer or smaller units")
                 prompt = user + TRUNCATED_NOTE
-                larger = PLANNER_PRO_RETRY_TOKENS if role in ("planner", "planner_cases") and self.model(role) == PRO \
-                    else TRUNCATION_RETRY_TOKENS
+                larger = max(PLANNER_PRO_RETRY_TOKENS, used + TRUNCATION_RETRY_STEP) \
+                    if role in ("planner", "planner_cases") and self.model(role) == PRO else TRUNCATION_RETRY_TOKENS
                 ceiling = self.governor.affordable_output(
                     role, self.model(role), estimate_tokens(system + shared + prompt) + 64, larger)
                 if ceiling <= used and not looped:
@@ -573,7 +577,8 @@ class Provider:
         return "was not one complete JSON object"
 
     def _climb(self, role: str, system: str, user: str, *, label: str, max_tokens: int, shared: str,
-               salvage: Any, about: str, single: bool, reasoning: bool = False) -> dict[str, Any]:
+               salvage: Any, about: str, single: bool, reasoning: bool = False,
+             case_ceilings: tuple[int, int] | None = None) -> dict[str, Any]:
         """What follows a case reply that ran to its ceiling or looped: keep what arrived whole if that is enough,
         then try once with a little temperature, then, for one unit, once with thought. A call that already thought
         goes straight to the roomier try with thought: a try without it could not do the arithmetic."""
@@ -593,7 +598,8 @@ class Provider:
         if not reasoning:
             self._retrying(label, f"{tried[-1]}; asking again at temperature {RECOVERY_TEMPERATURE}")
             value = self.call(role, system, user + RECOVERY_NOTE, label=label, shared=shared,
-                              max_tokens=max(max_tokens, CASES_RETRY_TOKENS), temperature=RECOVERY_TEMPERATURE)
+                              max_tokens=max(max_tokens, CASES_RETRY_TOKENS), temperature=RECOVERY_TEMPERATURE,
+                              case_ceilings=case_ceilings)
             if value is not None:
                 return value
             tried.append(f"the retry at temperature {RECOVERY_TEMPERATURE} {self._ending(self.calls[-1])}")
@@ -608,7 +614,8 @@ class Provider:
                 tried.append(f"the {self.governor.plane} budget left cannot cover a try with reasoning")
             else:
                 self._retrying(label, f"{tried[-1]}; asking once more for this unit alone, with reasoning")
-                value = self.call(role, system, prompt, label=label, shared=shared, max_tokens=room, reasoning=True)
+                value = self.call(role, system, prompt, label=label, shared=shared, max_tokens=room, reasoning=True,
+                                  case_ceilings=case_ceilings)
                 if value is not None:
                     return value
                 tried.append(f"the try with reasoning {self._ending(self.calls[-1])}")
